@@ -57,16 +57,18 @@ const wbCard = {
 }
 
 describe('the misleading pricing pill', () => {
-  it('the summary really would say "Free to join · all included"', () => {
+  it('the summary really would say "Free to join"', () => {
     // The defect, demonstrated rather than asserted from memory: with
     // World Builders' actual pricing fields, the shared helper reports
-    // free public joining. Neither half is true — ``join_space`` and
+    // free public joining, which is not true — ``join_space`` and
     // ``request_access`` both answer 403, and membership comes from
     // creator eligibility rather than being chosen.
-    assert.equal(
-      formatCollectivePricingSummary(wbCard),
-      'Free to join · all included',
-    )
+    //
+    // It used to add "· all included" as well, claiming something
+    // about the content too. That half went when the card stopped
+    // describing what is inside a Collective; the half that mattered
+    // here, and the reason for the guard below, is unchanged.
+    assert.equal(formatCollectivePricingSummary(wbCard), 'Free to join')
   })
 
   it('so the card does not render it for a creator-only Collective', () => {
@@ -93,10 +95,13 @@ describe('the misleading pricing pill', () => {
     // so an ordinary card still reaches it.
     const code = codeOnly(read(CARD))
     assert.match(code, /formatCollectivePricingSummary\(space\)/)
+    // A paid Collective gets its membership price, which is the fact
+    // the pill is now for.
     assert.equal(
-      formatCollectivePricingSummary({ ...wbCard, min_paid_pathway_price_cents: 2500,
-        derived_has_paid_internal_content: true }),
-      'Free to join · pathways from $25 AUD',
+      formatCollectivePricingSummary({
+        ...wbCard, pricing_type: 'paid_monthly', pricing_amount_cents: 2500,
+      }),
+      'Membership · A$25/month',
     )
   })
 })

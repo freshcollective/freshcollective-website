@@ -6,6 +6,7 @@ import type { CollectivePaletteMeta } from '@/lib/collectivePalette'
 import { getPathwayCoverStyle } from '@/lib/coverArt'
 import { resolveMediaUrl, apiUrl } from '@/lib/api'
 import { isPathwayLocked, formatPathwayPrice, unlockCtaLabel } from '@/lib/pathwayAccess'
+import { loginReturnFor } from '@/lib/loginReturn'
 import { formatMoneyCents } from '@/lib/formatMoney'
 import { AboutBlockRenderer } from '@/components/spaces/AboutBlockRenderer'
 import { PlanRecoveryBanner } from '@/components/commerce/PlanRecoveryBanner'
@@ -85,15 +86,50 @@ export default async function PathwayAboutPage({ params }: Props) {
     : lowestOptionPrice
 
   const isAuthenticated = me !== null
+
+  // Why is this Pathway locked — a purchase, or a relationship?
+  //
+  // ``locked`` only ever meant "no access", and the CTA card read it
+  // as "needs buying". For ``included`` that was wrong in every
+  // detail. Life in Full Colour's 🍋 Know Yourself showed "Pay in
+  // full" with no price and an **Unlock** button under "Secure
+  // checkout via Stripe", for a Pathway that costs nothing beyond
+  // membership — and the button went nowhere: ``/checkout`` redirects
+  // when ``isPathwayLocked`` is false, which it is for ``included``, so
+  // the visitor was sent to the Pathway overview, which redirects a
+  // locked viewer back to this very page. A three-hop round trip
+  // landing where it started.
+  //
+  // ``isPathwayLocked`` is the authority on "is there something to
+  // buy" — the same predicate the checkout page and the card use — so
+  // asking it here is what keeps the three surfaces agreeing.
+  const needsPurchase = locked && isPathwayLocked(pathway.access_type)
+  // Locked with nothing to buy: membership is the missing piece.
+  const needsMembership = locked && !needsPurchase && !isComingSoon
+
+  // Where "Join to begin" goes, and it is two different places.
+  //
+  // Signed out: to sign in, and back to this page afterwards, where
+  // they will see the signed-in answer. Signed in but not a member: to
+  // the Collective's own About page, which is the one surface that
+  // knows how to let somebody in — free join, paid membership
+  // subscription, or a purchase-required door — and which refuses when
+  // they may not. Routing through it is what stops this panel becoming
+  // a second, ignorant joining door: a paid Collective's fee cannot be
+  // walked around by starting from a Pathway.
+  const membershipHref = isAuthenticated
+    ? `/spaces/${slug}/about`
+    : loginReturnFor(`/spaces/${slug}/pathways/${pathwaySlug}/about`)
   // Stage 2C — the arrangements the backend says are buyable today.
   // When there is at least one, this section replaces the headline
   // price and the "See ways to join" hop: a single amount could only
   // ever describe one arrangement, and with two live it was wrong
   // whichever one it named.
   const waysToJoin = pathway.ways_to_join ?? []
-  const showWaysToJoin = locked && !isComingSoon && waysToJoin.length > 0
+  const showWaysToJoin =
+    locked && !isComingSoon && waysToJoin.length > 0 && !needsMembership
 
-  const priceLabel = locked
+  const priceLabel = needsPurchase
     ? (showsBothDoors
         ? (lowestOpenPrice != null
             ? `From ${formatMoneyCents(lowestOpenPrice, pathway.currency ?? optionCurrency)}`
@@ -104,7 +140,7 @@ export default async function PathwayAboutPage({ params }: Props) {
               : publishedOptions.length > 0 ? `${publishedOptions.length} options available` : 'Multiple options')
           : formatPathwayPrice(pathway.price_cents, pathway.currency, pathway.billing_interval))
     : null
-  const unlockLabel = locked
+  const unlockLabel = needsPurchase
     ? (showsBothDoors
         // Both doors open, so neither "Choose your option" nor a bare
         // price is the whole truth. The checkout page states both.
@@ -262,12 +298,9 @@ export default async function PathwayAboutPage({ params }: Props) {
               <p className="mt-3 text-center text-[11px] text-black">
                 Secure checkout via Stripe
               </p>
-              <Link
-                href={`/spaces/${slug}/pathways/${pathwaySlug}`}
-                className="mt-3 block text-center text-[12px] text-black transition-colors hover:text-[color:var(--fc-accent,#0d9488)]"
-              >
-                {viewAllLabel(pathway)} &rarr;
-              </Link>
+              {/* No overview link here either: this block renders only
+                  for a locked viewer, and the overview redirects one
+                  back to this page. See the CTA card below. */}
             </div>
           )}
 
@@ -280,7 +313,21 @@ export default async function PathwayAboutPage({ params }: Props) {
           <div className="rounded-2xl border border-border bg-white p-6">
             <div className="mb-4 space-y-2">
               {/* Access badge */}
-              {locked ? (
+              {needsMembership ? (
+                /* Nothing to buy — this comes with belonging here. No
+                   price, because there is not one, and no mention of
+                   payment, because there is none to make. */
+                <>
+                  <p className="text-[15px] font-semibold text-navy-900">
+                    Included with Collective membership
+                  </p>
+                  <p className="text-[13px] leading-relaxed text-black">
+                    Join {space?.name ?? 'this collective'} to explore this{' '}
+                    {isKnowledgeGuide(pathway) ? 'guide' : 'pathway'} at no
+                    additional cost.
+                  </p>
+                </>
+              ) : needsPurchase ? (
                 <>
                   {priceLabel && (
                     <p className="font-serif text-2xl font-bold text-navy-900">{priceLabel}</p>
@@ -345,7 +392,19 @@ export default async function PathwayAboutPage({ params }: Props) {
                 </svg>
                 Coming soon
               </div>
-            ) : locked ? (
+            ) : needsMembership ? (
+              /* One action, and it is the real one. No Stripe line
+                 underneath: there is no payment for this Pathway, and
+                 whether joining the Collective itself costs anything is
+                 the Collective's own page to say. */
+              <Link
+                href={membershipHref}
+                className="block w-full rounded-full px-5 py-2.5 text-center text-[14px] font-semibold text-white transition-opacity hover:opacity-90"
+                style={{ background: 'linear-gradient(135deg, var(--fc-accent, #38A09E) 0%, var(--fc-accent-strong, #55B8B6) 100%)' }}
+              >
+                {isAuthenticated ? 'Join to begin' : 'Sign in to begin'} &rarr;
+              </Link>
+            ) : needsPurchase ? (
               <>
                 <Link
                   href={`/spaces/${slug}/pathways/${pathwaySlug}/checkout`}
@@ -383,13 +442,23 @@ export default async function PathwayAboutPage({ params }: Props) {
               </Link>
             )}
 
-            {/* Link to full pathway overview */}
-            <Link
-              href={`/spaces/${slug}/pathways/${pathwaySlug}`}
-              className="mt-3 block text-center text-[12px] text-black transition-colors hover:text-[color:var(--fc-accent,#0d9488)]"
-            >
-              {viewAllLabel(pathway)} →
-            </Link>
+            {/* Link to the full overview — only for a viewer the
+                overview will actually serve.
+                
+                It was unconditional, and for a locked viewer it was a
+                round trip: the overview redirects anybody without
+                access straight back to this page. Clicking it did
+                nothing, visibly. The main CTA above already names the
+                real next step, so a second link to a page that bounces
+                is worse than no link. */}
+            {!locked && !isComingSoon && (
+              <Link
+                href={`/spaces/${slug}/pathways/${pathwaySlug}`}
+                className="mt-3 block text-center text-[12px] text-black transition-colors hover:text-[color:var(--fc-accent,#0d9488)]"
+              >
+                {viewAllLabel(pathway)} →
+              </Link>
+            )}
           </div>
           )}
 

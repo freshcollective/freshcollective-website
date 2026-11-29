@@ -55,6 +55,7 @@ from sqlalchemy.orm import Session
 
 from app.models.platform import (
     CommunityPost,
+    CreatorMediaAsset,
     Event,
     EventSeries,
     Pathway,
@@ -210,7 +211,65 @@ def _media_key_is_public_cover(
         )
         .first()
     )
-    return series_ref is not None
+    if series_ref is not None:
+        return True
+    return _is_public_pathway_about_image(space, full_url, db)
+
+
+def _is_public_pathway_about_image(
+    space: Space, full_url: str, db: Session,
+) -> bool:
+    """Is this image part of a Pathway About page a non-member reads?
+
+    The About page is creator-written introduction copy, and since the
+    Pathway visibility split it is genuinely public for a
+    ``visibility='public'`` Pathway — that is what "publicly
+    discoverable" was agreed to mean. Its *images* were still
+    member-only, because this predicate only ever asked about cover
+    fields, so Life in Full Colour's 🍋 Know Yourself served its
+    About page to anyone and its About image to nobody: a 401 behind
+    every picture, for exactly the audience the page exists for.
+
+    Scoped as tightly as the page itself, and every clause earns its
+    place:
+
+    * the block must belong to a Pathway **in this Collective** — the
+      key lives under ``media/{this-slug}/…`` and only this
+      Collective's surfaces may publish it;
+    * that Pathway must be **publicly discoverable** — a members-only
+      Pathway's About page 404s a non-member, so its images must not
+      be the one part of it that answers;
+    * and **listed** — a draft or archived Pathway has no public page,
+      so neither do its images.
+
+    What this deliberately does **not** reach is step content.
+    ``PathwayStepBlock`` images stay where they were: behind
+    ``_check_pathway_access``, entitlement and all. Widening discovery
+    must never widen access, and an About page is the sales pitch
+    rather than the thing being sold.
+
+    Returning ``True`` grants nothing on its own — the caller still
+    applies ``_allow_if_publicly_visible_else_member``, so this does
+    nothing at all in a private or inactive Collective.
+    """
+    from app.models.platform import PathwayAboutBlock
+    from app.spaces import pathway_visibility
+
+    return db.query(
+        db.query(PathwayAboutBlock.id)
+        .join(Pathway, Pathway.id == PathwayAboutBlock.pathway_id)
+        .join(
+            CreatorMediaAsset,
+            CreatorMediaAsset.id == PathwayAboutBlock.media_asset_id,
+        )
+        .filter(
+            CreatorMediaAsset.file_url == full_url,
+            Pathway.space_id == space.id,
+            Pathway.status.in_(pathway_visibility.LISTED_STATUSES),
+            Pathway.visibility != pathway_visibility.VISIBILITY_MEMBERS,
+        )
+        .exists()
+    ).scalar() is True
 
 
 def _require_member_or_manager(

@@ -3,6 +3,10 @@ import type { JoinPolicy, PricingType } from '@/types/platform'
 // runner has to resolve: it has no tsconfig path mapping, so an
 // ``@/`` alias here breaks every test that imports this module.
 import { ONE_TIME_INTERVAL, formatRecurring } from './membership.ts'
+import {
+  chargesMembershipFee,
+  resolveArrangement,
+} from './membershipArrangement.ts'
 
 interface PricingSource {
   pricing_type: PricingType
@@ -36,6 +40,20 @@ function joinPolicyLabel(space: PricingSource): string | null {
     : null
 }
 
+/**
+ * What the membership line needs, and only that.
+ *
+ * Narrower than ``FullPricingSource`` on purpose: this shape cannot
+ * reach a Pathway, Gathering or Offering price, so the summary cannot
+ * start quoting one again by accident.
+ */
+export interface MembershipSummarySource extends PricingSource {
+  /** False for a Collective that is not openly joinable — entry is by
+   *  invitation or request. Read only to keep an invitation from
+   *  reading as though it waived a membership fee. */
+  is_public?: boolean
+}
+
 interface FullPricingSource extends PricingSource {
   /** Creator-manually-set flag indicating this collective has paid internal content. */
   has_paid_internal_content: boolean
@@ -55,53 +73,6 @@ interface FullPricingSource extends PricingSource {
    * Only shown when paid_content_summary is blank.
    */
   min_paid_pathway_price_cents?: number | null
-}
-
-/**
- * Pathway prices, and nothing else any more.
- *
- * Collective *membership* amounts moved to the shared membership
- * formatter, which names the currency ("A$29") instead of leaving a
- * bare "$" that five currencies share. This one is left as it was on
- * purpose: Pathway, Gathering, Offering and Payment Option pricing
- * are outside Stage 5A.4a's brief, and changing them here would be
- * the platform-wide money refactor it rules out. They carry the same
- * ambiguity and are worth the same treatment later.
- */
-function formatAmount(cents: number, currency: string): string {
-  const amount = (cents / 100).toFixed(0)
-  return `$${amount} ${currency || 'AUD'}`
-}
-
-/** True for a letter in upper case. Non-letters are neither, which
- *  is what makes "3 sessions" and "$20 passes" fall through
- *  untouched. */
-function isUpper(ch: string): boolean {
-  return ch !== '' && ch !== ch.toLowerCase() && ch === ch.toUpperCase()
-}
-
-/**
- * Lower-case the first character for inline embedding, e.g.
- * "Free to join · paid pathways available".
- *
- * Unless the summary opens on an acronym or a styled proper name,
- * which two leading capitals reliably signal. Lower-casing
- * unconditionally turned a creator's "EMBODY term access…" into
- * "eMBODY term access…" on the public Explore card and About row —
- * their own Collective's name, misspelt by us, on the page that
- * introduces it.
- *
- *   "Paid pathways available"  → "paid pathways available"
- *   "EMBODY term access"       → "EMBODY term access"
- *   "AI resources available"   → "AI resources available"
- *
- * Two capitals rather than one, because a single leading capital is
- * ordinary sentence case and lower-casing it is the whole point of
- * this helper.
- */
-function inlineCase(s: string): string {
-  if (isUpper(s.charAt(0)) && isUpper(s.charAt(1))) return s
-  return s.charAt(0).toLowerCase() + s.slice(1)
 }
 
 /** The join-cost label only — answers "What does it cost to join this collective?" */
@@ -140,63 +111,106 @@ export function formatCollectiveAccessLabel(space: PricingSource): string {
 }
 
 /**
- * Full public summary for Explore cards and the About quick-facts row.
+ * What it costs to belong here — and nothing about what is inside.
  *
- * effectiveHasPaidContent = has_paid_internal_content OR derived_has_paid_internal_content
+ * This used to append the cheapest Pathway price: "Free to join ·
+ * pathways from $180 AUD". Three things were wrong with that.
  *
- * Priority for the "· ..." suffix when paid content is present:
- *   1. paid_content_summary (creator-entered) — always wins when non-empty
- *   2. min_paid_pathway_price_cents (auto-derived) — used only when (1) is blank
- *   3. "paid pathways available" — generic last resort
+ * It read as the price of joining, which it was not. It was
+ * misleading for a Collective whose Pathways are mostly free or
+ * included — EMBODY and Life in Full Colour both quoted a number that
+ * described one paid Pathway out of several. And it only ever looked
+ * at Pathways, so a Collective selling Gatherings and Offerings was
+ * summarised by whichever Pathway happened to be cheapest, while a
+ * Collective selling nothing *but* Gatherings looked free of charge
+ * throughout.
+ *
+ * So the card now answers one question — what is the arrangement for
+ * joining this Collective — from the Collective's own membership
+ * configuration and from nothing else. No Payment Option, Pathway,
+ * Gathering or Offering price is consulted, which is what stops the
+ * number drifting away from the thing it claims to price.
+ *
+ * ``min_paid_pathway_price_cents`` is deliberately no longer read
+ * here. It is still used by ``formatPaidSeparatelyCopy`` below, where
+ * the sentence really is about what costs extra once you are inside.
+ *
+ * Honest while checkout is off, too. The line states the arrangement,
+ * not that it can be paid today — exactly as the creator-facing
+ * ``arrangementBlurb`` does — so it stays true whether or not
+ * ``PAID_COLLECTIVE_MEMBERSHIP_ENABLED`` is on, and the About page
+ * remains the place that says "not available yet" when somebody tries.
  */
 export function formatCollectivePricingSummary(space: FullPricingSource): string {
-  const {
-    pricing_type, pricing_currency,
-    has_paid_internal_content, derived_has_paid_internal_content,
-    paid_content_summary, min_paid_pathway_price_cents,
-  } = space
-  const currency = pricing_currency || 'AUD'
-  const accessLabel = formatCollectiveAccessLabel(space)
+  return formatCollectiveMembershipSummary(space)
+}
 
-  // A purchase-required Collective has already said the important
-  // thing. Appending "· pathways from $X" would read as a second,
-  // competing price for the same doorway.
-  if (joinPolicyLabel(space)) {
-    return accessLabel
+/**
+ * The membership line, from the membership arrangement.
+ *
+ * Reuses Stage 5A's ``resolveArrangement`` rather than re-reading the
+ * two columns, so the Explore card, the About quick-facts row and the
+ * creator's own Pricing tab cannot hold different opinions about what
+ * a Collective charges. That shared resolver is also what makes the
+ * purchase-required case come out right: it reads ``join_policy``
+ * first, so a Collective whose membership arrives with a purchase can
+ * never be summarised as free to join.
+ */
+export function formatCollectiveMembershipSummary(
+  space: MembershipSummarySource,
+): string {
+  const arrangement = resolveArrangement(space)
+  const currency = space.pricing_currency || 'AUD'
+  const amount = space.pricing_amount_cents
+
+  // An invitation does not waive a fee, so when both apply both are
+  // stated — and the money phrase loses its own separator so the line
+  // does not read with two.
+  //
+  // ``invite_only`` is a ``pricing_type``, mutually exclusive with the
+  // paid ones, so it cannot itself carry a price. The combination that
+  // *is* representable is a Collective that charges for membership and
+  // is not openly joinable (``is_public: false`` — entry by invitation
+  // or request). That one must not read as though the fee had gone
+  // away.
+  const invitationAlso =
+    space.is_public === false && chargesMembershipFee(arrangement)
+
+  const membership = (interval: string): string => {
+    if (!amount) {
+      // A paid arrangement with no amount saved yet. "Membership
+      // required" is the honest answer — inventing a price, or falling
+      // back to "Free to join", would each be a different lie.
+      return invitationAlso
+        ? 'Invitation required · membership required'
+        : 'Membership required'
+    }
+    const money = formatRecurring(amount, currency, interval)
+    return invitationAlso
+      ? `Invitation required · membership ${money}`
+      : `Membership · ${money}`
   }
 
-  if (pricing_type === 'invite_only' || pricing_type === 'coming_soon') {
-    return accessLabel
+  switch (arrangement) {
+    case 'paid_monthly':
+      return membership('month')
+    case 'paid_annual':
+      return membership('year')
+    case 'paid_one_time':
+      return membership(ONE_TIME_INTERVAL)
+    case 'purchase_required':
+      return 'Membership with purchase'
+    case 'invite_only':
+      return 'Invitation required'
+    case 'coming_soon':
+      // Retired, still readable. Left saying what it has always said
+      // rather than folded into a live arrangement, which would
+      // misreport a Collective that still holds it.
+      return 'Paid access coming soon'
+    case 'free':
+    default:
+      return 'Free to join'
   }
-
-  const effectivePaid = has_paid_internal_content || (derived_has_paid_internal_content ?? false)
-
-  if (pricing_type === 'free') {
-    if (!effectivePaid) {
-      return 'Free to join · all included'
-    }
-    // 1. Auto-derived pathway price wins when active paid pathways exist
-    if (min_paid_pathway_price_cents != null && min_paid_pathway_price_cents > 0) {
-      return `Free to join · pathways from ${formatAmount(min_paid_pathway_price_cents, currency)}`
-    }
-    // 2. Creator-entered copy fallback when no price is derivable
-    const manualSummary = paid_content_summary?.trim()
-    if (manualSummary) {
-      return `Free to join · ${inlineCase(manualSummary)}`
-    }
-    // 3. Generic fallback
-    return 'Free to join · paid content available'
-  }
-
-  // Paid collective
-  if (effectivePaid) {
-    const manualSummary = paid_content_summary?.trim()
-    if (manualSummary) {
-      return `${accessLabel} · ${inlineCase(manualSummary)}`
-    }
-    return `${accessLabel} · paid extras available`
-  }
-  return accessLabel
 }
 
 /**

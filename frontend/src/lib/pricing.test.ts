@@ -56,9 +56,12 @@ describe('a purchase-required Collective', () => {
   })
 
   test('says the same thing in the quick-facts row', () => {
+    // Wording agreed with the product decision that split the two
+    // columns; the point is unchanged — this Collective is not free to
+    // join, and the card must not imply it is.
     assert.equal(
       formatCollectivePricingSummary(embody),
-      'Membership comes with a purchase',
+      'Membership with purchase',
     )
   })
 
@@ -88,19 +91,26 @@ describe('an open Collective is untouched', () => {
     assert.equal(formatCollectiveAccessLabel(openCollective), 'Free to join')
   })
 
-  test('still gets its paid-content suffix', () => {
-    const summary = formatCollectivePricingSummary(openCollective)
-    assert.match(summary, /^Free to join · /)
-    assert.match(summary, /term access and in-person session bookings are paid separately$/)
+  test('says only what joining costs — nothing about what is inside', () => {
+    // The suffix is deliberately gone. It used to read "Free to join ·
+    // EMBODY term access and in-person session bookings are paid
+    // separately", or worse "· pathways from $180 AUD" — a number that
+    // described one paid Pathway and ignored Gatherings and Offerings
+    // entirely. The card answers one question now.
+    assert.equal(formatCollectivePricingSummary(openCollective), 'Free to join')
   })
 
-  test("an acronym in the suffix keeps its capitals", () => {
-    // A creator's own Collective name, misspelt by us, on the page
-    // that introduces it.
-    assert.match(
-      formatCollectivePricingSummary(openCollective),
-      /· EMBODY term access/,
-    )
+  test('no Pathway price can reach the card any more', () => {
+    // The specific misleading output, as a regression: EMBODY showed
+    // "pathways from $180 AUD" while most of its content is included
+    // with a term purchase.
+    const withPathwayPrice = {
+      ...openCollective, min_paid_pathway_price_cents: 18000,
+    }
+    const summary = formatCollectivePricingSummary(withPathwayPrice)
+    assert.equal(summary, 'Free to join')
+    assert.ok(!/180/.test(summary), 'a Pathway price reached the card')
+    assert.ok(!/pathways from/i.test(summary))
   })
 
   test('a Collective that has never heard of join_policy behaves as before', () => {
@@ -131,7 +141,7 @@ describe('an open Collective is untouched', () => {
     assert.equal(formatCollectiveAccessLabel(
       { ...base, pricing_type: 'paid_monthly', pricing_amount_cents: 2000 }),
       'A$20/month')
-    assert.equal(formatCollectivePricingSummary(base), 'Free to join · all included')
+    assert.equal(formatCollectivePricingSummary(base), 'Free to join')
   })
 })
 
@@ -180,49 +190,70 @@ describe('every surface that states the joining cost', () => {
 })
 
 
-describe('the inline suffix, character by character', () => {
-  /** The suffix is only reachable through the summary, so drive it
-   *  from there rather than exporting a private helper for tests. */
-  const suffixFor = (paid_content_summary: string) =>
-    formatCollectivePricingSummary({
-      ...openCollective, paid_content_summary,
-    }).replace('Free to join · ', '')
+describe("creator copy is never re-cased", () => {
+  /**
+   * ``inlineCase`` is gone with the suffix it served.
+   *
+   * It lower-cased the first letter of creator-written copy so it
+   * could be embedded after "Free to join · ", and carried a
+   * two-capitals rule because lower-casing unconditionally turned a
+   * creator's own "EMBODY term access" into "eMBODY term access" — on
+   * the public card that introduces their Collective. The joining line
+   * no longer embeds creator copy at all, so the helper had no caller
+   * left and was removed rather than kept warm.
+   *
+   * The lesson outlives it: the one place creator copy still surfaces
+   * is the Access card's paid-separately line, and that must return it
+   * exactly as written. These are the cases that used to need
+   * protecting, asserted against the surface that still shows them.
+   */
+  const paidSeparately = (paid_content_summary: string) =>
+    formatPaidSeparatelyCopy({ ...openCollective, paid_content_summary })
 
-  test('ordinary sentence case is lower-cased, as it always was', () => {
-    assert.equal(suffixFor('Paid pathways available'), 'paid pathways available')
-    assert.equal(suffixFor('Term passes sold separately'), 'term passes sold separately')
+  test('a proper name or acronym keeps its capitals', () => {
+    for (const written of [
+      'EMBODY term access',
+      'AI resources available',
+      'NHS-funded places',
+      'ÉCOLE sessions',
+    ]) {
+      assert.equal(paidSeparately(written), written)
+    }
   })
 
-  test('two leading capitals mean an acronym or proper name — left alone', () => {
-    assert.equal(suffixFor('EMBODY term access'), 'EMBODY term access')
-    assert.equal(suffixFor('AI resources available'), 'AI resources available')
-    assert.equal(suffixFor('NHS-funded places'), 'NHS-funded places')
+  test('ordinary sentence case is also left alone', () => {
+    // The old helper lower-cased these for inline embedding. Nothing
+    // embeds them now, so they keep the capital the creator typed.
+    for (const written of [
+      'Paid pathways available',
+      'Access sold separately',
+      'Élan sessions',
+    ]) {
+      assert.equal(paidSeparately(written), written)
+    }
   })
 
-  test('a single leading capital is still ordinary sentence case', () => {
-    // The distinction the rule turns on: one capital is a sentence,
-    // two is a name.
-    assert.equal(suffixFor('Access sold separately'), 'access sold separately')
-    assert.equal(suffixFor('A few paid extras'), 'a few paid extras')
+  test('odd openings survive intact', () => {
+    for (const written of [
+      '3 paid pathways',
+      '$20 term passes',
+      '\u201cDeep Dive\u201d sold separately',
+      'X',
+    ]) {
+      assert.equal(paidSeparately(written), written)
+    }
   })
 
-  test('copy that already starts lower-case is unchanged', () => {
-    assert.equal(suffixFor('paid pathways available'), 'paid pathways available')
-  })
-
-  test('a non-letter opening is left exactly as written', () => {
-    assert.equal(suffixFor('3 paid pathways'), '3 paid pathways')
-    assert.equal(suffixFor('$20 term passes'), '$20 term passes')
-    assert.equal(suffixFor('“Deep Dive” sold separately'), '“Deep Dive” sold separately')
-  })
-
-  test('a one-character summary does not crash', () => {
-    assert.equal(suffixFor('X'), 'x')
-  })
-
-  test('accented capitals count as capitals', () => {
-    assert.equal(suffixFor('ÉCOLE sessions'), 'ÉCOLE sessions')
-    assert.equal(suffixFor('Élan sessions'), 'élan sessions')
+  test('and the joining line never carries creator copy at all', () => {
+    // The structural guarantee behind all of the above: whatever a
+    // creator writes, it cannot appear on the Explore card.
+    const summary = formatCollectivePricingSummary({
+      ...openCollective,
+      paid_content_summary: 'EMBODY term access',
+      min_paid_pathway_price_cents: 18000,
+    })
+    assert.ok(!summary.includes('EMBODY'))
+    assert.ok(!summary.includes('term access'))
   })
 })
 
@@ -268,9 +299,13 @@ describe('a payment-options Pathway with a stale legacy price', () => {
     }],
   }
 
-  test('the quick-facts row quotes $4, never $5', () => {
+  test('the quick-facts row no longer quotes a Pathway price at all', () => {
     const summary = formatCollectivePricingSummary(staleCollective)
-    assert.equal(summary, 'Free to join · pathways from $4 AUD')
+    assert.equal(summary, 'Free to join')
+    // The stale-price defect cannot reach this surface any more,
+    // because no content price does. The Access card below is still
+    // where that bug has to be guarded, and still is.
+    assert.ok(!/\$4|\$5/.test(summary), summary)
     assert.ok(!summary.includes('$5'), summary)
   })
 
@@ -288,9 +323,10 @@ describe('a payment-options Pathway with a stale legacy price', () => {
       !formatPaidSeparatelyCopy(staleCollective)
         .includes('Paid pathways available separately'),
     )
-    assert.match(
-      formatCollectivePricingSummary(staleCollective),
-      /pathways from \$/,
+    // The joining line carries no content price of any kind now, so
+    // this half of the pair asserts the absence instead.
+    assert.ok(
+      !/pathways from \$/.test(formatCollectivePricingSummary(staleCollective)),
     )
   })
 
@@ -339,10 +375,13 @@ describe('an Option priced by its own columns still renders', () => {
     }],
   }
 
-  test('the quick-facts row shows it', () => {
+  test('the quick-facts row shows no Option price', () => {
+    // Life in Full Colour, as reported: the card quoted a Pathway
+    // price while two of its three Pathways are included with
+    // membership.
     assert.equal(
       formatCollectivePricingSummary(payInFullCollective),
-      'Free to join · pathways from $2 AUD',
+      'Free to join',
     )
   })
 
@@ -372,10 +411,13 @@ describe('a legacy Pathway still prices normally', () => {
     }],
   }
 
-  test('the quick-facts row shows the backend-derived minimum', () => {
+  test('the quick-facts row ignores the backend-derived minimum', () => {
+    // It is still the right number, and the Access card below still
+    // quotes it. The joining line is simply no longer where a content
+    // price belongs.
     assert.equal(
       formatCollectivePricingSummary(legacyCollective),
-      'Free to join · pathways from $18 AUD',
+      'Free to join',
     )
   })
 
@@ -386,7 +428,10 @@ describe('a legacy Pathway still prices normally', () => {
     )
   })
 
-  test('a Collective with nothing paid inside is unchanged', () => {
+  test('a Collective with nothing paid inside reads the same as one with', () => {
+    // Which is the point: the joining line does not vary with what is
+    // inside. It used to say "· all included" here and "· pathways
+    // from $X" otherwise.
     assert.equal(
       formatCollectivePricingSummary({
         ...openCollective,
@@ -394,7 +439,7 @@ describe('a legacy Pathway still prices normally', () => {
         paid_content_summary: null,
         min_paid_pathway_price_cents: null,
       }),
-      'Free to join · all included',
+      'Free to join',
     )
   })
 })
@@ -437,16 +482,18 @@ describe('creator-supplied copy keeps its precedence', () => {
     )
   })
 
-  test('the quick-facts row still prefers the price for a free Collective', () => {
-    // Pre-existing and deliberate asymmetry with the Access card. Pinned
-    // so the refactor is visibly not a behaviour change.
+  test('the quick-facts row prefers neither — it quotes no content price', () => {
+    // There used to be a deliberate asymmetry here: the Access card
+    // preferred the creator's copy while this row preferred the derived
+    // price. The asymmetry is gone because this row no longer quotes
+    // either.
     assert.equal(
       formatCollectivePricingSummary({
         ...openCollective,
         paid_content_summary: 'Term passes sold separately',
         min_paid_pathway_price_cents: 200,
       }),
-      'Free to join · pathways from $2 AUD',
+      'Free to join',
     )
   })
 })
@@ -768,5 +815,156 @@ describe('membershipAmountToInput — the reload half of the defect', () => {
         `round trip failed for ${cents}`,
       )
     }
+  })
+})
+
+
+/**
+ * The membership line on an Explore card, arrangement by arrangement.
+ *
+ * The card used to describe what was *inside* a Collective — "Free to
+ * join · pathways from $180 AUD" — which priced one paid Pathway,
+ * ignored Gatherings and Offerings entirely, and read as the price of
+ * joining. It now answers one question from the Collective's own
+ * membership configuration and from nothing else.
+ */
+describe('the Explore card states the membership arrangement', () => {
+  const base = {
+    pricing_type: 'free' as const,
+    pricing_amount_cents: null,
+    pricing_currency: 'AUD',
+    join_policy: 'open' as const,
+    has_paid_internal_content: false,
+    paid_content_summary: null,
+    min_paid_pathway_price_cents: null,
+    is_public: true,
+  }
+
+  test('free membership', () => {
+    assert.equal(formatCollectivePricingSummary(base), 'Free to join')
+  })
+
+  test('paid monthly, annual and one-time name their interval', () => {
+    assert.equal(
+      formatCollectivePricingSummary({
+        ...base, pricing_type: 'paid_monthly', pricing_amount_cents: 599,
+      }),
+      'Membership · A$5.99/month',
+    )
+    assert.equal(
+      formatCollectivePricingSummary({
+        ...base, pricing_type: 'paid_annual', pricing_amount_cents: 9900,
+      }),
+      'Membership · A$99/year',
+    )
+    assert.equal(
+      formatCollectivePricingSummary({
+        ...base, pricing_type: 'paid_one_time', pricing_amount_cents: 19900,
+      }),
+      'Membership · A$199 once',
+    )
+  })
+
+  test('the currency is named, never a bare dollar sign', () => {
+    // At least five currencies use "$". The membership formatter
+    // disambiguates and every money surface shares it.
+    assert.equal(
+      formatCollectivePricingSummary({
+        ...base, pricing_type: 'paid_monthly', pricing_amount_cents: 2900,
+        pricing_currency: 'USD',
+      }),
+      'Membership · US$29/month',
+    )
+  })
+
+  test('membership that comes with a purchase is never free to join', () => {
+    assert.equal(
+      formatCollectivePricingSummary({
+        ...base, join_policy: 'purchase_required',
+      }),
+      'Membership with purchase',
+    )
+  })
+
+  test('invite only', () => {
+    assert.equal(
+      formatCollectivePricingSummary({ ...base, pricing_type: 'invite_only' }),
+      'Invitation required',
+    )
+  })
+
+  test('an invitation never reads as waiving the fee', () => {
+    // Both facts, or neither is safe to state. A Collective that
+    // charges and is not openly joinable must not look free, and must
+    // not look open.
+    const summary = formatCollectivePricingSummary({
+      ...base, pricing_type: 'paid_monthly', pricing_amount_cents: 2900,
+      is_public: false,
+    })
+    assert.equal(summary, 'Invitation required · membership A$29/month')
+    assert.ok(summary.includes('A$29'), 'the fee disappeared')
+    assert.ok(summary.includes('Invitation'), 'the invitation disappeared')
+  })
+
+  test('a free private Collective still just reads Free to join', () => {
+    // No fee to preserve, so nothing to qualify.
+    assert.equal(
+      formatCollectivePricingSummary({ ...base, is_public: false }),
+      'Free to join',
+    )
+  })
+
+  test('a paid arrangement with no amount saved says so, and does not guess', () => {
+    // Half-configured. Inventing a price and falling back to "Free to
+    // join" would each be a different lie.
+    const summary = formatCollectivePricingSummary({
+      ...base, pricing_type: 'paid_monthly', pricing_amount_cents: null,
+    })
+    assert.equal(summary, 'Membership required')
+    assert.ok(!summary.includes('Free'))
+  })
+
+  test('the retired pricing type still renders its own state', () => {
+    assert.equal(
+      formatCollectivePricingSummary({ ...base, pricing_type: 'coming_soon' }),
+      'Paid access coming soon',
+    )
+  })
+
+  test('a legacy row with no join_policy behaves as it always did', () => {
+    for (const join_policy of [undefined, null]) {
+      assert.equal(
+        formatCollectivePricingSummary({ ...base, join_policy } as never),
+        'Free to join',
+      )
+    }
+  })
+
+  test('nothing inside the Collective can change the line', () => {
+    // The structural guarantee. Every content-pricing input set at
+    // once, and the answer is still only about joining.
+    assert.equal(
+      formatCollectivePricingSummary({
+        ...base,
+        has_paid_internal_content: true,
+        paid_content_summary: 'Term passes sold separately',
+        min_paid_pathway_price_cents: 18000,
+      }),
+      'Free to join',
+    )
+  })
+
+  test('the wording does not depend on whether checkout is live', () => {
+    // There is no flag input, and that is the point: the line states
+    // the arrangement, so it stays true whether or not
+    // PAID_COLLECTIVE_MEMBERSHIP_ENABLED is on. The About page is
+    // where "not available yet" is said, to somebody who tried.
+    const src = read('lib/pricing.ts')
+    const i = src.indexOf('export function formatCollectiveMembershipSummary')
+    const body = src.slice(i, src.indexOf('\n}', i))
+    assert.ok(
+      !/enabled|flag|billing_enabled/i.test(body),
+      'the card reads a feature flag',
+    )
   })
 })
