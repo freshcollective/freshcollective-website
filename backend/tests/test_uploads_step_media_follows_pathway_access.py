@@ -38,6 +38,7 @@ boundary this fix runs alongside.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
@@ -125,11 +126,12 @@ def member(db, space, user, *, status=SpaceMembershipStatus.active,
     return row
 
 
-def entitle(db, space, pathway, user, *, status=EntitlementStatus.active):
+def entitle(db, space, pathway, user, *, status=EntitlementStatus.active,
+            ends_at=None):
     db.add(PathwayEntitlement(
         id=str(uuid.uuid4()), user_id=user.id, space_id=space.id,
         pathway_id=pathway.id, source=EntitlementSource.one_time_purchase,
-        status=status,
+        status=status, ends_at=ends_at,
     ))
     db.flush()
 
@@ -299,6 +301,38 @@ class TestRestrictedPathwaysKeepTheirImages:
         entitle(db, space, pathway, u, status=EntitlementStatus.revoked)
         assert allowed(key, u, db) is False
 
+    def test_an_expired_entitlement_refuses_too(
+        self, db, collective, make_user,
+    ):
+        """Expiry is a *different clause* from revocation.
+
+        ``has_active_pathway_entitlement`` requires ``status ==
+        active`` **and** ``ends_at`` in the future, so a row that is
+        still ``active`` but has run out is the case a status-only
+        test would miss entirely. Worth its own test because the two
+        fail for different reasons and only one of them is obvious.
+        """
+        space, _, pathway, key = self._setup(db, collective, "one_time")
+        u = make_user()
+        member(db, space, u)
+        entitle(db, space, pathway, u,
+                status=EntitlementStatus.active,
+                ends_at=datetime.utcnow() - timedelta(days=1))
+        assert allowed(key, u, db) is False
+        assert content_allowed(u, pathway, space, db) is False
+
+    def test_an_entitlement_with_a_future_end_still_works(
+        self, db, collective, make_user,
+    ):
+        """The other half of the same clause, so the test above is
+        measuring expiry rather than the presence of ``ends_at``."""
+        space, _, pathway, key = self._setup(db, collective, "one_time")
+        u = make_user()
+        member(db, space, u)
+        entitle(db, space, pathway, u,
+                ends_at=datetime.utcnow() + timedelta(days=30))
+        assert allowed(key, u, db) is True
+
     def test_included_with_offer_refuses_without_the_unlock(
         self, db, collective, make_user,
     ):
@@ -443,3 +477,104 @@ class TestOneImageInTwoPathways:
             add_step_image(
                 db, make_pathway(db, space, access_type=access_type), asset)
         assert allowed(key, make_user(), db) is False
+
+
+# ---------------------------------------------------------------------------
+# After a creator changes the settings
+# ---------------------------------------------------------------------------
+
+
+class TestASettingsChangeTakesEffectImmediately:
+    """Nothing is cached, denormalised or copied.
+
+    Every test above sets a Pathway up in one state and asks once. That
+    leaves a real question unanswered: does the answer *move* when a
+    creator changes their mind? It has to, because the whole fix is a
+    live join rather than a stored grant — but "it should" is not a
+    test, and a future optimisation that memoised the lookup would pass
+    everything above while silently serving yesterday's rules.
+
+    These flip the settings mid-test and re-ask with no new fixture.
+    """
+
+    @pytest.fixture
+    def setup(self, db, collective, make_user):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free",
+                              visibility="public")
+        add_step_image(db, pathway, asset)
+        return space, owner, pathway, key, make_user()
+
+    def test_free_to_included_closes_the_image(self, db, setup):
+        space, _owner, pathway, key, stranger = setup
+        assert allowed(key, stranger, db) is True
+        pathway.access_type = "included"
+        db.flush()
+        assert allowed(key, stranger, db) is False
+
+    def test_included_back_to_free_reopens_it(self, db, setup):
+        space, _owner, pathway, key, stranger = setup
+        pathway.access_type = "included"
+        db.flush()
+        assert allowed(key, stranger, db) is False
+        pathway.access_type = "free"
+        db.flush()
+        assert allowed(key, stranger, db) is True
+
+    def test_free_to_paid_closes_it_until_entitled(self, db, setup):
+        space, _owner, pathway, key, stranger = setup
+        assert allowed(key, stranger, db) is True
+        pathway.access_type = "one_time"
+        db.flush()
+        assert allowed(key, stranger, db) is False
+        entitle(db, space, pathway, stranger)
+        assert allowed(key, stranger, db) is True
+
+    def test_publishing_and_unpublishing_moves_with_it(self, db, setup):
+        space, _owner, pathway, key, stranger = setup
+        assert allowed(key, stranger, db) is True
+        pathway.status = "draft"
+        db.flush()
+        assert allowed(key, stranger, db) is False, (
+            "an unpublished Pathway's images must close with it"
+        )
+        pathway.status = "active"
+        db.flush()
+        assert allowed(key, stranger, db) is True
+
+    def test_a_visibility_change_does_not_move_image_access(self, db, setup):
+        """Visibility governs *discovery*, not access — the Stage 191
+        split — so flipping it must not open or close a step image.
+
+        The page is what refuses an undiscoverable Pathway. Asserted
+        here because this fix sits one layer under that split, and the
+        tempting mistake would be to read visibility in the authoriser
+        too.
+        """
+        space, _owner, pathway, key, stranger = setup
+        before = allowed(key, stranger, db)
+        pathway.visibility = "members"
+        db.flush()
+        assert allowed(key, stranger, db) == before
+        pathway.visibility = "public"
+        db.flush()
+        assert allowed(key, stranger, db) == before
+
+    def test_removing_the_image_from_the_step_closes_it(self, db, setup):
+        """The grant follows the *reference*. Take the block away and
+        the key is an unreferenced library image again — work in
+        progress, member-only."""
+        from app.models.platform import PathwayStepBlock
+        space, owner, pathway, key, stranger = setup
+        assert allowed(key, stranger, db) is True
+        step_ids = [
+            r[0] for r in db.query(PathwayStep.id)
+            .filter(PathwayStep.pathway_id == pathway.id)
+        ]
+        db.query(PathwayStepBlock).filter(
+            PathwayStepBlock.step_id.in_(step_ids),
+        ).delete(synchronize_session=False)
+        db.flush()
+        assert allowed(key, stranger, db) is False
+        assert allowed(key, owner, db) is True
