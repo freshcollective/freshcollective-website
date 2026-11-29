@@ -387,18 +387,34 @@ def _authorise_step_resource(user: User, file_path: str, db: Session) -> None:
 
 
 def _authorise_media(user: User, file_path: str, db: Session) -> None:
-    """media/… namespace — three sub-cases:
+    """media/… namespace — five sub-cases:
 
       * ``media/world-guide/…`` — editorial help content, any
         authenticated user.
       * ``media/{slug}/community/…`` — community post / comment images;
         require active membership in that Space.
-      * ``media/{slug}/…`` (Media Library) — active membership in that
-        Space, *unless* the key is in use as a cover that renders to
-        non-members, in which case the public rule applies instead.
-        See ``_media_key_is_public_cover``. Paid-pathway
-        asset-reference analysis is deliberately NOT applied here; see
-        the launch report §7 for the deferred tightening.
+      * ``media/{slug}/…`` **in use as a cover** a non-member sees —
+        the public rule, which still requires membership when the
+        Collective is private or inactive. See
+        ``_media_key_is_public_cover``.
+      * ``media/{slug}/…`` **in use inside a Pathway** — the
+        Pathway's own access rule, through the same
+        ``_check_pathway_access`` the step endpoint calls. See
+        ``_pathways_using_media_in_content``.
+      * ``media/{slug}/…`` otherwise (Media Library) — active
+        membership in that Space.
+
+    The Pathway sub-case is why the "deferred asset-reference
+    analysis" note that used to sit here is gone: it is done.
+
+    What it fixed, reported on EMBODY's 🌟 Free Monthly Challenges: a
+    signed-in visitor could read a **free** Pathway's step text and not
+    its images. ``_check_pathway_access`` returns for
+    ``access_type == "free"`` without asking about membership, while
+    this function required an active membership for anything under
+    ``media/{slug}/…`` — so the key's *namespace* was deciding what its
+    *use* had already decided, exactly as it had been for covers one
+    case above. Both now ask the surface that publishes the image.
 
     The Collective is identified by a whole path segment and nothing
     else. There used to be a fallback that read a *trailing* substring:
@@ -450,12 +466,124 @@ def _authorise_media(user: User, file_path: str, db: Session) -> None:
     # In use as a cover on a surface a non-member can reach? Then the
     # same rule the dedicated cover namespaces use, which still
     # requires membership when the Collective is private or inactive.
-    # Everything else in the library stays member-only.
     if _media_key_is_public_cover(space, f"/api/uploads/{file_path}", db):
         _allow_if_publicly_visible_else_member(user, space, db)
         return
 
+    # In use *inside* a Pathway? Then the Pathway's own access rule,
+    # which is the authority on who may read its content.
+    #
+    # Asked after the cover check because a key can be both, and a
+    # cover genuinely renders on public surfaces where the content
+    # does not.
+    pathways = _pathways_using_media_in_content(space, file_path, db)
+    if pathways:
+        _require_access_to_any_pathway(user, pathways, space, db)
+        return
+
+    # Nothing published it. An unreferenced Asset Library image is
+    # work in progress, and stays member-only.
     _require_member_or_manager(user, space, db)
+
+
+def _pathways_using_media_in_content(
+    space: Space, file_path: str, db: Session,
+) -> list[Pathway]:
+    """Pathways whose *step content* renders this media key.
+
+    Three references count, and they are the three places a creator
+    can put an image inside a Pathway:
+
+      * ``PathwayStepBlock.media_asset_id`` — an image, audio or file
+        block in a step;
+      * ``PathwayStep.banner_image_url`` — a step's banner;
+      * ``PathwaySection.banner_image_url`` — a section's banner.
+
+    Deliberately **not** ``PathwayAboutBlock``: the About page is the
+    public introduction and the cover check above already covers its
+    images, on its own narrower terms. About and content are different
+    surfaces with different audiences, which is the whole reason this
+    function exists.
+
+    Scoped to this Collective, like every other lookup here. The key
+    belongs to the Collective in its path, and a reference from
+    somebody else's Pathway must not decide who may read it.
+    """
+    from app.models.platform import (
+        CreatorMediaAsset, PathwaySection, PathwayStepBlock,
+    )
+
+    full_url = f"/api/uploads/{file_path}"
+
+    asset_ids = [
+        row[0] for row in db.query(CreatorMediaAsset.id).filter(
+            CreatorMediaAsset.space_id == space.id,
+            CreatorMediaAsset.file_url == full_url,
+        )
+    ]
+
+    pathway_ids: set[str] = set()
+    if asset_ids:
+        for row in (
+            db.query(PathwayStep.pathway_id)
+            .join(PathwayStepBlock, PathwayStepBlock.step_id == PathwayStep.id)
+            .filter(PathwayStepBlock.media_asset_id.in_(asset_ids))
+            .distinct()
+        ):
+            pathway_ids.add(row[0])
+    for row in (
+        db.query(PathwayStep.pathway_id)
+        .filter(PathwayStep.banner_image_url == full_url)
+        .distinct()
+    ):
+        pathway_ids.add(row[0])
+    for row in (
+        db.query(PathwaySection.pathway_id)
+        .filter(PathwaySection.banner_image_url == full_url)
+        .distinct()
+    ):
+        pathway_ids.add(row[0])
+
+    if not pathway_ids:
+        return []
+    return (
+        db.query(Pathway)
+        .filter(Pathway.id.in_(pathway_ids), Pathway.space_id == space.id)
+        .all()
+    )
+
+
+def _require_access_to_any_pathway(
+    user: User, pathways: list[Pathway], space: Space, db: Session,
+) -> None:
+    """Allow if the viewer may read **any** Pathway using this image.
+
+    One image can appear in several Pathways, and a creator who reuses
+    a photograph in a free Pathway and a paid one has already published
+    it to whoever can open the free one. Refusing them because the
+    *other* Pathway is paid would hide an image they are entitled to
+    see, so the rule is permissive across the set and strict within
+    each member of it.
+
+    Every answer comes from ``_check_pathway_access`` — the same
+    function the step endpoint itself calls — so free, included,
+    ``included_with_offer``, one-time, subscription, draft, archived
+    and the creator/owner/admin short-circuits all behave here exactly
+    as they do on the page. That identity is the point: this fix exists
+    because the two had drifted apart, and reimplementing the rule is
+    how they would drift again.
+    """
+    from app.spaces.routes import _check_pathway_access
+
+    for pathway in pathways:
+        try:
+            _check_pathway_access(user, pathway, space, db)
+            return
+        except HTTPException:
+            continue
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN, detail=_DENIED_DETAIL,
+    )
 
 
 # ---------------------------------------------------------------------------

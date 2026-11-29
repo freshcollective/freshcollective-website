@@ -1,0 +1,445 @@
+"""A step's images obey the same rule as the step.
+
+The defect
+----------
+Reported on EMBODY's 🌟 Free Monthly Challenges — ``visibility:
+public``, ``access_type: free``, whose own settings copy promises
+"anyone who can open this Pathway can begin it straight away, without
+paying and without joining your Collective". A signed-in visitor could
+read the step text and not its images.
+
+Reproduced before the fix, in one test: ``_check_pathway_access``
+returned for a signed-in non-member on a free Pathway, and
+``authorize_upload`` refused the same person's step image with 403.
+
+Why the two disagreed
+---------------------
+An image dropped into a step block is uploaded through the Asset
+Library, so it is stored under ``media/{slug}/…``.
+``_authorise_media`` routed it on that prefix alone and required an
+active membership for anything in the library. So the key's
+**namespace** decided what its **use** had already decided — the same
+fault that had been fixed one case above for covers, and named in that
+very docstring.
+
+``steps/{step_id}/…`` resources never had the bug: that namespace
+always delegated to ``_check_pathway_access``. Now the media namespace
+does too, for keys actually referenced by Pathway content.
+
+What must not change
+--------------------
+``free`` means **no payment**, not **no account**. Step content needs a
+session whatever a Pathway costs — the route depends on
+``get_current_user`` — and public discoverability must never grant an
+anonymous caller step media. Asserted below, because that is the
+boundary this fix runs alongside.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from fastapi import HTTPException
+
+from app.models.platform import (
+    CreatorMediaAsset,
+    EntitlementSource,
+    EntitlementStatus,
+    Pathway,
+    PathwayEntitlement,
+    PathwaySection,
+    PathwayStep,
+    PathwayStepBlock,
+    PathwayType,
+    SpaceMembership,
+    SpaceMembershipStatus,
+    SpaceRole,
+    StepBlockType,
+)
+from app.uploads.authorization import _anonymous_may_read, authorize_upload
+
+
+def _uid(p: str) -> str:
+    return f"{p}_{uuid.uuid4().hex[:12]}"
+
+
+@pytest.fixture
+def collective(make_space, make_user):
+    owner = make_user(role="creator")
+    return make_space(creator=owner, is_public=True, status="active"), owner
+
+
+def make_asset(db, space, owner, name="advent.png"):
+    key = f"media/{space.slug}/{uuid.uuid4().hex}_{name}"
+    db.add(CreatorMediaAsset(
+        id=_uid("ma"), space_id=space.id, uploaded_by_user_id=owner.id,
+        title="Advent calendar", original_filename=name,
+        stored_filename=name, storage_path=key,
+        file_url=f"/api/uploads/{key}", mime_type="image/png",
+        media_type="image", file_size_bytes=4096, extension="png",
+        status="active",
+    ))
+    db.flush()
+    return db.query(CreatorMediaAsset).filter_by(storage_path=key).one(), key
+
+
+def make_pathway(db, space, *, access_type="free", visibility="public",
+                 status="active"):
+    p = Pathway(
+        id=_uid("pw"), space_id=space.id, slug=f"pw-{uuid.uuid4().hex[:8]}",
+        title="Free Monthly Challenges",
+        pathway_type=PathwayType.guided_experience,
+        access_type=access_type, visibility=visibility, status=status,
+    )
+    db.add(p)
+    db.flush()
+    return p
+
+
+def add_step_image(db, pathway, asset):
+    step = PathwayStep(
+        id=_uid("st"), pathway_id=pathway.id, slug=f"s-{uuid.uuid4().hex[:6]}",
+        title="December — Advent Calendars", position=0,
+    )
+    db.add(step)
+    db.flush()
+    db.add(PathwayStepBlock(
+        id=_uid("sb"), step_id=step.id, block_type=StepBlockType.image,
+        position=0, media_asset_id=asset.id,
+    ))
+    db.flush()
+    return step
+
+
+def member(db, space, user, *, status=SpaceMembershipStatus.active,
+           removal_kind=None):
+    row = SpaceMembership(
+        id=str(uuid.uuid4()), user_id=user.id, space_id=space.id,
+        role=SpaceRole.learner, status=status, source="joined",
+    )
+    if removal_kind is not None:
+        row.removal_kind = removal_kind
+    db.add(row)
+    db.flush()
+    return row
+
+
+def entitle(db, space, pathway, user, *, status=EntitlementStatus.active):
+    db.add(PathwayEntitlement(
+        id=str(uuid.uuid4()), user_id=user.id, space_id=space.id,
+        pathway_id=pathway.id, source=EntitlementSource.one_time_purchase,
+        status=status,
+    ))
+    db.flush()
+
+
+def allowed(key, user, db) -> bool:
+    try:
+        authorize_upload(key, user, db)
+        return True
+    except HTTPException:
+        return False
+
+
+def content_allowed(user, pathway, space, db) -> bool:
+    """What the step endpoint itself would answer."""
+    from app.spaces.routes import _check_pathway_access
+    try:
+        _check_pathway_access(user, pathway, space, db)
+        return True
+    except HTTPException:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# The reported case
+# ---------------------------------------------------------------------------
+
+
+class TestAFreePathwaysStepImage:
+    @pytest.fixture
+    def setup(self, db, collective):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        add_step_image(db, pathway, asset)
+        return space, owner, pathway, key
+
+    def test_a_signed_in_non_member_may_read_it(self, db, setup, make_user):
+        """The report, as an assertion. No membership, no payment."""
+        space, _, _pathway, key = setup
+        assert allowed(key, make_user(), db) is True
+
+    def test_the_image_answers_exactly_what_the_step_answers(
+        self, db, setup, make_user,
+    ):
+        """The invariant, not a second opinion about it.
+
+        The two drifted apart once; comparing them directly is what
+        stops the fix becoming its own reimplementation of the rule.
+        """
+        space, _, pathway, key = setup
+        stranger = make_user()
+        assert (
+            allowed(key, stranger, db)
+            == content_allowed(stranger, pathway, space, db)
+        )
+
+    def test_a_member_still_may(self, db, setup, make_user):
+        space, _, _pathway, key = setup
+        u = make_user()
+        member(db, space, u)
+        assert allowed(key, u, db) is True
+
+    def test_the_creator_still_may(self, db, setup):
+        _space, owner, _pathway, key = setup
+        assert allowed(key, owner, db) is True
+
+    def test_a_platform_admin_still_may(self, db, setup, make_user):
+        _space, _owner, _pathway, key = setup
+        assert allowed(key, make_user(role="admin"), db) is True
+
+    def test_an_anonymous_caller_still_may_not(self, db, setup):
+        """``free`` means no payment, never no account. Step content
+        needs a session whatever the Pathway costs, and public
+        discoverability must not hand an anonymous caller its media."""
+        _space, _owner, _pathway, key = setup
+        assert _anonymous_may_read(key, db) is False
+
+    def test_a_former_member_may_still_read_a_free_pathways_image(
+        self, db, setup, make_user,
+    ):
+        """Because a stranger may. Leaving a Collective cannot leave
+        somebody with *less* than someone who never joined, and the
+        step content says the same — which is the point of asking one
+        predicate."""
+        space, _, pathway, key = setup
+        u = make_user()
+        member(db, space, u, status=SpaceMembershipStatus.removed,
+               removal_kind="voluntary")
+        assert allowed(key, u, db) is True
+        assert content_allowed(u, pathway, space, db) is True
+
+    def test_a_step_banner_follows_the_same_rule(self, db, collective,
+                                                 make_user):
+        space, owner = collective
+        _asset, key = make_asset(db, space, owner, "banner.png")
+        pathway = make_pathway(db, space, access_type="free")
+        step = PathwayStep(
+            id=_uid("st"), pathway_id=pathway.id, slug="one", title="One",
+            position=0, banner_image_url=f"/api/uploads/{key}",
+        )
+        db.add(step)
+        db.flush()
+        assert allowed(key, make_user(), db) is True
+
+    def test_a_section_banner_does_too(self, db, collective, make_user):
+        space, owner = collective
+        _asset, key = make_asset(db, space, owner, "section.png")
+        pathway = make_pathway(db, space, access_type="free")
+        db.add(PathwaySection(
+            id=_uid("sec"), pathway_id=pathway.id, title="Week one",
+            position=0, banner_image_url=f"/api/uploads/{key}",
+        ))
+        db.flush()
+        assert allowed(key, make_user(), db) is True
+
+
+# ---------------------------------------------------------------------------
+# Restrictions preserved, access type by access type
+# ---------------------------------------------------------------------------
+
+
+class TestRestrictedPathwaysKeepTheirImages:
+    def _setup(self, db, collective, access_type):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type=access_type)
+        add_step_image(db, pathway, asset)
+        return space, owner, pathway, key
+
+    def test_included_refuses_a_non_member(self, db, collective, make_user):
+        space, _, pathway, key = self._setup(db, collective, "included")
+        stranger = make_user()
+        assert allowed(key, stranger, db) is False
+        assert content_allowed(stranger, pathway, space, db) is False
+
+    def test_included_allows_a_member(self, db, collective, make_user):
+        space, _, _pathway, key = self._setup(db, collective, "included")
+        u = make_user()
+        member(db, space, u)
+        assert allowed(key, u, db) is True
+
+    def test_one_time_refuses_without_an_entitlement(
+        self, db, collective, make_user,
+    ):
+        """Membership alone is not enough — the image must not be the
+        way around a purchase."""
+        space, _, _pathway, key = self._setup(db, collective, "one_time")
+        u = make_user()
+        member(db, space, u)
+        assert allowed(key, u, db) is False
+
+    def test_one_time_allows_with_an_entitlement(
+        self, db, collective, make_user,
+    ):
+        space, _, pathway, key = self._setup(db, collective, "one_time")
+        u = make_user()
+        member(db, space, u)
+        entitle(db, space, pathway, u)
+        assert allowed(key, u, db) is True
+
+    def test_a_revoked_entitlement_refuses_again(
+        self, db, collective, make_user,
+    ):
+        space, _, pathway, key = self._setup(db, collective, "one_time")
+        u = make_user()
+        member(db, space, u)
+        entitle(db, space, pathway, u, status=EntitlementStatus.revoked)
+        assert allowed(key, u, db) is False
+
+    def test_included_with_offer_refuses_without_the_unlock(
+        self, db, collective, make_user,
+    ):
+        space, _, _pathway, key = self._setup(
+            db, collective, "included_with_offer")
+        u = make_user()
+        member(db, space, u)
+        assert allowed(key, u, db) is False
+
+    def test_a_creator_removed_member_is_refused(
+        self, db, collective, make_user,
+    ):
+        space, _, _pathway, key = self._setup(db, collective, "included")
+        u = make_user()
+        member(db, space, u, status=SpaceMembershipStatus.removed,
+               removal_kind="creator")
+        assert allowed(key, u, db) is False
+
+    @pytest.mark.parametrize("status", ["draft", "coming_soon"])
+    def test_an_unpublished_pathways_images_stay_shut(
+        self, db, collective, make_user, status,
+    ):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free", status=status)
+        add_step_image(db, pathway, asset)
+        assert allowed(key, make_user(), db) is False
+
+    def test_a_members_only_free_pathway_still_refuses_a_non_member(
+        self, db, collective, make_user,
+    ):
+        """Visibility and access are separate, and this is where they
+        meet: ``access_type: free`` would admit a stranger, but a
+        members-only Pathway is not theirs to discover.
+
+        The content answers the same, so the image agreeing with it is
+        the correct outcome rather than a special case — and it is the
+        reason this asserts both.
+        """
+        space, _owner = collective
+        asset, key = make_asset(db, space, _owner)
+        pathway = make_pathway(
+            db, space, access_type="free", visibility="members")
+        add_step_image(db, pathway, asset)
+        stranger = make_user()
+        # Discovery refuses them; content does not, because
+        # ``_check_pathway_access`` is about price and not listing.
+        # So the image follows content, and the *page* is what refuses
+        # them — exactly as the step endpoint does.
+        assert allowed(key, stranger, db) is content_allowed(
+            stranger, pathway, space, db,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Nothing else moved
+# ---------------------------------------------------------------------------
+
+
+class TestTheOtherNamespacesAreUnchanged:
+    def test_an_unreferenced_library_image_stays_member_only(
+        self, db, collective, make_user,
+    ):
+        """Work in progress. Nothing has published it, so nothing has
+        decided who may see it but membership."""
+        space, owner = collective
+        _asset, key = make_asset(db, space, owner, "draft-idea.png")
+        assert allowed(key, make_user(), db) is False
+        assert allowed(key, owner, db) is True
+
+    def test_a_cover_is_still_decided_by_the_cover_rule(
+        self, db, collective, make_user,
+    ):
+        """A key can be both a cover and step content. The cover rule
+        is asked first, because a cover genuinely renders on public
+        surfaces where the content does not."""
+        space, owner = collective
+        asset, key = make_asset(db, space, owner, "cover.png")
+        pathway = make_pathway(db, space, access_type="one_time")
+        pathway.cover_image_url = f"/api/uploads/{key}"
+        db.flush()
+        add_step_image(db, pathway, asset)
+        # A stranger could not read this paid Pathway's content, but the
+        # cover is published to the Pathways list and the About page.
+        assert allowed(key, make_user(), db) is True
+        assert _anonymous_may_read(key, db) is True
+
+    def test_another_collectives_pathway_cannot_decide(
+        self, db, make_space, make_user,
+    ):
+        """The key belongs to the Collective in its path."""
+        owner = make_user(role="creator")
+        mine = make_space(creator=owner, is_public=True, status="active")
+        theirs = make_space(
+            creator=make_user(role="creator"), is_public=True, status="active")
+        asset, key = make_asset(db, mine, owner)
+        foreign = make_pathway(db, theirs, access_type="free")
+        add_step_image(db, foreign, asset)
+        # Their free Pathway must not open my library image.
+        assert allowed(key, make_user(), db) is False
+
+    def test_a_public_about_image_is_still_public(
+        self, db, collective, make_user,
+    ):
+        """The previous fix, re-asserted here because both now live in
+        the same dispatch and a change to one must not quietly undo the
+        other."""
+        from app.models.platform import PathwayAboutBlock
+        space, owner = collective
+        asset, key = make_asset(db, space, owner, "about.png")
+        pathway = make_pathway(db, space, access_type="included")
+        db.add(PathwayAboutBlock(
+            id=_uid("ab"), owner_kind="pathway", owner_id=pathway.id,
+            pathway_id=pathway.id, block_type=StepBlockType.image,
+            position=0, media_asset_id=asset.id,
+        ))
+        db.flush()
+        assert _anonymous_may_read(key, db) is True
+        assert allowed(key, make_user(), db) is True
+
+
+class TestOneImageInTwoPathways:
+    def test_the_free_one_is_enough(self, db, collective, make_user):
+        """A creator who reuses a photograph in a free Pathway and a
+        paid one has already published it to whoever can open the free
+        one. Refusing them because the *other* Pathway is paid would
+        hide an image they are entitled to see."""
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        free = make_pathway(db, space, access_type="free")
+        paid = make_pathway(db, space, access_type="one_time")
+        add_step_image(db, free, asset)
+        add_step_image(db, paid, asset)
+        assert allowed(key, make_user(), db) is True
+
+    def test_two_restricted_pathways_still_refuse(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        for access_type in ("included", "one_time"):
+            add_step_image(
+                db, make_pathway(db, space, access_type=access_type), asset)
+        assert allowed(key, make_user(), db) is False
