@@ -6,7 +6,7 @@ import {
   formatPathwayPrice,
 } from '@/lib/pathwayAccess'
 import type { PathwaySummary } from '@/types/platform'
-import { isKnowledgeGuide, openLabel, unitCountLabel } from '@/lib/pathwayTerminology'
+import { openLabel, unitCountLabel } from '@/lib/pathwayTerminology'
 
 interface PathwayCardProps {
   pathway: PathwaySummary
@@ -145,7 +145,22 @@ export default function PathwayCard({ pathway, spaceSlug, isAuthenticated = true
     )
   }
 
-  // For anonymous visitors on included pathways, prompt them to join instead of "Begin"
+  // An anonymous visitor on a members-included Pathway.
+  //
+  // This used to send the whole card *and* its action to ``/login``,
+  // labelled "Join to begin", and suppress the About link entirely —
+  // so ``access_type: 'included'`` was the only type with no way to
+  // read its own About page. Life in Full Colour's *Know Yourself* was
+  // a dead end to every signed-out visitor, while *Trust Yourself*
+  // (``one_time``) correctly opened its About page, because
+  // ``isPathwayLocked`` covers the paid types and not this one.
+  //
+  // A Pathway's card is only rendered to someone the server has already
+  // decided may discover it — ``visibility`` governs that now, and a
+  // members-only Pathway never reaches this component for a
+  // non-member. So reaching here means the About page is theirs to
+  // read, and the honest action is "Learn more", with the join or
+  // purchase decision taken on the About page itself.
   const isIncluded = pathway.access_type === 'included' || pathway.access_type === 'included_with_offer'
   const anonIncluded = !isAuthenticated && isIncluded
 
@@ -155,7 +170,7 @@ export default function PathwayCard({ pathway, spaceSlug, isAuthenticated = true
   return (
     <div className={`${cardClass} relative`}>
       <Link
-        href={anonIncluded ? '/login' : overviewHref}
+        href={anonIncluded ? aboutHref : overviewHref}
         className="absolute inset-0 z-0 rounded-2xl"
         tabIndex={-1}
         aria-hidden="true"
@@ -170,7 +185,7 @@ export default function PathwayCard({ pathway, spaceSlug, isAuthenticated = true
         <div className="flex items-center justify-between border-t border-border pt-3">
           <div className="flex w-full items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              {!anonIncluded && badge && (
+              {badge && (
                 <span
                   className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
                   style={
@@ -196,12 +211,17 @@ export default function PathwayCard({ pathway, spaceSlug, isAuthenticated = true
             </div>
             <div className="ml-auto flex items-center gap-2">
               {anonIncluded ? (
+                // One action, and it opens the page that can explain
+                // the Pathway and then offer the join. No second
+                // "About" chip beside it: the whole card already goes
+                // there, so two links to one destination would be
+                // noise.
                 <Link
-                  href="/login"
+                  href={aboutHref}
                   className="text-[13px] font-semibold transition-opacity group-hover:opacity-80"
                   style={{ color: 'var(--fc-accent, #0f766e)' }}
                 >
-                  {isKnowledgeGuide(pathway) ? 'Join to read' : 'Join to begin'} →
+                  Learn more →
                 </Link>
               ) : (
                 <>

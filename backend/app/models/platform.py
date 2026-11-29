@@ -778,6 +778,16 @@ class Pathway(Base):
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     # Access / pricing — see access_type values: free | included | one_time | subscription
     access_type: Mapped[str] = mapped_column(String(20), nullable=False, default="free", server_default="free")
+    # Who may *discover* this Pathway — 'public' or 'members'. A
+    # separate question from access, which is the line above plus
+    # membership plus entitlements. Visibility decides whether the card
+    # and the About page are reachable; it never decides whether a step
+    # opens, and it grants nothing. See
+    # app/spaces/pathway_visibility.py; migration 191 defaults every
+    # existing row to 'public', which is what they all were.
+    visibility: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="public", server_default="public",
+    )
     # pricing_mode: legacy (single price_cents) | payment_options (multiple PaymentOption rows)
     pricing_mode: Mapped[str] = mapped_column(String(20), nullable=False, default="legacy", server_default="legacy")
     price_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)

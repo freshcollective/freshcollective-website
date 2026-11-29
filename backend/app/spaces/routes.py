@@ -603,6 +603,11 @@ def hydrate_public_space_cards(
         .filter(
             Pathway.space_id.in_(space_ids),
             Pathway.status.in_(pathway_visibility.LISTED_STATUSES),
+            # These cards are the anonymous public listing, so a
+            # members-only Pathway is never part of the count. Counting
+            # it would advertise its existence on Explore — the same
+            # fault the draft count had, in a new column.
+            Pathway.visibility != pathway_visibility.VISIBILITY_MEMBERS,
         )
         .group_by(Pathway.space_id)
         .all()
@@ -867,9 +872,22 @@ def _get_listed_pathway_or_404(
     Preview flow working on an unpublished Pathway.
     """
     pathway = _get_pathway_or_404(space.id, pathway_slug, db)
-    if pathway_visibility.is_listed(pathway):
-        return pathway
     if pathway_visibility.viewer_sees_all_pathways(current_user, space, db):
+        return pathway
+    # Both halves, and a caretaker has already been let through above.
+    # ``include_members_only`` is answered per viewer, so a members-only
+    # Pathway is 404 to a stranger and to a signed-in non-member on
+    # every endpoint built on this helper — the overview, the About
+    # blocks and the Knowledge Guide. That is the direct-URL case: the
+    # slug is not a credential.
+    if pathway_visibility.is_listed(
+        pathway,
+        include_members_only=(
+            pathway_visibility.viewer_sees_members_only_pathways(
+                current_user, space, db,
+            )
+        ),
+    ):
         return pathway
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND, detail="Pathway not found.",
@@ -1386,10 +1404,18 @@ def get_space(
     _sees_all = pathway_visibility.viewer_sees_all_pathways(
         current_user, space, db,
     )
+    _sees_members_only = pathway_visibility.viewer_sees_members_only_pathways(
+        current_user, space, db,
+    )
     listed_pathways = (
         resp.pathways
         if _sees_all
-        else [p for p in resp.pathways if pathway_visibility.is_listed(p)]
+        else [
+            p for p in resp.pathways
+            if pathway_visibility.is_listed(
+                p, include_members_only=_sees_members_only,
+            )
+        ]
     )
     return resp.model_copy(update={
         "pathways": listed_pathways,
@@ -2434,6 +2460,18 @@ def list_pathways(
     # public counts cannot drift from it. Access is NOT filtered here:
     # ``has_access`` below is computed per row, so a paid or
     # members-only published Pathway is listed and renders locked.
+    # Discovery, asked separately from publication. A members-only
+    # Pathway is absent from the list for a signed-out visitor and for a
+    # signed-in non-member, and present for an active member — who then
+    # still has to satisfy its access type before a step opens, exactly
+    # as before. Visibility narrows what is *listed*; it grants nothing.
+    _visible = pathway_visibility.visible_pathway_filter(
+        pathway_visibility.viewer_sees_members_only_pathways(
+            current_user, space, db,
+        )
+    )
+    if _visible is not None:
+        query = query.filter(_visible)
     _listed = pathway_visibility.listed_pathway_filter(is_space_manager)
     if _listed is not None:
         # One personal exception: an archived Pathway this caller still
@@ -2510,6 +2548,11 @@ def list_pathways(
             status=p.status.value if hasattr(p.status, "value") else str(p.status),
             position=p.position,
             access_type=p.access_type.value if hasattr(p.access_type, "value") else str(p.access_type or "free"),
+            # Set explicitly, never left to the schema default: this
+            # list is built field by field, so an omitted field answers
+            # ``public`` for every row and the card cannot tell a
+            # members-only Pathway from a public one.
+            visibility=pathway_visibility.resolve_visibility(p.visibility),
             pricing_mode=getattr(p, "pricing_mode", "legacy") or "legacy",
             direct_purchase_available=(
                 _direct_offer.direct_purchase_is_available(p)
@@ -2560,6 +2603,17 @@ def list_pathways_progress(
     _listed = pathway_visibility.listed_pathway_filter(is_space_manager)
     if _listed is not None:
         query = query.filter(_listed)
+    # Same discovery rule as ``list_pathways``, so progress cannot
+    # report on a Pathway the viewer may not discover. In practice a
+    # non-member has no progress to report, but the two endpoints
+    # answering different questions is how they drifted last time.
+    _visible = pathway_visibility.visible_pathway_filter(
+        pathway_visibility.viewer_sees_members_only_pathways(
+            current_user, space, db,
+        )
+    )
+    if _visible is not None:
+        query = query.filter(_visible)
     pathways = query.order_by(Pathway.position).all()
     pathway_ids = [p.id for p in pathways]
     if not pathway_ids:

@@ -35,6 +35,7 @@ from app.services import membership_removal
 from app.services import membership_grant
 from app.services import collective_membership_access
 from app.spaces import membership_pricing
+from app.spaces import pathway_visibility
 from app.services.creator_eligibility import is_eligible_creator
 from app.services.streaming_upload import (
     EmptyUpload,
@@ -3900,6 +3901,7 @@ def list_pathways(
             "cover_image_url": p.cover_image_url,
             "status": p.status.value if hasattr(p.status, "value") else str(p.status),
             "access_type": p.access_type,
+            "visibility": pathway_visibility.resolve_visibility(p.visibility),
             "pricing_mode": getattr(p, "pricing_mode", "legacy") or "legacy",
             "price_cents": p.price_cents,
             "currency": p.currency,
@@ -3936,6 +3938,8 @@ def get_pathway(
         "cover_image_url": pathway.cover_image_url,
         "status": pathway.status.value if hasattr(pathway.status, "value") else str(pathway.status),
         "access_type": pathway.access_type,
+        # Discovery, beside access and deliberately not folded into it.
+        "visibility": pathway_visibility.resolve_visibility(pathway.visibility),
         "pricing_mode": getattr(pathway, "pricing_mode", "legacy") or "legacy",
         "price_cents": pathway.price_cents,
         "direct_purchase_enabled": bool(
@@ -4152,6 +4156,13 @@ def update_pathway(
             # enrolments; we don't hard-block here so an operator can
             # correct a mistake even on an active pathway.
             pathway.pathway_type = val
+        elif field == "visibility" and val is not None:
+            # Discovery only. Narrowing it hides the card and the About
+            # page from strangers; it revokes nothing, because no
+            # entitlement and no membership is read from this column.
+            # Already normalised by the schema validator, which shares
+            # ``pathway_visibility``'s vocabulary.
+            pathway.visibility = val
 
     # First availability, if this update is what caused it. Emitted
     # before the commit so the announcement and the publication share
@@ -4185,6 +4196,9 @@ def update_pathway(
                                              "currency", "billing_interval", "is_sequential", "position",
                                              "updated_at", "created_at"]},
         "status": pathway.status.value if hasattr(pathway.status, "value") else str(pathway.status),
+        # Read back through the resolver, so the editor is shown the
+        # effective value rather than whatever bytes the column holds.
+        "visibility": pathway_visibility.resolve_visibility(pathway.visibility),
         "pathway_type": (
             pathway.pathway_type.value if hasattr(pathway.pathway_type, "value")
             else str(pathway.pathway_type)

@@ -120,11 +120,24 @@ describe('the two Pathway surfaces agree', () => {
   })
 
   it('both surfaces use the same three labels', () => {
+    // The labels changed when discoverability became its own setting
+    // (migration 191). "Public" and "Members only" described *visibility*
+    // while sitting on the *access* control, and promised the opposite of
+    // what the product did — "Members only" said a non-member could not
+    // see the Pathway while its About page answered 200 to anyone. They
+    // now name what they govern: who may begin it.
+    //
+    // What this test is actually for is unchanged and still the point:
+    // the two surfaces must not drift apart.
     for (const f of [PATHWAY_NEW, PATHWAY_SETTINGS]) {
       const src = read(f)
-      assert.match(src, /label: 'Public'/)
-      assert.match(src, /label: 'Members only'/)
+      assert.match(src, /label: 'Free'/)
+      assert.match(src, /label: 'Included with membership'/)
       assert.match(src, /label: 'Payment Option access'/)
+      assert.ok(
+        !/label: 'Public'/.test(src) && !/label: 'Members only'/.test(src),
+        `${f} still labels access with a visibility word`,
+      )
     }
   })
 

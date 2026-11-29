@@ -701,6 +701,11 @@ class PathwayUpdateRequest(BaseModel):
     billing_interval: str | None = None
     cover_image_url: str | None = None
     pathway_type: str | None = None
+    #: Who may *discover* this Pathway — ``public`` or ``members``. A
+    #: separate question from ``access_type``, which decides who may
+    #: open a step. Validated against the one vocabulary in
+    #: ``spaces.pathway_visibility`` rather than a second list here.
+    visibility: str | None = None
 
     @field_validator("status")
     @classmethod
@@ -708,6 +713,17 @@ class PathwayUpdateRequest(BaseModel):
         if v is not None and v not in ("draft", "active", "coming_soon", "archived"):
             raise ValueError("Invalid status.")
         return v
+
+    @field_validator("visibility")
+    @classmethod
+    def validate_visibility(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        from app.spaces import pathway_visibility
+        try:
+            return pathway_visibility.validate_visibility(v)
+        except pathway_visibility.PathwayVisibilityError as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("access_type")
     @classmethod
@@ -757,6 +773,10 @@ class PathwayResponse(BaseModel):
     billing_interval: str | None = None
     is_sequential: bool
     pathway_type: str = "guided_experience"
+    #: Who may discover it. Always serialised so the editor renders the
+    #: Pathway's real state rather than a client-side guess; defaulted
+    #: for any row read before migration 191 landed.
+    visibility: str = "public"
     position: int
     step_count: int = 0
     updated_at: datetime | None = None

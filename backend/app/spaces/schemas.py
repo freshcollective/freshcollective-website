@@ -29,6 +29,17 @@ class PathwaySummary(BaseModel):
     status: str
     position: int
     access_type: str = 'free'
+    #: Who may discover this Pathway — ``public`` or ``members``.
+    #:
+    #: Populated from the ORM column by ``from_attributes``, and it has
+    #: to be: ``routes.get_space`` filters the serialised
+    #: ``Space.pathways`` relationship through
+    #: ``pathway_visibility.is_listed``, which reads this field off the
+    #: *schema* object rather than the row. Without it declared here
+    #: every Pathway answered the default and a members-only one stayed
+    #: in the payload — a schema default that is never populated looks
+    #: exactly like a real value.
+    visibility: str = 'public'
     pricing_mode: str = 'legacy'
     price_cents: int | None = None
     currency: str | None = None

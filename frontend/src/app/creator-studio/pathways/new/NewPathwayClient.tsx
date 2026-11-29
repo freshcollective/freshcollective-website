@@ -29,16 +29,26 @@ import { apiUrl } from '@/lib/api'
  * Simultaneous direct *and* Payment Option pricing on one Pathway is
  * Stage 2B, behind its own activation gate.
  */
+// Access only — these describe who may *begin* a Pathway.
+//
+// They used to describe discoverability as well, and said the opposite
+// of what the product did: "Public" conflated costs-nothing with
+// visible-to-strangers, and "Members only" promised non-members could
+// not *see* the Pathway while its About page was in fact public. Who
+// may discover a Pathway is now its own setting on Pathway Settings
+// (``visibility``, migration 191). A new Pathway starts publicly
+// discoverable, which is what every Pathway was before that column
+// existed, so there is nothing to choose here.
 const ACCESS_OPTIONS = [
   {
     value: 'free',
-    label: 'Public',
-    description: 'Anyone can find and preview this pathway. Members can begin it immediately.',
+    label: 'Free',
+    description: 'Anyone who can open this pathway can begin it straight away, without paying and without joining your collective.',
   },
   {
     value: 'included',
-    label: 'Members only',
-    description: 'Only signed-in members of this collective can see or begin this pathway.',
+    label: 'Included with membership',
+    description: 'Active members of this collective can begin it at no extra cost. Non-members are prompted to join.',
   },
   {
     value: 'one_time',

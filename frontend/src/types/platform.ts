@@ -7,6 +7,7 @@ export interface PathwaySummary {
   status: 'draft' | 'active' | 'coming_soon' | 'archived'
   position: number
   access_type: 'free' | 'included' | 'one_time' | 'subscription' | 'included_with_offer' | 'included_with_offer'
+  visibility?: PathwayVisibility
   pricing_mode: 'legacy' | 'payment_options'
   price_cents: number | null
   currency: string | null
@@ -1060,6 +1061,11 @@ export interface CreatorSpaceDetail extends GuidancePanel {
  *  way — the type only affects the member surface. */
 export type PathwayType = 'guided_experience' | 'knowledge_guide'
 
+/** `public` — anyone may find it and read its About page.
+ *  `members` — only active members of the Collective may.
+ *  Governs discovery only; it grants no access to any step. */
+export type PathwayVisibility = 'public' | 'members'
+
 export interface CreatorPathway {
   id: string
   slug: string
@@ -1069,6 +1075,12 @@ export interface CreatorPathway {
   cover_image_url: string | null
   status: 'draft' | 'active' | 'coming_soon' | 'archived'
   access_type: 'free' | 'included' | 'one_time' | 'subscription' | 'included_with_offer'
+  /** Who may *discover* this Pathway. A separate question from
+   *  `access_type`, which decides who may begin it — see
+   *  `spaces/pathway_visibility.py`. Optional so a payload written
+   *  before migration 191 still compiles; absent means `public`,
+   *  which is what those rows are. */
+  visibility?: PathwayVisibility
   pricing_mode: 'legacy' | 'payment_options'
   price_cents: number | null
   /** Stage 2B — whether the saved price is an active offer. While the

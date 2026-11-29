@@ -15,6 +15,86 @@ import PurchasePreviewSection from '@/components/creator/PurchasePreviewSection'
 const PRICING_MODE_PAYMENT_OPTIONS_VALUE = 'payment_options'
 
 // ---------------------------------------------------------------------------
+// VisibilitySection
+// ---------------------------------------------------------------------
+//
+// Who may *discover* this Pathway, asked separately from who may open
+// it. Its own card, deliberately: ``access_type`` used to carry both
+// jobs and promised the opposite of what the product did — its
+// ``included`` label said "only signed-in members can *see* this
+// Pathway" while every About page answered 200 to anyone.
+//
+// Visibility grants nothing. Widening it exposes the card and the
+// About page; it never unlocks a step, which is still decided by the
+// access type plus membership plus entitlements. Both descriptions say
+// so, because a creator who believed otherwise would publish work they
+// meant to keep behind a purchase.
+function VisibilitySection({
+  visibility, setVisibility,
+}: {
+  visibility: string
+  setVisibility: (v: string) => void
+}) {
+  const CHOICES: { value: string; label: string; description: string }[] = [
+    {
+      value: 'public',
+      label: 'Publicly discoverable',
+      description:
+        'Anyone can see this Pathway and read its About page. Beginning the Pathway still requires the appropriate access.',
+    },
+    {
+      value: 'members',
+      label: 'Collective members only',
+      description:
+        'Only active members of this Collective can discover this Pathway and read its About page. Beginning the Pathway still requires the appropriate access.',
+    },
+  ]
+
+  return (
+    <div>
+      <label className="mb-2 block text-[12px] font-semibold text-black">
+        Visibility
+      </label>
+      <p className="mb-3 text-[12px] leading-relaxed text-black">
+        Who can find this Pathway and read about it. Separate from
+        Access, which decides who can begin it.
+      </p>
+      <div className="space-y-2">
+        {CHOICES.map((choice) => {
+          const selected = visibility === choice.value
+          return (
+            <label
+              key={choice.value}
+              className="flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 transition-all"
+              style={{
+                borderColor: selected ? 'rgba(56,160,158,0.40)' : '#e2e8f0',
+                background: selected ? 'rgba(56,160,158,0.06)' : 'transparent',
+              }}
+            >
+              <input
+                type="radio"
+                name="pathway-visibility"
+                value={choice.value}
+                checked={selected}
+                onChange={() => setVisibility(choice.value)}
+                className="mt-0.5 accent-teal-500"
+              />
+              <div>
+                <p className="text-[13px] font-medium text-navy-900">
+                  {choice.label}
+                </p>
+                <p className="mt-0.5 text-[12px] leading-relaxed text-black">
+                  {choice.description}
+                </p>
+              </div>
+            </label>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 // AccessPricingSection
 // ---------------------------------------------------------------------------
 
@@ -91,9 +171,19 @@ function AccessPricingSection({
   // set from ``PaymentOptionGrant`` — the same Options that list this
   // Pathway in Commerce → Payment Options are the ones that unlock it.
   // No separate unlock checklist to maintain.
+  // Labels and descriptions describe **access only**, deliberately.
+  //
+  // They used to describe discoverability too, and promised the
+  // opposite of what the product did: ``included`` was labelled
+  // "Members only — only signed-in members can *see* or begin this
+  // Pathway" while every About page in production answered 200 to
+  // anyone, and ``free`` was labelled "Public", which conflated
+  // costs-nothing with visible-to-strangers. Who may *discover* a
+  // Pathway is now its own setting — see ``VisibilityField`` below —
+  // so these say what they actually govern and nothing more.
   const CHOICES: { value: string; label: string; description: string }[] = [
-    { value: 'free',                label: 'Public',      description: 'Anyone can find and preview this Pathway on your Collective\u2019s public pages. Members can begin it immediately.' },
-    { value: 'included',            label: 'Members only', description: 'Only signed-in members of this Collective can see or begin this Pathway. Non-members are prompted to join.' },
+    { value: 'free',                label: 'Free',         description: 'Anyone who can open this Pathway can begin it straight away, without paying and without joining your Collective.' },
+    { value: 'included',            label: 'Included with membership', description: 'Active members of this Collective can begin it at no extra cost. Non-members are prompted to join.' },
     // Offered only while an Option is not already pricing this
     // Pathway. In ``payment_options`` mode a direct price would be a
     // second answer to "what does this cost".
@@ -133,8 +223,8 @@ function AccessPricingSection({
           separate price to set here. Any completed purchases are
           untouched. Offering an individual price <em>alongside</em>
           Payment Options is coming — until then, to move this Pathway
-          back to its own price choose <em>Public</em> or{' '}
-          <em>Members only</em> first.
+          back to its own price choose <em>Free</em> or{' '}
+          <em>Included with membership</em> first.
         </div>
       )}
 
@@ -1188,6 +1278,7 @@ export default function PathwaySettingsClient({ pathway, spaceSlug, mediaAssets 
   const [savedDescription, setSavedDescription]     = useState(pathway.description ?? '')
   const [savedStatus, setSavedStatus]               = useState<string>(pathway.status)
   const [savedAccessType, setSavedAccessType]       = useState<string>(pathway.access_type ?? 'free')
+  const [savedVisibility, setSavedVisibility]       = useState<string>(pathway.visibility ?? 'public')
   const [savedPricingMode, setSavedPricingMode]     = useState<string>(pathway.pricing_mode ?? 'legacy')
   const [savedPriceDollars, setSavedPriceDollars]   = useState(centsToDisplay(pathway.price_cents))
   const [savedCurrency, setSavedCurrency]           = useState(pathway.currency ?? 'AUD')
@@ -1196,6 +1287,9 @@ export default function PathwaySettingsClient({ pathway, spaceSlug, mediaAssets 
   const [description, setDescription]   = useState(pathway.description ?? '')
   const [status, setStatus]             = useState<string>(pathway.status)
   const [accessType, setAccessType]     = useState<string>(pathway.access_type ?? 'free')
+  // Defaults to ``public`` for a row written before migration 191, which
+  // is what that row actually is.
+  const [visibility, setVisibility]     = useState<string>(pathway.visibility ?? 'public')
   const [pricingMode, setPricingMode]   = useState<string>(pathway.pricing_mode ?? 'legacy')
   // Stage 2B — whether the saved price is actually on sale. Only
   // meaningful, and only writable, once the gate is open; with it shut
@@ -1385,6 +1479,7 @@ export default function PathwaySettingsClient({ pathway, spaceSlug, mediaAssets 
       description: description.trim() || null,
       status,
       access_type: accessType,
+      visibility,
       pricing_mode: pricingMode,
       billing_interval: accessType === 'subscription' ? 'month' : null,
     }
@@ -1431,6 +1526,7 @@ export default function PathwaySettingsClient({ pathway, spaceSlug, mediaAssets 
       setSavedDescription(description.trim())
       setSavedStatus(status)
       setSavedAccessType(accessType)
+      setSavedVisibility(visibility)
       setSavedPricingMode(pricingMode)
       setSavedPriceDollars(priceDollars)
       setSavedCurrency(currency)
@@ -1456,6 +1552,7 @@ export default function PathwaySettingsClient({ pathway, spaceSlug, mediaAssets 
     || description.trim() !== savedDescription.trim()
     || status !== savedStatus
     || accessType !== savedAccessType
+    || visibility !== savedVisibility
     || pricingMode !== savedPricingMode
     || priceDollars !== savedPriceDollars
     || currency !== savedCurrency
@@ -1464,6 +1561,7 @@ export default function PathwaySettingsClient({ pathway, spaceSlug, mediaAssets 
     description, savedDescription,
     status, savedStatus,
     accessType, savedAccessType,
+    visibility, savedVisibility,
     pricingMode, savedPricingMode,
     priceDollars, savedPriceDollars,
     currency, savedCurrency,
@@ -1628,6 +1726,17 @@ export default function PathwaySettingsClient({ pathway, spaceSlug, mediaAssets 
 
       {/* ── 2. Access & pricing + Pathway cover — side by side on desktop. ── */}
       <div className="grid items-start gap-6 lg:grid-cols-2">
+
+        {/* Visibility — its own card, above Access, because the two
+            answer different questions and one column used to answer
+            both badly. Discovery first: it is the question a creator
+            asks about a Pathway before they think about price. */}
+        <div className="rounded-2xl border border-border bg-white p-5">
+          <VisibilitySection
+            visibility={visibility}
+            setVisibility={setVisibility}
+          />
+        </div>
 
         <div className="rounded-2xl border border-border bg-white p-5">
           <AccessPricingSection
