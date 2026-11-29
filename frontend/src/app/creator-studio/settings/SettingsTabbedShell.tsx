@@ -9,7 +9,6 @@ import CollectiveSettingsForm from './CollectiveSettingsForm'
 import CollectiveHomeTab from './CollectiveHomeTab'
 import DangerZone from './DangerZone'
 import AreaPolicyForm from './AreaPolicyForm'
-import JoinPolicyForm from './JoinPolicyForm'
 import OperatingDetailsForm from './OperatingDetailsForm'
 import WelcomeEmailForm from './WelcomeEmailForm'
 
@@ -20,8 +19,8 @@ const DEFAULT_TAB: SettingsTab = 'place'
 const TAB_ORDER: { key: SettingsTab; label: string; helper?: string }[] = [
   { key: 'place',      label: 'Place & Feel', helper: 'How do you want your place to feel? Island, atmosphere and colour palette.' },
   { key: 'details',    label: 'Details',      helper: 'The name, tagline, description and operating details that define this collective.' },
-  { key: 'visibility', label: 'Access & Visibility', helper: 'Who can find this collective, and how they get in.' },
-  { key: 'pricing',    label: 'Pricing',      helper: 'What people will understand about the cost before joining.' },
+  { key: 'visibility', label: 'Access & Visibility', helper: 'Who can find this collective, and which areas they can reach.' },
+  { key: 'pricing',    label: 'Pricing',      helper: 'How membership works, and what it costs to belong here.' },
   { key: 'about',      label: 'About Page',   helper: 'This is the public page people see before joining your collective. Use it to explain what the collective is, who it is for and what people can expect.' },
   // Key stays ``members``: no page links to ``?tab=members``, so a
   // rename would buy nothing and cost every bookmark. Only the label
@@ -166,14 +165,19 @@ export default function SettingsTabbedShell({
           for why they are in that order. */}
       {tab === 'members' && <CollectiveHomeTab space={spaceDetail} />}
 
-      {/* Access & Visibility — joining policy and its doors. Its own
-          save, because nominating doors writes to each Payment Option
-          while the policy writes to the Space; one button over two
-          endpoints could half-succeed. Auto-managed Collectives are
-          excluded: their membership is computed, not chosen. */}
+      {/* Access & Visibility — which areas each kind of viewer may
+          reach, and the welcome a first-time member receives.
+          Auto-managed Collectives are excluded: their membership is
+          computed, not chosen.
+
+          *How* someone becomes a member is no longer decided here. It
+          was, as a "How people join" radio pair, and that made two
+          tabs both answer "is joining free or paid" — so a Collective
+          could be set free to join and A$5.99/month at once. The
+          choice lives on Pricing now, as one arrangement that writes
+          both columns. See ``lib/membershipArrangement``. */}
       {tab === 'visibility' && !spaceDetail.auto_grant_role && (
         <div className="mb-5 space-y-5">
-          <JoinPolicyForm slug={spaceDetail.slug} />
           <AreaPolicyForm slug={spaceDetail.slug} />
           {/* The welcome a first-time member receives. It sits with
               joining rather than with Details because that is what it

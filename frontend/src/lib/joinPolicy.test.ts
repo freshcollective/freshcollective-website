@@ -126,29 +126,68 @@ describe('the joining doors', () => {
 })
 
 describe('the Creator Studio control', () => {
-  const form = () => read('app/creator-studio/settings/JoinPolicyForm.tsx')
+  const form = () => read('app/creator-studio/settings/JoiningDoorsForm.tsx')
+  const pricing = () => read('app/creator-studio/settings/CollectiveSettingsForm.tsx')
+  const shell = () => read('app/creator-studio/settings/SettingsTabbedShell.tsx')
+  const table = () => read('lib/membershipArrangement.ts')
 
-  test('the tab is called Access & Visibility', () => {
-    const shell = read('app/creator-studio/settings/SettingsTabbedShell.tsx')
-    assert.match(shell, /label: 'Access & Visibility'/)
-    assert.match(shell, /key: 'visibility'/, 'URL key unchanged')
+  test('the tabs keep their names and URL keys', () => {
+    assert.match(shell(), /label: 'Access & Visibility'/)
+    assert.match(shell(), /key: 'visibility'/, 'URL key unchanged')
+    assert.match(shell(), /key: 'pricing'/, 'URL key unchanged')
   })
 
-  test('it offers exactly the two supported policies', () => {
-    const src = form()
-    assert.match(src, /value: 'open' as const/)
-    assert.match(src, /value: 'purchase_required' as const/)
-    assert.ok(!src.includes('invite_only'), 'no third policy was invented')
+  test('joining is chosen on Pricing, and only there', () => {
+    // Two tabs both answering "is joining free or paid" is what let a
+    // Collective be set free to join and A$5.99/month at once. The
+    // arrangement writes both columns from one choice.
+    assert.ok(
+      !shell().includes('JoinPolicyForm'),
+      'the old joining-policy control must not be rendered anywhere',
+    )
+    assert.match(pricing(), /How does membership work\?/)
+    assert.match(pricing(), /setArrangement\(e\.target\.value as MembershipArrangement\)/)
   })
 
-  test('free to join is described as fully supported, not legacy', () => {
-    assert.match(form(), /Free to join/)
-    assert.match(form(), /Anyone signed in can join/)
+  test('both admission models are offered as arrangements', () => {
+    const src = table()
+    assert.match(src, /value: 'free',/)
+    assert.match(src, /value: 'purchase_required',/)
+    assert.match(src, /value: 'paid_monthly',/)
+    assert.match(src, /label: 'Membership comes with a purchase'/)
+  })
+
+  test('purchase-required carries no membership fee of its own', () => {
+    // The Payment Option holds the price. Storing a membership fee
+    // beside it is the pair the membership checkout refuses outright.
+    const src = table()
+    const fn = src.slice(src.indexOf('export function arrangementColumns'))
+    assert.match(fn, /pricing_type: 'free', join_policy: 'purchase_required'/)
+    const charges = src.slice(src.indexOf('export function chargesMembershipFee'))
+    assert.ok(
+      !/purchase_required/.test(charges.slice(0, charges.indexOf('}'))),
+      'purchase_required must not read as charging a membership fee',
+    )
+  })
+
+  test('what is stored is what is shown, even for the old bad pair', () => {
+    // join_policy is asked first because it is the column enforced
+    // without a feature flag — so for a Collective holding both, that
+    // is what is actually in force, and naming it is what lets the
+    // creator save their way out.
+    const src = table()
+    const fn = src.slice(
+      src.indexOf('export function resolveArrangement'),
+      src.indexOf('export function chargesMembershipFee'),
+    )
+    assert.ok(
+      fn.indexOf("join_policy === 'purchase_required'") < fn.indexOf('pricing_type'),
+      'the enforced column is read before the advertised one',
+    )
   })
 
   test('doors are chosen from published options only', () => {
-    const src = form()
-    assert.match(src, /options\.filter\(\(o\) => o\.status === 'published'\)/)
+    assert.match(form(), /options\.filter\(\(o\) => o\.status === 'published'\)/)
   })
 
   test('a creator with no usable doors is warned loudly', () => {
@@ -162,12 +201,26 @@ describe('the Creator Studio control', () => {
     assert.match(form(), /one purchase, not two/i)
   })
 
-  test('auto-managed Collectives do not get the control', () => {
-    const shell = read('app/creator-studio/settings/SettingsTabbedShell.tsx')
-    assert.match(shell, /!spaceDetail\.auto_grant_role && \(/)
+  test('the doors appear only where they mean something', () => {
+    assert.match(pricing(), /usesJoiningDoors\(arrangement\) && \(/)
+    assert.match(pricing(), /<JoiningDoorsForm/)
   })
 
-  test('changing the policy never removes members, and says so', () => {
+  test('doors save themselves, and say so before the arrangement is saved', () => {
+    // Nominating a door writes to each Payment Option while the
+    // arrangement writes to the Collective. One button over two
+    // endpoints could half-succeed, so there are two honest saves —
+    // and the creator is told which is which.
+    assert.match(form(), /arrangementSaved/)
+    assert.match(form(), /These save as you tick them/)
+    assert.match(form(), /\/commerce\/payment-options\/\$\{option\.id\}/)
+  })
+
+  test('auto-managed Collectives do not get the control', () => {
+    assert.match(shell(), /!spaceDetail\.auto_grant_role && \(/)
+  })
+
+  test('changing the arrangement never removes members, and says so', () => {
     assert.match(form(), /never removes anyone/)
   })
 })

@@ -16,6 +16,17 @@ membership. It always does, for every purchase, through
 ``services.membership_grant`` — a person who buys a term in an open
 Collective becomes a member of it just the same. The policy only
 governs whether the *free* door is available.
+
+Nor does it decide what membership costs — ``Space.pricing_type`` does
+— but the two are no longer chosen separately. Creator Studio's
+Pricing tab offers one membership *arrangement* and writes both
+columns from it, because two controls each answering "is joining free
+or paid" let a Collective be set free-to-join and A$5.99/month at
+once. ``purchase_required`` is the arrangement where the Payment
+Option carries the price, so it always stores a free pricing type: a
+paid one beside it would be a fee the membership checkout refuses to
+sell. See ``membership_pricing.membership_fee_is_unsellable`` and
+``frontend/src/lib/membershipArrangement.ts``.
 """
 
 from __future__ import annotations

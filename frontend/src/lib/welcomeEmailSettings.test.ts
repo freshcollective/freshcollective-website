@@ -103,9 +103,13 @@ describe('the form is reachable, and only where it makes sense', () => {
    *
    * Access & Visibility is the right home: the welcome is about the
    * moment somebody gets in, which is what that tab is for, and it
-   * sits with the joining policy that decides who gets in at all.
+   * sits with the area policies that decide what they reach when they
+   * do. It used to sit beside the joining policy too — that control
+   * moved to Pricing, so the arrangement and the price are one choice
+   * rather than two that could disagree. The welcome stayed, because
+   * it is about arrival rather than admission.
    */
-  test('it sits in the Access & Visibility tab, beside the joining policy', () => {
+  test('it sits in the Access & Visibility tab, beside the area policies', () => {
     const src = codeOnly(SHELL)
     const block = src.match(
       /\{tab === 'visibility'[\s\S]*?\n      \)\}/,
@@ -116,8 +120,12 @@ describe('the form is reachable, and only where it makes sense', () => {
       'the welcome form must render inside the Access & Visibility tab',
     )
     assert.ok(
-      block[0].includes('<JoinPolicyForm'),
-      'it belongs beside the joining policy, not alone on a tab',
+      block[0].includes('<AreaPolicyForm'),
+      'it belongs beside the area policies, not alone on a tab',
+    )
+    assert.ok(
+      !block[0].includes('JoinPolicyForm'),
+      'the joining policy control moved to the Pricing tab',
     )
   })
 

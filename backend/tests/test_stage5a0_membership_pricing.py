@@ -179,24 +179,54 @@ class TestJoiningThroughTheRealEndpoint:
         )
 
     def test_nothing_here_rewrites_the_join_policy(self):
-        """The ban is on *touching* the column, not on naming it — the
-        module's docstring explains at length why the two stay distinct,
-        so a blunt substring check would fail on its own reasoning."""
+        """The ban is on *writing* the column, not on naming or reading
+        it.
+
+        A blunt substring check would fail on the module's own
+        docstring, which explains at length why the two stay distinct.
+        An import ban was the next proxy tried, and it was wrong in the
+        same way one level up: ``membership_fee_is_unsellable`` reads
+        ``allows_free_join`` to answer whether a paid price has any door
+        to be paid through, and reading the other half is exactly how it
+        avoids reimplementing policy resolution. Reading is not
+        rewriting.
+
+        So every assignment form is checked instead, which is the actual
+        rule: ``x.join_policy = ...`` in any of its shapes, and
+        ``setattr(x, "join_policy", ...)``.
+        """
         import ast
         import inspect
         tree = ast.parse(inspect.getsource(mp))
-        assigned = {
-            t.attr for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            for t in node.targets if isinstance(t, ast.Attribute)
+
+        written: set[str] = set()
+        for node in ast.walk(tree):
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                targets = [node.target]
+            for t in targets:
+                if isinstance(t, ast.Attribute):
+                    written.add(t.attr)
+                # ``space.join_policy, x = ...`` — unlikely, but the
+                # check costs nothing and a miss would be silent.
+                elif isinstance(t, (ast.Tuple, ast.List)):
+                    written.update(
+                        e.attr for e in t.elts if isinstance(e, ast.Attribute)
+                    )
+        assert "join_policy" not in written
+
+        setattrs = {
+            node.args[1].value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name) and node.func.id == "setattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
         }
-        assert "join_policy" not in assigned
-        imported = {
-            alias.name for node in ast.walk(tree)
-            if isinstance(node, (ast.Import, ast.ImportFrom))
-            for alias in node.names
-        }
-        assert "join_policy" not in imported
+        assert "join_policy" not in setattrs
 
 
 class TestExistingRestrictionsStillRun:

@@ -986,6 +986,13 @@ export interface CreatorSpaceDetail extends GuidancePanel {
   logo_url?: string | null
   themes: string[]
   pricing_type: PricingType
+  /** Which door membership comes through. Read together with
+   *  `pricing_type` as a single membership arrangement — see
+   *  `lib/membershipArrangement`, which is the only thing that should
+   *  interpret either column for a creator. The backend has always
+   *  sent this (`creator.schemas.SpaceDetail`); it was simply never
+   *  declared here, so the Pricing tab could not see it. */
+  join_policy?: JoinPolicy
   pricing_amount_cents: number | null
   pricing_currency: string
   pricing_note: string | null

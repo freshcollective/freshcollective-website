@@ -172,9 +172,16 @@ describe('legitimate "coming soon" states are preserved', () => {
     // leave the select showing Free and convert them on the next save.
     // What changed is that it is now marked `retired`, filtered out
     // unless held, and disabled when shown.
-    const src = read('app/creator-studio/settings/CollectiveSettingsForm.tsx')
-    assert.match(src, /value: 'coming_soon'.*retired: true/)
-    assert.match(src, /!retired \|\| value === space\.pricing_type/)
+    // The table moved to lib/membershipArrangement when joining and
+    // pricing became one choice; the rule it encodes did not change.
+    assert.match(
+      read('lib/membershipArrangement.ts'),
+      /value: 'coming_soon'.*retired: true/,
+    )
+    assert.match(
+      read('app/creator-studio/settings/CollectiveSettingsForm.tsx'),
+      /!retired \|\| value === savedArrangement/,
+    )
   })
 
   test('the member-facing paid-access state is unchanged', () => {

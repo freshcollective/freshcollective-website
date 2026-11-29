@@ -1620,6 +1620,57 @@ def _refuse_retired_pricing_change(*, incoming: str, stored: str | None) -> None
     )
 
 
+#: Returned when a save would leave a paid membership price on a
+#: Collective whose joining policy makes it unpayable. A stable code so
+#: the settings form can point at the one control that has to change.
+UNSELLABLE_MEMBERSHIP_PRICE_CODE = "membership_price_unsellable"
+
+
+def _refuse_unsellable_membership_price(
+    *, space: Space, pricing_before: str | None, policy_before: str | None,
+) -> None:
+    """Refuse a save that would price membership and leave it unpayable.
+
+    ``pricing_type`` and ``join_policy`` are independent columns and this
+    endpoint wrote them independently, so one combination was saveable
+    that no member can satisfy: a paid price on a purchase-required
+    Collective. ``membership_pricing.membership_fee_is_unsellable``
+    explains why that pair has no door. This is the only place it can be
+    caught, because this is the only place both are written.
+
+    Why the resulting pair and not the incoming fields: a creator may
+    send either column alone, so checking what arrives would miss the
+    half-change that creates the contradiction — flipping the policy on
+    a Collective that already carries a price, or the reverse.
+
+    Allowed to *persist*, never to be adopted — the same rule, and the
+    same reason, as :func:`_refuse_retired_pricing_change`. A Collective
+    already storing the pair (it was saveable before this guard existed)
+    must still be able to save its other settings, and must be able to
+    save its way out. Refusing only the move *into* the pair keeps the
+    door open in the one direction that matters.
+    """
+    from app.spaces import membership_pricing as _mp
+
+    if not _mp.membership_fee_is_unsellable(
+        space.pricing_type, space.join_policy,
+    ):
+        return
+    if _mp.membership_fee_is_unsellable(pricing_before, policy_before):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={
+            "code": UNSELLABLE_MEMBERSHIP_PRICE_CODE,
+            "message": (
+                "A collective whose membership comes with a purchase "
+                "cannot also charge a membership price — there would be "
+                "no way to pay it. Choose one arrangement."
+            ),
+        },
+    )
+
+
 #: Returned when an immediate transition would pause people and the
 #: creator has not said they mean it. A stable code so the form can
 #: raise its confirmation rather than parsing prose.
@@ -1801,6 +1852,10 @@ def update_space(
     # Read before anything is applied: one transition rule turns on
     # what the Collective *was*, not what it is becoming.
     _pricing_type_before = space.pricing_type
+    # Captured for the same reason, and read by the one guard that has
+    # to know whether this save *created* the contradiction or merely
+    # inherited it.
+    _join_policy_before = space.join_policy
     # Auto-managed collectives (World Builders): editable fields like
     # identity, about content, timezone and themes are allowed; access
     # and pricing fields are frozen because Fresh Collective owns them.
@@ -1929,6 +1984,29 @@ def update_space(
         space.pricing_currency = body.pricing_currency
     if body.pricing_note is not None:
         space.pricing_note = body.pricing_note.strip() or None
+    # Joining, beside pricing rather than paragraphs below it, because
+    # the two are now judged together — and before the transition date,
+    # so an incoherent pair is refused before anything is asked *about*
+    # that pair. Otherwise a Collective with members got "choose the
+    # date your members must subscribe by" for an arrangement that can
+    # hold no subscription at all.
+    if body.join_policy is not None:
+        from app.spaces import join_policy as _join_policy
+        try:
+            space.join_policy = _join_policy.validate(body.join_policy)
+        except _join_policy.JoinPolicyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc),
+            ) from exc
+    # Both columns are settled, so the pair can be judged. Nothing has
+    # been committed yet, and an HTTPException here discards the whole
+    # transaction.
+    _refuse_unsellable_membership_price(
+        space=space,
+        pricing_before=_pricing_type_before,
+        policy_before=_join_policy_before,
+    )
+
     # After pricing, never before: every rule in here reads the
     # pricing type the save is leaving behind, not the one it found.
     _apply_membership_transition_date(
@@ -1958,14 +2036,6 @@ def update_space(
         try:
             space.area_policies = _area_policies.validate(body.area_policies)
         except _area_policies.AreaPolicyError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc),
-            ) from exc
-    if body.join_policy is not None:
-        from app.spaces import join_policy as _join_policy
-        try:
-            space.join_policy = _join_policy.validate(body.join_policy)
-        except _join_policy.JoinPolicyError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc),
             ) from exc

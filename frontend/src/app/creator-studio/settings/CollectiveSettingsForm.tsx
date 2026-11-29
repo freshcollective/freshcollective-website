@@ -13,8 +13,19 @@ import {
   membershipAmountToInput,
   parseMembershipAmountCents,
 } from '@/lib/pricing'
-import type { CreatorSpaceDetail, PricingType } from '@/types/platform'
+import {
+  ARRANGEMENT_OPTIONS,
+  arrangementBlurb,
+  arrangementColumns,
+  chargesMembershipFee,
+  resolveArrangement,
+  supportsTransition,
+  usesJoiningDoors,
+  type MembershipArrangement,
+} from '@/lib/membershipArrangement'
+import type { CreatorSpaceDetail } from '@/types/platform'
 import AboutRichTextEditor from '@/components/ui/AboutRichTextEditor'
+import JoiningDoorsForm from './JoiningDoorsForm'
 
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png']
 const ALLOWED_IMAGE_EXTS = ['.jpg', '.jpeg', '.png']
@@ -57,7 +68,19 @@ export default function CollectiveSettingsForm({ space, tab = 'details', paidOff
   const [themes, setThemes] = useState<string[]>(space.themes ?? [])
 
   // Pricing
-  const [pricingType, setPricingType] = useState<PricingType>(space.pricing_type ?? 'free')
+  //
+  // One piece of state for the whole question, resolved from both
+  // stored columns. ``arrangementColumns`` turns it back into the pair
+  // on save, so the form cannot express a contradiction — see
+  // ``lib/membershipArrangement``.
+  const [arrangement, setArrangement] = useState<MembershipArrangement>(
+    () => resolveArrangement(space)
+  )
+  // What is actually stored, for the two questions that are about the
+  // Collective rather than about the creator's current selection:
+  // whether a retired arrangement may be shown, and whether a plan
+  // downgrade has left a value selected that could not be chosen afresh.
+  const savedArrangement = resolveArrangement(space)
   const [pricingAmountDisplay, setPricingAmountDisplay] = useState<string>(
     membershipAmountToInput(space.pricing_amount_cents)
   )
@@ -126,94 +149,6 @@ export default function CollectiveSettingsForm({ space, tab = 'details', paidOff
   const [error, setError] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
 
-  /**
- * What the chosen pricing arrangement actually means, in a sentence.
- *
- * Replaces "Payment processing will be connected separately", which
- * was true when the tab was built and stopped being true once Stage
- * 5A connected it. A creator reading that today would reasonably
- * conclude their price was decorative.
- *
- * Two things each line is careful not to say. It does not promise
- * that membership includes everything inside the Collective — the
- * per-experience access settings decide that, and a creator who
- * believed otherwise would price their work wrongly. And it describes
- * the *arrangement* rather than announcing that checkout is live,
- * because paid membership is still behind a flag; the sentence stays
- * true either way.
- */
-function pricingBlurb(type: PricingType): string {
-  const separately =
-    ' You can still offer individual experiences for separate purchase.'
-  switch (type) {
-    case 'paid_monthly':
-      return 'Members pay this amount each month to belong to your'
-        + ' Collective.' + separately
-    case 'paid_annual':
-      return 'Members pay this amount each year to belong to your'
-        + ' Collective.' + separately
-    case 'paid_one_time':
-      return 'Members pay this amount once for ongoing membership in'
-        + ' your Collective.' + separately
-    case 'invite_only':
-      return 'People can only join your Collective by invitation.'
-        + separately
-    case 'coming_soon':
-      return 'This pricing type is no longer offered. Choose Free,'
-        + ' Invite only, or a paid membership type.'
-    case 'free':
-    default:
-      return 'Anyone can join your Collective without paying.'
-        + separately
-  }
-}
-
-/**
- * The Pricing tab's options, and which require a commercial plan.
- *
- * "commercial" mirrors the backend guard exactly:
- * ``plan_guards.guard_paid_offers_enabled`` early-returns only for
- * ``pricing_type == 'free'`` and otherwise requires
- * ``paid_offers_enabled``. So every value except ``free`` — including
- * ``invite_only`` and ``coming_soon`` — is refused on Community today.
- * This table is deliberately that same shape rather than a prettier
- * guess, so the UI never offers something Save would reject.
- */
-const PRICING_TYPE_OPTIONS: {
-  value: string
-  label: string
-  commercial: boolean
-  retired?: boolean
-}[] = [
-  { value: 'free',          label: 'Free',                 commercial: false },
-  { value: 'paid_one_time', label: 'Paid — one time',      commercial: true },
-  { value: 'paid_monthly',  label: 'Paid — monthly',       commercial: true },
-  { value: 'paid_annual',   label: 'Paid — annual',        commercial: true },
-  { value: 'invite_only',   label: 'Invite only',          commercial: true },
-  // Stage 5A.0 — retired. It advertised "paid, eventually" while there
-  // was no way to charge for membership; Stage 5A builds that, so the
-  // holding state has nothing left to say. Kept in this list rather
-  // than deleted so a Collective that still holds the value renders
-  // its own state truthfully — see `retired` below.
-  { value: 'coming_soon',   label: 'Paid — coming soon',   commercial: true, retired: true },
-]
-
-function isPaidType(type: PricingType): boolean {
-    return type === 'paid_one_time' || type === 'paid_monthly' || type === 'paid_annual'
-}
-
-/**
- * Can members of a Collective priced this way hold a subscription?
- *
- * Narrower than `isPaidType`, and the gap is `paid_one_time`: a
- * one-off joining fee is a purchase, not an agreement, so there is
- * nothing for a transition date to require. The backend refuses a
- * date on it for the same reason — see
- * `membership_pricing.transition_supported`.
- */
-function supportsTransition(type: PricingType): boolean {
-    return type === 'paid_monthly' || type === 'paid_annual'
-  }
 
   /**
    * Choosing a banner uploads it, the way choosing a logo does.
@@ -464,7 +399,7 @@ function supportsTransition(type: PricingType): boolean {
     // an auto-managed Collective never sends pricing at all. Parsing
     // here means the stored value is always integer cents the creator
     // actually chose.
-    const amountIsRelevant = !isAutoManaged && isPaidType(pricingType)
+    const amountIsRelevant = !isAutoManaged && chargesMembershipFee(arrangement)
     const parsed = amountIsRelevant
       ? parseMembershipAmountCents(pricingAmountDisplay)
       : { cents: null, error: null }
@@ -499,17 +434,23 @@ function supportsTransition(type: PricingType): boolean {
             : {
                 is_public: isPublic,
                 status,
-                pricing_type: pricingType,
+                // Both columns, from the single arrangement, always
+                // together. Sending only the one that changed is how a
+                // paid price could be stranded on a purchase-required
+                // Collective — unpayable, and the backend now refuses
+                // it outright.
+                ...arrangementColumns(arrangement),
                 pricing_amount_cents: parsedAmountCents,
                 pricing_currency: 'AUD',
                 pricing_note: pricingNote.trim() || null,
                 // Always sent, including empty, so clearing a date is
                 // expressible — the backend reads an explicit null as
                 // "remove it" and an absent field as "leave alone".
-                // On a non-paid type the backend clears it regardless;
-                // a date only means something where there is a fee.
+                // On a non-paid arrangement the backend clears it
+                // regardless; a date only means something where there
+                // is a fee.
                 paid_membership_effective_on:
-                  supportsTransition(pricingType) ? (effectiveOn || null) : null,
+                  supportsTransition(arrangement) ? (effectiveOn || null) : null,
                 paid_membership_transition_ack: transitionAck,
                 has_paid_internal_content: hasPaidInternalContent,
                 included_access_summary: includedAccessSummary.trim() || null,
@@ -937,7 +878,8 @@ function supportsTransition(type: PricingType): boolean {
       <div className="rounded-2xl border border-border bg-white p-6">
         <h2 className="mb-1 text-[17px] font-semibold text-navy-900">Visibility and access</h2>
         <p className="mb-5 text-[14px] text-black">
-          Control who can find and join this collective.
+          Control whether this collective is open, and who can find it.
+          How membership works is on the Pricing tab.
         </p>
 
         <div className="space-y-4">
@@ -1013,52 +955,64 @@ function supportsTransition(type: PricingType): boolean {
       {/* ── Public pricing ── (Pricing tab; hidden for auto-managed collectives) */}
       {showPricing && !isAutoManaged && (
       <div className="rounded-2xl border border-border bg-white p-6">
-        <h2 className="mb-1 text-[17px] font-semibold text-navy-900">Public pricing</h2>
+        <h2 className="mb-1 text-[17px] font-semibold text-navy-900">Membership</h2>
         <p className="mb-5 text-[14px] text-black">
-          {pricingBlurb(pricingType)}
+          {arrangementBlurb(arrangement)}
         </p>
 
         <div className="space-y-4">
-          {/* Pricing type */}
+          {/* How membership works.
+
+              One control for the whole question. It used to be two —
+              this select for the price, and a "How people join" radio
+              pair over on Access & Visibility for whether the free door
+              worked — and a creator could answer both, differently.
+              Free to join plus A$5.99/month was the mild version; the
+              severe one, purchase required plus a monthly price, stored
+              a fee no member could ever pay.
+
+              Both columns now come from this one value. See
+              ``lib/membershipArrangement`` for the mapping and why
+              neither column was collapsed into the other. */}
           <div>
             <label htmlFor="pricing-type" className="mb-1.5 block text-[14px] font-semibold text-navy-900">
-              Pricing type
+              How does membership work?
             </label>
             <select
               id="pricing-type"
-              value={pricingType}
-              onChange={(e) => setPricingType(e.target.value as PricingType)}
+              value={arrangement}
+              onChange={(e) => setArrangement(e.target.value as MembershipArrangement)}
               className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[14px] text-navy-900 shadow-sm outline-none transition-colors focus:border-teal-400"
             >
-              {PRICING_TYPE_OPTIONS
-                // Stage 5A.0 — a retired type is hidden unless this
-                // Collective actually holds it. Dropping it outright
-                // would leave such a Collective's select with no
-                // matching option, so the browser would show the first
-                // one — Free — and the next save would silently convert
-                // a paid-intent Collective to free. Shown and disabled
-                // is the honest state: here is what you have, choose
-                // something else to change it.
-                .filter(({ value, retired }) => !retired || value === space.pricing_type)
+              {ARRANGEMENT_OPTIONS
+                // Stage 5A.0 — a retired arrangement is hidden unless
+                // this Collective actually holds it. Dropping it
+                // outright would leave such a Collective's select with
+                // no matching option, so the browser would show the
+                // first one — Free — and the next save would silently
+                // convert a paid-intent Collective to free. Shown and
+                // disabled is the honest state: here is what you have,
+                // choose something else to change it.
+                .filter(({ value, retired }) => !retired || value === savedArrangement)
                 .map(({ value, label, commercial, retired }) => (
                 <option
                   key={value}
                   value={value}
                   // Keep the currently-saved value selectable even when
                   // the plan no longer permits it — otherwise a
-                  // Collective that holds a paid type from an earlier
-                  // plan would render a select that misreports its own
-                  // state, with no way to move back to Free.
+                  // Collective that holds a paid arrangement from an
+                  // earlier plan would render a select that misreports
+                  // its own state, with no way to move back to Free.
                   disabled={
                     retired
-                    || (commercial && !paidOffersEnabled && value !== space.pricing_type)
+                    || (commercial && !paidOffersEnabled && value !== savedArrangement)
                   }
                 >
                   {label}
                 </option>
               ))}
             </select>
-            {space.pricing_type === 'coming_soon' && (
+            {savedArrangement === 'coming_soon' && (
               <p className="mt-2 text-[12.5px] leading-relaxed" style={{ color: 'rgba(12,24,38,0.62)' }}>
                 &ldquo;Paid — coming soon&rdquo; is no longer offered. Your
                 Collective keeps it until you choose something else — paid
@@ -1075,8 +1029,27 @@ function supportsTransition(type: PricingType): boolean {
             )}
           </div>
 
-          {/* Amount — only shown for paid types */}
-          {isPaidType(pricingType) && (
+          {/* The ways in, when membership comes with a purchase.
+
+              Keyed off the *selected* arrangement rather than the saved
+              one, so a creator can nominate doors in the same visit as
+              choosing the arrangement instead of having to save, come
+              back and find a new section.
+
+              It saves itself, per Option, the moment a box is ticked —
+              which is why it says so. Nominating a door writes to each
+              Payment Option while the arrangement writes to the
+              Collective, and one Save button spanning two endpoints
+              could half-succeed. Two honest saves beat one that lies. */}
+          {usesJoiningDoors(arrangement) && (
+            <JoiningDoorsForm
+              slug={space.slug}
+              arrangementSaved={usesJoiningDoors(savedArrangement)}
+            />
+          )}
+
+          {/* Amount — only where membership charges a fee of its own */}
+          {chargesMembershipFee(arrangement) && (
             <div>
               <label htmlFor="pricing-amount" className="mb-1.5 block text-[14px] font-semibold text-navy-900">
                 Amount (AUD)
@@ -1097,7 +1070,7 @@ function supportsTransition(type: PricingType): boolean {
                   className="w-36 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[14px] text-navy-900 shadow-sm outline-none transition-colors focus:border-teal-400"
                 />
                 <span className="text-[14px] text-black">
-                  AUD{pricingType === 'paid_monthly' ? ' / month' : pricingType === 'paid_annual' ? ' / year' : ''}
+                  AUD{arrangement === 'paid_monthly' ? ' / month' : arrangement === 'paid_annual' ? ' / year' : ''}
                 </span>
               </div>
             </div>
@@ -1115,7 +1088,7 @@ function supportsTransition(type: PricingType): boolean {
               is deciding what happens to people who already belong,
               and the consequences are not guessable from a date
               field. */}
-          {supportsTransition(pricingType) && (
+          {supportsTransition(arrangement) && (
             <div
               className="rounded-xl border p-4"
               style={{

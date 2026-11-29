@@ -24,6 +24,19 @@ a Collective may legitimately require both a fee and an invitation.
 joining, never a replacement for the policy, and never written to the
 database. See ``join_policy`` for the other half.
 
+One pair of them cannot both hold, though, and that is checked at the
+boundary rather than here: a paid ``pricing_type`` on a
+``purchase_required`` Collective names a fee with no door to pay it
+through. :func:`membership_fee_is_unsellable` is the question and
+``creator.routes._refuse_unsellable_membership_price`` is the refusal.
+The columns stay independent; only that one combination is refused, and
+only where both are written.
+
+Which of the two a creator picks is now a single choice — Creator
+Studio's Pricing tab offers the arrangements rather than the columns,
+so the contradictory pair is unreachable from the form as well as
+refused by the API. See ``frontend/src/lib/membershipArrangement.ts``.
+
 Why enforcement is behind the billing flag
 ------------------------------------------
 Refusing a free join is only honest once there is something to pay. One
@@ -113,6 +126,41 @@ def free_join_blocked_by_payment(pricing_type: object) -> bool:
     route, which is worse than the gap it closes.
     """
     return is_paid_membership(pricing_type) and billing_enabled()
+
+
+def membership_fee_is_unsellable(
+    pricing_type: object, stored_join_policy: object,
+) -> bool:
+    """Would a paid membership price here be impossible to pay?
+
+    True for the one combination these two columns can make that no
+    member can satisfy: a paid ``pricing_type`` on a Collective whose
+    ``join_policy`` is ``purchase_required``.
+
+    ``POST /api/spaces/{slug}/membership/checkout`` refuses a
+    purchase-required Collective outright — the policy is asked first,
+    because a paid door must never be a way around an invitation — so
+    the advertised fee has no checkout to reach. The free door is shut
+    by that same policy. What is left is a price the About page shows
+    and nobody can pay, which was saveable from Creator Studio with no
+    warning.
+
+    Not a judgement about which setting is right. Both are legitimate
+    arrangements on their own; they simply cannot both be in force, and
+    the one endpoint that writes them is where that has to be said.
+    See ``creator.routes._refuse_unsellable_membership_price``.
+
+    Deliberately independent of :func:`billing_enabled`. The pair is
+    incoherent whether or not this deployment can take money, and a
+    creator should not be able to store it today and discover it the
+    day the flag turns on.
+    """
+    from app.spaces import join_policy
+
+    return (
+        is_paid_membership(pricing_type)
+        and not join_policy.allows_free_join(stored_join_policy)
+    )
 
 
 # ---------------------------------------------------------------------------

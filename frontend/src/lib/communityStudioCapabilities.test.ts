@@ -130,26 +130,49 @@ describe('direct navigation does not grant commercial capability', () => {
   })
 })
 
-describe('pricing types mirror the backend guard', () => {
+describe('membership arrangements mirror the backend guard', () => {
   const FORM = 'app/creator-studio/settings/CollectiveSettingsForm.tsx'
+  const TABLE = 'lib/membershipArrangement.ts'
 
-  test('only Free is non-commercial, matching guard_paid_offers_enabled', () => {
-    // The guard early-returns for pricing_type == 'free' only, so every
-    // other value — invite_only and coming_soon included — is refused
-    // on Community today. The table must not be a prettier guess.
-    const src = read(FORM)
-    const table = src.slice(src.indexOf('PRICING_TYPE_OPTIONS'))
-    const free = table.slice(table.indexOf("'free'"), table.indexOf("'paid_one_time'"))
-    assert.match(free, /commercial: false/)
+  test('what is non-commercial is exactly what stores a free pricing type', () => {
+    // The guard early-returns for pricing_type == 'free' and otherwise
+    // requires paid_offers_enabled. Two arrangements store that type:
+    // 'free' itself, and 'purchase_required' — which carries no
+    // membership fee because the Payment Option carries the price. So
+    // both are non-commercial, and the rest are refused on Community
+    // today. The table must not be a prettier guess.
+    const table = read(TABLE)
+    const options = table.slice(table.indexOf('ARRANGEMENT_OPTIONS'))
+    for (const value of ['free', 'purchase_required']) {
+      const i = options.indexOf(`'${value}'`)
+      assert.ok(i > -1, `${value} missing from the option table`)
+      assert.match(
+        options.slice(i, i + 160), /commercial: false/,
+        `${value} stores a free pricing type, so no plan refuses it`,
+      )
+    }
     for (const value of [
       'paid_one_time', 'paid_monthly', 'paid_annual',
       'invite_only', 'coming_soon',
     ]) {
-      const i = table.indexOf(`'${value}'`)
+      const i = options.indexOf(`'${value}'`)
       assert.ok(i > -1, `${value} missing from the option table`)
-      const row = table.slice(i, i + 120)
-      assert.match(row, /commercial: true/, `${value} must require a paid plan`)
+      assert.match(
+        options.slice(i, i + 160), /commercial: true/,
+        `${value} must require a paid plan`,
+      )
     }
+  })
+
+  test('the two columns are only ever written together', () => {
+    // The whole point of the arrangement: sending just the field that
+    // changed is how a paid price got stranded on a purchase-required
+    // Collective, where nothing can pay it.
+    const cols = read(TABLE)
+    const fn = cols.slice(cols.indexOf('export function arrangementColumns'))
+    assert.match(fn, /pricing_type: 'free', join_policy: 'purchase_required'/)
+    assert.match(fn, /join_policy: 'open'/)
+    assert.match(codeOnly(FORM), /\.\.\.arrangementColumns\(arrangement\)/)
   })
 
   test('paid types are unselectable without the capability', () => {
@@ -161,11 +184,13 @@ describe('pricing types mirror the backend guard', () => {
   })
 
   test('a value already saved stays selectable', () => {
-    // Otherwise a Collective holding a paid type from an earlier plan
-    // renders a select that misreports its own state, with no way back
-    // to Free.
+    // Otherwise a Collective holding a paid arrangement from an earlier
+    // plan renders a select that misreports its own state, with no way
+    // back to Free. Compared against the *stored* arrangement, not the
+    // creator's current selection.
     const src = codeOnly(FORM)
-    assert.match(src, /value !== space\.pricing_type/)
+    assert.match(src, /value !== savedArrangement/)
+    assert.match(src, /const savedArrangement = resolveArrangement\(space\)/)
   })
 
   test('an upgrade affordance replaces a silent dead end', () => {

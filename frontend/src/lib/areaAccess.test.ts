@@ -208,9 +208,17 @@ describe('the Creator Studio control', () => {
     assert.match(form(), /area_policies: \{ areas: \{ \.\.\.policies, \[area\]: next \} \}/)
   })
 
-  test('it sits on Access & Visibility beside the joining policy', () => {
+  test('it sits on Access & Visibility, which is now what that tab is for', () => {
+    // It used to share the tab with a "How people join" control. That
+    // moved to Pricing, where the arrangement and the price are one
+    // choice — so this tab is about reach and arrival, and the area
+    // doorways are the heart of it.
     const shell = read('app/creator-studio/settings/SettingsTabbedShell.tsx')
     assert.match(shell, /<AreaPolicyForm/)
-    assert.match(shell, /<JoinPolicyForm/)
+    assert.match(shell, /which areas they can reach/)
+    assert.ok(
+      !shell.includes('<JoinPolicyForm'),
+      'the joining control moved to the Pricing tab',
+    )
   })
 })

@@ -190,7 +190,7 @@ describe('telling a creator when a door cannot sell', () => {
 })
 
 describe('the panel sources its display from schedules', () => {
-  const form = () => read('app/creator-studio/settings/JoinPolicyForm.tsx')
+  const form = () => read('app/creator-studio/settings/JoiningDoorsForm.tsx')
 
   test('the legacy columns are no longer read', () => {
     // Banned as a field access, not as a word — the module documents
