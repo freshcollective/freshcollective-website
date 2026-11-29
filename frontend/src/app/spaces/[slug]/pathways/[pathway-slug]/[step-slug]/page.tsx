@@ -1,7 +1,8 @@
 import React from 'react'
 import { notFound, redirect } from 'next/navigation'
 import Link from 'next/link'
-import { getStep, getPathwayOverview, getStepResources, getStepBlocks, getStepComments, getSpace } from '@/lib/serverApi'
+import { getStepOutcome, getPathwayOverview, getStepResources, getStepBlocks, getStepComments, getSpace } from '@/lib/serverApi'
+import { loginReturnFor } from '@/lib/loginReturn'
 import type { CollectivePaletteMeta } from '@/lib/collectivePalette'
 import PathwayAutoRevalidate from '@/components/spaces/PathwayAutoRevalidate'
 import { resolveMediaUrl } from '@/lib/api'
@@ -153,21 +154,38 @@ function StepResourceList({ resources }: { resources: StepResource[] }) {
 export default async function StepPage({ params }: Props) {
   const { slug, 'pathway-slug': pathwaySlug, 'step-slug': stepSlug } = await params
 
-  const [step, overview, resources, blocks, comments, space]: [
-    StepDetail | null,
+  const [stepOutcome, overview, resources, blocks, comments, space]: [
+    { status: number | null; step: unknown },
     PathwayWithSteps | null,
     StepResource[],
     StepBlock[],
     StepComment[],
     { colour_palette?: CollectivePaletteMeta | null; timezone?: string | null } | null,
   ] = await Promise.all([
-    getStep(slug, pathwaySlug, stepSlug),
+    getStepOutcome(slug, pathwaySlug, stepSlug),
     getPathwayOverview(slug, pathwaySlug),
     getStepResources(slug, pathwaySlug, stepSlug),
     getStepBlocks(slug, pathwaySlug, stepSlug),
     getStepComments(slug, pathwaySlug, stepSlug),
     getSpace(slug),
   ])
+  const step = stepOutcome.step as StepDetail | null
+
+  // 401 is "sign in", not "this does not exist".
+  //
+  // The backend refuses a step to anyone without a session, whatever
+  // the Pathway costs — ``free`` means no payment, it has never meant
+  // no account. That refusal is correct and is left alone. What was
+  // wrong is that the page rendered it as "404 — Page not found": a
+  // signed-out visitor who followed a **Begin** button on EMBODY's free
+  // 🌟 Free Monthly Challenges was told the Pathway was not there.
+  //
+  // Sent to sign in and brought back to this exact step.
+  // ``loginReturnFor`` validates the return path, so this cannot become
+  // an open redirect.
+  if (stepOutcome.status === 401) {
+    redirect(loginReturnFor(`/spaces/${slug}/pathways/${pathwaySlug}/${stepSlug}`))
+  }
   // The active palette resolves ``palette:<role>`` block colours to
   // hex at render time. Null when the collective has not yet chosen a
   // palette; the resolvers fall through to legacy/default handling.
@@ -311,7 +329,7 @@ export default async function StepPage({ params }: Props) {
             The full banner still lives on the About page. In practice
             only payment_problem (grace) reaches this render — a
             suspended member has entitlement=suspended and gets 404
-            from getStep() upstream. */}
+            from getStepOutcome() upstream. */}
         {overview?.member_plan_state && (
           <PlanRecoveryNoticeCompact
             state={overview.member_plan_state}

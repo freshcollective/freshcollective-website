@@ -1,6 +1,9 @@
 import { notFound, redirect } from 'next/navigation'
+import { cookies } from 'next/headers'
+import { SESSION_COOKIE } from '@/lib/session'
+import { loginReturnFor } from '@/lib/loginReturn'
 import Link from 'next/link'
-import { getPathwayOverview, getMyPasses, getKnowledgeGuide, getSpace } from '@/lib/serverApi'
+import { getPathwayOverview, getMyPasses, getKnowledgeGuideOutcome, getSpace } from '@/lib/serverApi'
 import PathwayAutoRevalidate from '@/components/spaces/PathwayAutoRevalidate'
 import KnowledgeGuideView from '@/components/spaces/KnowledgeGuideView'
 import {
@@ -298,13 +301,18 @@ export default async function PathwayDetailPage({ params, searchParams }: Props)
   // is canonical — the bare landing URL redirects to the first
   // chapter so bookmarks and shares always name their chapter.
   if (!isComingSoon && pathway.pathway_type === 'knowledge_guide') {
-    const [guide, space]: [
-      KnowledgeGuide | null,
+    const [guideOutcome, space]: [
+      { status: number | null; guide: unknown },
       { colour_palette?: CollectivePaletteMeta | null } | null,
     ] = await Promise.all([
-      getKnowledgeGuide(slug, pathwaySlug),
+      getKnowledgeGuideOutcome(slug, pathwaySlug),
       getSpace(slug),
     ])
+    // Sign in, not "not found" — see the step page for the full reason.
+    if (guideOutcome.status === 401) {
+      redirect(loginReturnFor(`/spaces/${slug}/pathways/${pathwaySlug}`))
+    }
+    const guide = guideOutcome.guide as KnowledgeGuide | null
     if (!guide) notFound()
 
     const chapters = computeChapters(guide)
@@ -352,7 +360,27 @@ export default async function PathwayDetailPage({ params, searchParams }: Props)
   // For accessible users with steps, skip the overview and go straight to the right step —
   // UNLESS they just completed checkout (?success=true), in which case show the overview with
   // a success banner and pass widget first.
-  if (!isComingSoon && pathway.steps.length > 0 && !isSuccess) {
+  //
+  // Only for a viewer who can actually read a step. ``user_has_access``
+  // answers a question about *price*: ``compute_pathway_access`` returns
+  // ``access_type === 'free'`` for an anonymous viewer, which is true and
+  // is what makes a free Pathway publicly discoverable. It is not a
+  // statement that the step endpoint will serve them — that needs a
+  // session, for every access type.
+  //
+  // So this shortcut used to walk a signed-out visitor from EMBODY's
+  // free 🌟 Free Monthly Challenges straight into ``/start-here``, which
+  // answered 401 and rendered as "404 — Page not found". They now stay
+  // on the overview, which is the public preview: step titles and
+  // counts, no bodies. Its Begin button leads to the step, and the step
+  // page sends them to sign in and back.
+  //
+  // Cookie presence, not a verified session — the question here is only
+  // whether to take a shortcut, and the step page re-asks the
+  // authoritative question. A stale cookie therefore costs one redirect,
+  // never access.
+  const hasSession = Boolean((await cookies()).get(SESSION_COOKIE)?.value)
+  if (!isComingSoon && hasSession && pathway.steps.length > 0 && !isSuccess) {
     const nextIncomplete = pathway.steps.find((s) => !s.is_completed)
     const continueSlug = nextIncomplete?.slug ?? pathway.steps[0].slug
     redirect(`/spaces/${slug}/pathways/${pathwaySlug}/${continueSlug}`)

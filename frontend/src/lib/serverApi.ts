@@ -279,21 +279,72 @@ export const getPathwayOverview = cache(async (spaceSlug: string, pathwaySlug: s
  *  on any non-200 response — the caller (KG view) treats this as
  *  "content not yet available" and renders an empty state rather than
  *  a hard error. */
-export const getKnowledgeGuide = cache(async (spaceSlug: string, pathwaySlug: string) => {
-  const res = await fetchWithSession(
-    `/api/spaces/${spaceSlug}/pathways/${pathwaySlug}/guide`,
-  )
-  if (!res.ok) return null
-  return res.json()
+/**
+ * A Knowledge Guide, and which kind of "no" it was.
+ *
+ * The same shape and the same reason as :func:`getStepOutcome`: the
+ * ``/guide`` endpoint also depends on ``get_current_user``, and the
+ * Pathway page also folded its refusal into ``notFound()``. No
+ * production Pathway is a Knowledge Guide today, so this instance of
+ * the fault was latent rather than live — fixed alongside the step one
+ * because it is the same root cause, and a second 404-instead-of-sign-in
+ * left in place would be found the week somebody publishes a free guide.
+ */
+export const getKnowledgeGuideOutcome = cache(async (
+  spaceSlug: string, pathwaySlug: string,
+): Promise<{ status: number | null; guide: Record<string, unknown> | null }> => {
+  try {
+    const res = await fetchWithSession(
+      `/api/spaces/${spaceSlug}/pathways/${pathwaySlug}/guide`,
+    )
+    if (!res.ok) return { status: res.status, guide: null }
+    return { status: res.status, guide: await res.json() }
+  } catch {
+    return { status: null, guide: null }
+  }
 })
 
-export const getStep = cache(async (spaceSlug: string, pathwaySlug: string, stepSlug: string) => {
-  const res = await fetchWithSession(
-    `/api/spaces/${spaceSlug}/pathways/${pathwaySlug}/steps/${stepSlug}`,
-  )
-  if (!res.ok) return null
-  return res.json()
+/**
+ * A step, and — when there isn't one — which kind of "no" it was.
+ *
+ * ``getStep`` above answers ``null`` for every non-OK status, and the
+ * step page turned that into "404 — Page not found". So a signed-out
+ * visitor who followed a **Begin** button on a *free* Pathway was told
+ * the Pathway did not exist, because 401 and 404 were the same value by
+ * the time the page saw them. That was the EMBODY Free Monthly
+ * Challenges report.
+ *
+ * ``status`` is carried rather than classified here. ``fetchOutcome``
+ * folds 401 into ``failure`` on the reasoning that every protected page
+ * runs ``requireAuthenticatedUser`` first — true of the pages it was
+ * written for, and the Pathway step page is the exception: it is
+ * legitimately reachable while signed out, so 401 there is an ordinary
+ * "please sign in" rather than a session that died mid-request. Rather
+ * than reclassify 401 globally and change what every existing consumer
+ * does with it, this one caller gets the raw status and decides.
+ *
+ * It replaces the ``null``-returning ``getStep`` outright rather than
+ * sitting beside it. Two helpers asking one question is how the page
+ * ended up able to tell a visitor the wrong thing.
+ */
+export const getStepOutcome = cache(async (
+  spaceSlug: string, pathwaySlug: string, stepSlug: string,
+): Promise<{ status: number | null; step: StepDetailish | null }> => {
+  try {
+    const res = await fetchWithSession(
+      `/api/spaces/${spaceSlug}/pathways/${pathwaySlug}/steps/${stepSlug}`,
+    )
+    if (!res.ok) return { status: res.status, step: null }
+    return { status: res.status, step: (await res.json()) as StepDetailish }
+  } catch {
+    // Never completed — no status exists. Treated as a failure by the
+    // caller, never as "this step is not here".
+    return { status: null, step: null }
+  }
 })
+
+/** Structural minimum this helper promises; the page narrows it. */
+type StepDetailish = Record<string, unknown>
 
 export const getSteps = cache(async (spaceSlug: string, pathwaySlug: string) => {
   const res = await fetchWithSession(`/api/spaces/${spaceSlug}/pathways/${pathwaySlug}/steps`)
