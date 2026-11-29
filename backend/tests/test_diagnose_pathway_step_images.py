@@ -191,3 +191,106 @@ class TestTheReport:
         out = capsys.readouterr().out
         for field in ("access_type", "visibility", "status", "is_public"):
             assert field in out, f"{field} missing from the header"
+
+
+class TestItLooksInsideColumns:
+    """The shape that prompted the whole hunt.
+
+    A nested image has no ``media_asset_id``, so a diagnostic that only
+    read that column would report "no media" for the very step somebody
+    is standing in front of — the most expensive kind of wrong answer.
+    """
+
+    @pytest.fixture
+    def nested(self, db, make_space, make_user):
+        import json
+        owner = make_user(role="creator")
+        space = make_space(creator=owner, is_public=True, status="active")
+        pathway = Pathway(
+            id=_uid("pw"), space_id=space.id, slug="fmc",
+            title="Free Monthly Challenges",
+            pathway_type=PathwayType.guided_experience,
+            access_type="free", visibility="public", status="active",
+        )
+        db.add(pathway)
+        db.flush()
+        step = PathwayStep(
+            id=_uid("st"), pathway_id=pathway.id, slug="december",
+            title="December", position=0,
+        )
+        db.add(step)
+        db.flush()
+        key = f"media/{space.slug}/{uuid.uuid4().hex}_advent.png"
+        asset = CreatorMediaAsset(
+            id=_uid("ma"), space_id=space.id, uploaded_by_user_id=owner.id,
+            title="Advent", original_filename="a.png",
+            stored_filename="a.png", storage_path=key,
+            file_url=f"/api/uploads/{key}", mime_type="image/png",
+            media_type="image", file_size_bytes=10, extension="png",
+            status="active",
+        )
+        db.add(asset)
+        db.flush()
+        db.add(PathwayStepBlock(
+            id=_uid("sb"), step_id=step.id, block_type=StepBlockType.columns,
+            position=0, content=json.dumps({
+                "layout": {"kind": "columns", "variant": "50-50"},
+                "cells": [
+                    {"content": "<p>text</p>"},
+                    {"kind": "image", "content": "",
+                     "image": {"assetId": asset.id,
+                               "url": f"/uploads/{key}"}},
+                ],
+            }),
+        ))
+        # And an external one nested beside it, since a columns block
+        # can carry either.
+        db.add(PathwayStepBlock(
+            id=_uid("sb"), step_id=step.id, block_type=StepBlockType.columns,
+            position=1, content=json.dumps({
+                "layout": {"kind": "columns", "variant": "50-50"},
+                "cells": [
+                    {"kind": "image", "content": "",
+                     "image": {"url": "https://images.example.net/x.png"}},
+                ],
+            }),
+        ))
+        db.flush()
+        return space, pathway, key, asset
+
+    def test_it_reports_the_nested_reference_and_its_verdict(
+        self, db, nested, capsys,
+    ):
+        space, pathway, key, asset = nested
+        report(db, space.slug, pathway.slug)
+        out = capsys.readouterr().out
+        assert "nested image refs" in out
+        assert asset.id in out
+        assert "storage_path=" in out
+        assert "authoriser recognises it in" in out
+        assert "fmc" in out, "the Pathway should be recognised after the fix"
+
+    def test_it_gives_a_csp_verdict_for_a_nested_external_url(
+        self, db, nested, capsys,
+    ):
+        space, pathway, _key, _asset = nested
+        report(db, space.slug, pathway.slug)
+        assert "BLOCKED BY CSP" in capsys.readouterr().out
+
+    def test_a_columns_block_with_no_images_says_so(
+        self, db, nested, capsys,
+    ):
+        import json
+        space, pathway, _key, _asset = nested
+        step = db.query(PathwayStep).filter(
+            PathwayStep.pathway_id == pathway.id).one()
+        db.add(PathwayStepBlock(
+            id=_uid("sb"), step_id=step.id, block_type=StepBlockType.columns,
+            position=2, content=json.dumps({
+                "layout": {"kind": "columns", "variant": "50-50"},
+                "cells": [{"content": "<p>just words</p>"}],
+            }),
+        ))
+        db.flush()
+        report(db, space.slug, pathway.slug)
+        assert "no image cells" in capsys.readouterr().out

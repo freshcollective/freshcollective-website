@@ -491,13 +491,19 @@ def _pathways_using_media_in_content(
 ) -> list[Pathway]:
     """Pathways whose *step content* renders this media key.
 
-    Three references count, and they are the three places a creator
-    can put an image inside a Pathway:
+    Four references count, and they are the four places a creator can
+    put an image inside a Pathway:
 
       * ``PathwayStepBlock.media_asset_id`` — an image, audio or file
         block in a step;
       * ``PathwayStep.banner_image_url`` — a step's banner;
-      * ``PathwaySection.banner_image_url`` — a section's banner.
+      * ``PathwaySection.banner_image_url`` — a section's banner;
+      * **nested inside a ``columns`` block** — stored in that block's
+        ``content`` JSON envelope and therefore invisible to a query on
+        ``media_asset_id``. This one was missed on the first pass, and
+        it is what kept EMBODY's free Pathway images members-only:
+        steps readable by any signed-in visitor, images inside their
+        columns readable only by members.
 
     Deliberately **not** ``PathwayAboutBlock``: the About page is the
     public introduction and the cover check above already covers its
@@ -565,6 +571,10 @@ def _pathways_using_media_in_content(
     ):
         pathway_ids.add(row[0])
 
+    pathway_ids |= _pathway_ids_from_columns_blocks(
+        space, file_path, full_url, asset_ids, db,
+    )
+
     if not pathway_ids:
         return []
     return (
@@ -572,6 +582,55 @@ def _pathways_using_media_in_content(
         .filter(Pathway.id.in_(pathway_ids), Pathway.space_id == space.id)
         .all()
     )
+
+
+def _pathway_ids_from_columns_blocks(
+    space: Space, file_path: str, full_url: str,
+    asset_ids: list[str], db: Session,
+) -> set[str]:
+    """Pathways whose ``columns`` blocks nest this image.
+
+    A columns block keeps its cells in a JSON envelope inside
+    ``pathway_step_blocks.content``, so a nested image has no
+    ``media_asset_id`` to query. ``creator._columns_media`` already knew
+    how to read that envelope for the media-usage endpoint; this asks it
+    the same question for authorisation, rather than growing a second
+    parser that could disagree with the first.
+
+    **SQL narrows, the parser decides.** The ``LIKE`` below is only a
+    pre-filter so this does not read every columns block in the
+    Collective — a substring hit is not treated as a reference, because
+    a creator who types an asset id into a paragraph must not thereby
+    publish that image. ``columns_image_references`` is the authority,
+    and its docstring records why.
+
+    Scoped to this Collective's Pathways like every other lookup here.
+    """
+    from app.creator._columns_media import columns_image_references
+    from app.models.platform import PathwayStepBlock, StepBlockType
+
+    needles = {file_path, full_url, f"/uploads/{file_path}", *asset_ids}
+    candidates = (
+        db.query(PathwayStep.pathway_id, PathwayStepBlock.content)
+        .join(PathwayStepBlock, PathwayStepBlock.step_id == PathwayStep.id)
+        .join(Pathway, Pathway.id == PathwayStep.pathway_id)
+        .filter(
+            Pathway.space_id == space.id,
+            PathwayStepBlock.block_type == StepBlockType.columns,
+            PathwayStepBlock.content.isnot(None),
+            or_(*[
+                PathwayStepBlock.content.like(f"%{n}%") for n in sorted(needles)
+            ]),
+        )
+        .distinct()
+    )
+
+    found: set[str] = set()
+    for pathway_id, content in candidates:
+        refs = columns_image_references(content)
+        if refs & needles:
+            found.add(pathway_id)
+    return found
 
 
 def _require_access_to_any_pathway(

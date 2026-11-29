@@ -114,6 +114,7 @@ def report(db, space_slug: str, pathway_slug: str) -> None:
         blocks = db.execute(text("""
             SELECT b.id, b.block_type, b.position, b.label, b.caption,
                    b.embed_url, b.media_asset_id, b.resource_id,
+                   b.content,
                    m.storage_path, m.file_url, m.status AS asset_status,
                    m.mime_type, m.media_type, m.space_id AS asset_space_id
             FROM pathway_step_blocks b
@@ -133,6 +134,52 @@ def report(db, space_slug: str, pathway_slug: str) -> None:
                 print(f"      caption      : {b.caption!r}")
             if b.resource_id:
                 print(f"      resource_id  : {b.resource_id}")
+
+            if b.block_type == "columns":
+                # Images nested in a columns envelope carry no
+                # ``media_asset_id``, which is exactly why they were
+                # invisible to the authoriser. Printed here, or this
+                # script would report "no media" for the very step
+                # that prompted it.
+                from app.creator._columns_media import (
+                    columns_image_references,
+                )
+                refs = sorted(columns_image_references(b.content))
+                if not refs:
+                    print("      (columns block, no image cells)")
+                    continue
+                print(f"      nested image refs: {refs}")
+                for ref in refs:
+                    if ref.startswith(("http://", "https://")):
+                        print(f"        {ref}")
+                        print(f"        CSP: {csp_verdict(ref)}")
+                        continue
+                    a = db.execute(text(
+                        "SELECT id, storage_path, file_url, status, "
+                        "space_id FROM creator_media_assets "
+                        "WHERE id = :ref OR file_url = :ref "
+                        "OR storage_path = :ref"
+                    ), {"ref": ref}).first()
+                    if a is None:
+                        print(f"        {ref} -> no asset row found")
+                        continue
+                    print(f"        {ref} -> storage_path="
+                          f"{a.storage_path} status={a.status}")
+                    if a.space_id != row.space_id:
+                        print("        *** CROSS-COLLECTIVE asset ***")
+                    from app.models.platform import Space as _S
+                    from app.uploads.authorization import (
+                        _pathways_using_media_in_content as _using,
+                    )
+                    sp = db.query(_S).filter(_S.id == row.space_id).one()
+                    slugs = sorted(
+                        pw.slug for pw in _using(sp, a.storage_path, db))
+                    print(f"        authoriser recognises it in: "
+                          f"{slugs or 'NOTHING'}")
+                    if pathway_slug not in slugs:
+                        print("        => *** NOT RECOGNISED: a "
+                              "non-member gets 403 ***")
+                continue
 
             if b.block_type not in ("image", "audio", "file_download"):
                 continue

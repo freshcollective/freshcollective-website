@@ -37,6 +37,7 @@ boundary this fix runs alongside.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timedelta
 
@@ -664,3 +665,286 @@ class TestTheReferenceLookupToleratesUrlShapes:
         assert allowed(key, u, db) is False
         entitle(db, space, pathway, u)
         assert allowed(key, u, db) is True
+
+
+# ---------------------------------------------------------------------------
+# Images nested inside a columns block
+# ---------------------------------------------------------------------------
+
+
+def columns_envelope(asset=None, *, url=None, variant="50-50", parked=False):
+    """A columns envelope with one image cell, as the editor writes it."""
+    image = {}
+    if asset is not None:
+        image["assetId"] = asset.id
+    if url is not None:
+        image["url"] = url
+    cells = [
+        {"content": "<p>Some text beside it.</p>"},
+        {"kind": "image", "content": "", "image": image},
+    ]
+    if parked:
+        # Narrowing the layout parks the extra cell rather than
+        # dropping it, and the image comes back if the creator widens
+        # again — so it is still a reference.
+        cells = [cells[0], {"content": "<p>two</p>"}, cells[1]]
+    return json.dumps({
+        "layout": {"kind": "columns", "variant": variant},
+        "cells": cells,
+    })
+
+
+def add_columns_image(db, pathway, *, asset=None, url=None, parked=False):
+    step = PathwayStep(
+        id=_uid("st"), pathway_id=pathway.id, slug=f"s-{uuid.uuid4().hex[:6]}",
+        title="December — Advent Calendars", position=0,
+    )
+    db.add(step)
+    db.flush()
+    db.add(PathwayStepBlock(
+        id=_uid("sb"), step_id=step.id, block_type=StepBlockType.columns,
+        position=0, content=columns_envelope(asset, url=url, parked=parked),
+    ))
+    db.flush()
+    return step
+
+
+class TestAnImageNestedInColumns:
+    """The reported asymmetry, and its cause.
+
+    A columns block keeps its cells in a JSON envelope inside
+    ``pathway_step_blocks.content``, so a nested image has no
+    ``media_asset_id`` to query. The first pass at this fix looked only
+    at ``media_asset_id``, so a nested reference matched nothing and
+    fell through to the member-only rule.
+
+    That is exactly the shape of the report: EMBODY's 🌟 Free Monthly
+    Challenges is ``access_type: free``, so **any signed-in visitor
+    could read its steps while only members could read the images
+    inside its columns.**
+    """
+
+    @pytest.fixture
+    def setup(self, db, collective):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        add_columns_image(db, pathway, asset=asset)
+        return space, owner, pathway, key
+
+    def test_a_signed_in_non_member_may_read_it(self, db, setup, make_user):
+        space, _owner, _pathway, key = setup
+        assert allowed(key, make_user(), db) is True
+
+    def test_a_member_may_too(self, db, setup, make_user):
+        """They always could — through the member-only fallback. The
+        asymmetry is what made this a bug, so both halves are pinned."""
+        space, _owner, _pathway, key = setup
+        u = make_user()
+        member(db, space, u)
+        assert allowed(key, u, db) is True
+
+    def test_the_creator_may(self, db, setup):
+        _space, owner, _pathway, key = setup
+        assert allowed(key, owner, db) is True
+
+    def test_an_anonymous_visitor_may_not(self, db, setup):
+        """Nesting changes nothing about the account requirement."""
+        _space, _owner, _pathway, key = setup
+        assert _anonymous_may_read(key, db) is False
+
+    def test_it_answers_exactly_what_the_step_answers(
+        self, db, setup, make_user,
+    ):
+        space, _owner, pathway, key = setup
+        stranger = make_user()
+        assert (
+            allowed(key, stranger, db)
+            == content_allowed(stranger, pathway, space, db)
+        )
+
+    def test_a_parked_cell_still_counts_as_a_reference(
+        self, db, collective, make_user,
+    ):
+        """Narrowing the layout parks a cell rather than dropping it,
+        and the image returns if the creator widens again. Conservative
+        on purpose, matching ``columns_image_asset_columns``."""
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        add_columns_image(db, pathway, asset=asset, parked=True)
+        assert allowed(key, make_user(), db) is True
+
+    def test_a_cell_carrying_only_a_url_is_still_found(
+        self, db, collective, make_user,
+    ):
+        """``assetId`` is provenance and ``url`` is what paints the
+        column. A row missing the id must not become members-only —
+        that is the same URL-shape fragility as the previous round, one
+        layer in."""
+        space, owner = collective
+        _asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        add_columns_image(db, pathway, url=f"/uploads/{key}")
+        assert allowed(key, make_user(), db) is True
+
+    def test_the_api_prefixed_url_form_is_found_too(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        _asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        add_columns_image(db, pathway, url=f"/api/uploads/{key}")
+        assert allowed(key, make_user(), db) is True
+
+
+class TestNestedImagesKeepEveryRestriction:
+    def _nested(self, db, collective, access_type):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type=access_type)
+        add_columns_image(db, pathway, asset=asset)
+        return space, owner, pathway, key
+
+    def test_a_paid_pathway_refuses_without_an_entitlement(
+        self, db, collective, make_user,
+    ):
+        space, _o, _pw, key = self._nested(db, collective, "one_time")
+        u = make_user()
+        member(db, space, u)
+        assert allowed(key, u, db) is False
+
+    def test_and_allows_with_one(self, db, collective, make_user):
+        space, _o, pathway, key = self._nested(db, collective, "one_time")
+        u = make_user()
+        member(db, space, u)
+        entitle(db, space, pathway, u)
+        assert allowed(key, u, db) is True
+
+    def test_an_expired_entitlement_refuses(self, db, collective, make_user):
+        space, _o, pathway, key = self._nested(db, collective, "one_time")
+        u = make_user()
+        member(db, space, u)
+        entitle(db, space, pathway, u,
+                ends_at=datetime.utcnow() - timedelta(days=1))
+        assert allowed(key, u, db) is False
+
+    def test_included_refuses_a_non_member(self, db, collective, make_user):
+        space, _o, _pw, key = self._nested(db, collective, "included")
+        assert allowed(key, make_user(), db) is False
+
+    def test_a_draft_pathways_nested_image_stays_shut(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free", status="draft")
+        add_columns_image(db, pathway, asset=asset)
+        assert allowed(key, make_user(), db) is False
+
+    def test_a_nested_image_in_another_collective_cannot_decide(
+        self, db, make_space, make_user,
+    ):
+        owner = make_user(role="creator")
+        mine = make_space(creator=owner, is_public=True, status="active")
+        theirs = make_space(
+            creator=make_user(role="creator"), is_public=True, status="active")
+        asset, key = make_asset(db, mine, owner)
+        add_columns_image(
+            db, make_pathway(db, theirs, access_type="free"), asset=asset)
+        assert allowed(key, make_user(), db) is False
+
+    def test_reused_across_a_free_and_a_paid_pathway(
+        self, db, collective, make_user,
+    ):
+        """Same rule as a top-level image: the free one is enough."""
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        add_columns_image(
+            db, make_pathway(db, space, access_type="free"), asset=asset)
+        add_columns_image(
+            db, make_pathway(db, space, access_type="one_time"), asset=asset)
+        assert allowed(key, make_user(), db) is True
+
+    def test_nested_in_two_restricted_pathways_still_refuses(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        for at in ("included", "one_time"):
+            add_columns_image(
+                db, make_pathway(db, space, access_type=at), asset=asset)
+        assert allowed(key, make_user(), db) is False
+
+
+class TestTheParserIsTheAuthority:
+    def test_a_mention_in_prose_does_not_publish_an_image(
+        self, db, collective, make_user,
+    ):
+        """The SQL ``LIKE`` is a pre-filter; the envelope parse decides.
+
+        A creator who types an asset id into a paragraph must not
+        thereby publish that image — which is exactly what a substring
+        match would do, and why ``_columns_media`` parses.
+        """
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        step = PathwayStep(
+            id=_uid("st"), pathway_id=pathway.id, slug="one", title="One",
+            position=0,
+        )
+        db.add(step)
+        db.flush()
+        # A columns block whose *text* mentions the id, with no image cell.
+        db.add(PathwayStepBlock(
+            id=_uid("sb"), step_id=step.id, block_type=StepBlockType.columns,
+            position=0, content=json.dumps({
+                "layout": {"kind": "columns", "variant": "50-50"},
+                "cells": [
+                    {"content": f"<p>The asset is {asset.id} and {key}</p>"},
+                    {"content": "<p>nothing here</p>"},
+                ],
+            }),
+        ))
+        db.flush()
+        assert allowed(key, make_user(), db) is False, (
+            "a mention in prose published the image"
+        )
+
+    def test_a_malformed_envelope_does_not_take_the_request_down(
+        self, db, collective, make_user,
+    ):
+        """Arbitrary creator content from a passthrough text column. A
+        broken envelope must read as "no references", not 500."""
+        space, owner = collective
+        _asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        step = PathwayStep(
+            id=_uid("st"), pathway_id=pathway.id, slug="one", title="One",
+            position=0,
+        )
+        db.add(step)
+        db.flush()
+        for junk in ("not json at all", "[]", "{}", f'{{"cells": "{key}"}}'):
+            db.add(PathwayStepBlock(
+                id=_uid("sb"), step_id=step.id,
+                block_type=StepBlockType.columns, position=0, content=junk,
+            ))
+        db.flush()
+        assert allowed(key, make_user(), db) is False
+        assert allowed(key, owner, db) is True
+
+    def test_a_top_level_image_still_works_beside_a_columns_one(
+        self, db, collective, make_user,
+    ):
+        """The first fix must survive the second."""
+        space, owner = collective
+        top, top_key = make_asset(db, space, owner, "top.png")
+        nested, nested_key = make_asset(db, space, owner, "nested.png")
+        pathway = make_pathway(db, space, access_type="free")
+        add_step_image(db, pathway, top)
+        add_columns_image(db, pathway, asset=nested)
+        stranger = make_user()
+        assert allowed(top_key, stranger, db) is True
+        assert allowed(nested_key, stranger, db) is True
