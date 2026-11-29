@@ -578,3 +578,89 @@ class TestASettingsChangeTakesEffectImmediately:
         db.flush()
         assert allowed(key, stranger, db) is False
         assert allowed(key, owner, db) is True
+
+
+class TestTheReferenceLookupToleratesUrlShapes:
+    """The key is matched, not a string built from it.
+
+    ``storage_path`` *is* the key the request asked for; ``file_url`` is
+    ``"/api/uploads/" + storage_path`` constructed at upload time.
+    Matching only the constructed form means a row written in any other
+    shape is not found — and a reference that is not found falls
+    through to the member-only rule, which is this whole bug
+    re-appearing silently for one row shape. This module's own history
+    records key shapes drifting (``save_media_file`` once flattened
+    ``{slug}/community`` into ``{slug}_community``), so the tolerance is
+    not hypothetical.
+
+    It cannot widen access: every reference found still goes through
+    ``_check_pathway_access``.
+    """
+
+    def test_a_row_whose_file_url_lacks_the_api_prefix_is_still_found(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        # The shape this would have missed.
+        asset.file_url = f"/uploads/{key}"
+        db.flush()
+        pathway = make_pathway(db, space, access_type="free")
+        add_step_image(db, pathway, asset)
+        assert allowed(key, make_user(), db) is True
+
+    def test_and_one_with_no_file_url_at_all(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        asset.file_url = ""
+        db.flush()
+        pathway = make_pathway(db, space, access_type="free")
+        add_step_image(db, pathway, asset)
+        assert allowed(key, make_user(), db) is True, (
+            "storage_path alone should identify the asset"
+        )
+
+    def test_a_banner_url_without_the_api_prefix_is_found(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        _asset, key = make_asset(db, space, owner, "banner.png")
+        pathway = make_pathway(db, space, access_type="free")
+        db.add(PathwayStep(
+            id=_uid("st"), pathway_id=pathway.id, slug="one", title="One",
+            position=0, banner_image_url=f"/uploads/{key}",
+        ))
+        db.flush()
+        assert allowed(key, make_user(), db) is True
+
+    def test_tolerance_does_not_leak_across_collectives(
+        self, db, make_space, make_user,
+    ):
+        """The widened match is still scoped by ``space_id``, so a
+        same-named key in another Collective cannot be matched."""
+        owner = make_user(role="creator")
+        mine = make_space(creator=owner, is_public=True, status="active")
+        theirs = make_space(
+            creator=make_user(role="creator"), is_public=True, status="active")
+        asset, key = make_asset(db, mine, owner)
+        asset.file_url = f"/uploads/{key}"
+        db.flush()
+        add_step_image(db, make_pathway(db, theirs, access_type="free"), asset)
+        assert allowed(key, make_user(), db) is False
+
+    def test_a_restricted_pathway_is_still_restricted_either_shape(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        asset.file_url = f"/uploads/{key}"
+        db.flush()
+        pathway = make_pathway(db, space, access_type="one_time")
+        add_step_image(db, pathway, asset)
+        u = make_user()
+        member(db, space, u)
+        assert allowed(key, u, db) is False
+        entitle(db, space, pathway, u)
+        assert allowed(key, u, db) is True

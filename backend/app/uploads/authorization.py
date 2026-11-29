@@ -515,10 +515,28 @@ def _pathways_using_media_in_content(
 
     full_url = f"/api/uploads/{file_path}"
 
+    # Matched on ``storage_path`` **or** ``file_url``, not only the
+    # latter.
+    #
+    # ``storage_path`` *is* the key the request asked for;
+    # ``file_url`` is ``"/api/uploads/" + storage_path`` constructed at
+    # upload time. Comparing against the constructed form means a row
+    # whose URL was written in any other shape is simply not found —
+    # and this module's own history records exactly that happening
+    # (``save_media_file`` once flattened ``{slug}/community`` into
+    # ``{slug}_community``). A reference that is not found falls through
+    # to the member-only rule, which is the bug this function exists to
+    # fix, re-appearing silently for one row shape.
+    #
+    # Widening the match cannot widen access: every reference found
+    # here still goes through ``_check_pathway_access``.
     asset_ids = [
         row[0] for row in db.query(CreatorMediaAsset.id).filter(
             CreatorMediaAsset.space_id == space.id,
-            CreatorMediaAsset.file_url == full_url,
+            or_(
+                CreatorMediaAsset.storage_path == file_path,
+                CreatorMediaAsset.file_url == full_url,
+            ),
         )
     ]
 
@@ -531,15 +549,18 @@ def _pathways_using_media_in_content(
             .distinct()
         ):
             pathway_ids.add(row[0])
+    # Banners store a serving URL rather than a key, so both shapes are
+    # accepted for the same reason as above.
+    banner_forms = (full_url, f"/uploads/{file_path}")
     for row in (
         db.query(PathwayStep.pathway_id)
-        .filter(PathwayStep.banner_image_url == full_url)
+        .filter(PathwayStep.banner_image_url.in_(banner_forms))
         .distinct()
     ):
         pathway_ids.add(row[0])
     for row in (
         db.query(PathwaySection.pathway_id)
-        .filter(PathwaySection.banner_image_url == full_url)
+        .filter(PathwaySection.banner_image_url.in_(banner_forms))
         .distinct()
     ):
         pathway_ids.add(row[0])
