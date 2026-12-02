@@ -47,6 +47,16 @@ import {
   isLargeBody,
   needsSlot,
 } from '@/lib/uploadConcurrency'
+import {
+  classify,
+  recordClientDisconnect,
+  recordCompletion,
+  recordFinish,
+  recordSlotRefused,
+  recordStart,
+  recordTimeout,
+  recordUpstreamError,
+} from '@/lib/memoryTelemetry'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -174,6 +184,30 @@ async function proxy(
   // 429, not 503: the request is being shed deliberately and the client
   // should retry. 503 would also be captured as a Sentry event, which
   // is how FC-API-9 came to hold 36 events of the system working.
+  // F5 — instrumentation only. Every call in this handler either
+  // increments a counter or reads one; none of them changes a status, a
+  // header, a body or the lifecycle. That separation is deliberate:
+  // this release is meant to *measure* the proxy's behaviour, and a
+  // change to that behaviour in the same deploy would make the first
+  // week of data unattributable.
+  recordStart()
+  const category = classify(joined)
+
+  // The disconnect counter, and the reason it is wired here rather
+  // than to the AbortController.
+  //
+  // ``request.signal`` is the only notification we get that a client
+  // went away, and whether it fires at all in Next's Node runtime is
+  // an open question — it is one of the things this instrument exists
+  // to answer. Counting it is safe; *acting* on it is F1, a separate
+  // change with its own testing, because aborting an in-flight request
+  // can lose a write fc-api has already accepted.
+  //
+  // ``once`` so the listener is released when it fires. If it never
+  // fires it lives as long as the signal, which is the request — a
+  // bound, not a leak.
+  request.signal.addEventListener('abort', recordClientDisconnect, { once: true })
+
   let releaseSlot: (() => void) | null = null
   const declaredBytes = Number.parseInt(
     request.headers.get('content-length') ?? '', 10,
@@ -181,6 +215,8 @@ async function proxy(
   if (needsSlot(method, request.headers.get('content-length'))) {
     releaseSlot = acquireLargeUploadSlot(declaredBytes)
     if (!releaseSlot) {
+      recordSlotRefused()
+      recordFinish()
       return jsonResponse(429, {
         detail: {
           reason: 'upload_busy',
@@ -259,6 +295,15 @@ async function proxy(
       responseHeaders.append('set-cookie', cookie)
     }
 
+    // Declared, not measured: the upstream's own ``Content-Length``
+    // where it gave one, and 0 where it streamed without declaring a
+    // length. The distinction matters — the 1 December spike gained
+    // more memory than it shipped bytes, and that ratio is only
+    // readable if nobody mistakes a declared figure for a measured one.
+    recordCompletion(
+      category,
+      Number.parseInt(backendResponse.headers.get('content-length') ?? '', 10) || 0,
+    )
     return new Response(backendResponse.body, {
       status: backendResponse.status,
       statusText: backendResponse.statusText,
@@ -282,12 +327,14 @@ async function proxy(
       timeoutMs,
     })
     if (err instanceof Error && err.name === 'AbortError') {
+      recordTimeout()
       return jsonResponse(504, {
         detail: 'The backend took too long to respond.',
       })
     }
     // Log the underlying reason so proxy misconfigurations surface in
     // dev without leaking internals to the client.
+    recordUpstreamError()
     console.error('[api-proxy] fetch failed:', err)
     return jsonResponse(502, {
       detail: 'Unable to reach the backend.',
@@ -295,6 +342,12 @@ async function proxy(
   } finally {
     releaseSlot?.()
     clearTimeout(timer)
+    // Counts the handler returning, which is *not* the response
+    // finishing — the body is still streaming at this point. Named
+    // ``recordFinish`` rather than ``recordCompletion`` for that
+    // reason: conflating the two is the same error that left this
+    // function's own timeout covering headers only.
+    recordFinish()
   }
 }
 
