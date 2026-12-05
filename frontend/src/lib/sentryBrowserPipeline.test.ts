@@ -88,7 +88,18 @@ function installDom(): void {
     addEventListener: () => {},
     removeEventListener: () => {},
     createElement: () => ({ setAttribute() {}, style: {} }),
-    documentElement: { style: {}, dataset: {} },
+    // A real ``documentElement`` is an element, so it answers
+    // ``removeAttribute``. Next's ``deployment-id`` module reads
+    // ``dataset.dplId`` and then clears the attribute at *import*
+    // time — it used ``delete dataset.dplId`` on 16.2.4, which a plain
+    // object tolerates, and calls ``removeAttribute('data-dpl-id')``
+    // from 16.4.x, which it does not. The stub models the element
+    // rather than the version.
+    documentElement: {
+      style: {}, dataset: {},
+      removeAttribute: () => {}, setAttribute: () => {},
+      getAttribute: () => null,
+    },
     querySelector: () => null,
     head: { appendChild() {} },
   }

@@ -63,6 +63,10 @@
  * ``pageRequests - pageDisconnects`` is an estimate a reader can make
  * knowingly, and naming it a completion count would make it look like
  * a measurement.
+ *
+ * ``pageDisconnects`` is an observed count rather than a complete one,
+ * and its accuracy is version-dependent — see the field's own note
+ * before comparing it across a framework upgrade.
  */
 
 import { largeUploadBytesInFlight, largeUploadsInFlight } from './uploadConcurrency.ts'
@@ -159,12 +163,31 @@ interface TelemetryState {
    */
   pageRequests: number
   /**
-   * Page-route clients that went away before their response finished.
+   * Page-route clients **observed** going away before their response
+   * finished — not the complete population.
    *
-   * The number this extension exists for. Measured against a real
-   * ``next start``, ``request.signal``'s ``abort`` fired on 20 of 20
-   * mid-stream disconnects and 0 of 20 completed requests — no false
-   * positives, so a non-zero reading here means real disconnects.
+   * Read it as a floor. ``request.signal``'s ``abort`` does not fire
+   * for every mid-stream disconnect, and **how often it fires changed
+   * between Next versions**: against a real ``next start`` driving 20
+   * disconnects, 16.2.4 reported 20 and 16.4.6 reported 10–13. Summing
+   * two intervals did not recover the difference, so they are lost
+   * rather than late.
+   *
+   * What holds on both versions is the direction of the error: 0 of 25
+   * completed requests were ever counted as disconnects. It
+   * under-reports and never over-reports, so **a non-zero reading is
+   * trustworthy evidence that disconnects are happening** — it is only
+   * the magnitude that is incomplete.
+   *
+   * The consequence for reading the logs: **do not compare disconnect
+   * rates across a framework upgrade** without accounting for this.
+   * A fall in ``pageDisconnects`` after an upgrade is as likely to be
+   * a change in detection as a change in traffic.
+   *
+   * Deliberately not worked around. Improving the figure would mean
+   * extra instrumentation or a framework workaround, and a floor is
+   * enough for the question it exists to answer: whether disconnects
+   * coincide with memory growth at all.
    */
   pageDisconnects: number
   /**
