@@ -40,6 +40,29 @@
  * At ~62,000 requests a week, a line per request is a bill and an
  * unreadable stream. Per-request facts arrive as counters on the
  * interval line instead.
+ *
+ * Two halves of the traffic
+ * -------------------------
+ * The first version of this instrument counted proxied ``/api/*``
+ * requests only, and that gap mattered: during the burst that produced
+ * the retracted finding in revision 5 of the investigation, the line
+ * read ``completions=0, clientDisconnects=0`` while forty page
+ * requests were in flight. Half the service was unmeasured through two
+ * incidents.
+ *
+ * The ``page*`` counters close it. They are incremented from
+ * ``src/proxy.ts``, which is middleware, because its matcher already
+ * covers every page route and the alternatives — a custom server, or a
+ * patched framework internal — are not worth a counter. Document
+ * navigations and RSC navigation requests both pass through it, so
+ * both are counted.
+ *
+ * What middleware cannot give is completion or bytes: it returns
+ * before the page renders. So there is no ``pageCompletions`` field
+ * and no page byte figure, deliberately —
+ * ``pageRequests - pageDisconnects`` is an estimate a reader can make
+ * knowingly, and naming it a completion count would make it look like
+ * a measurement.
  */
 
 import { largeUploadBytesInFlight, largeUploadsInFlight } from './uploadConcurrency.ts'
@@ -124,11 +147,46 @@ interface TelemetryState {
   upstreamErrors: number
   slotsRefused: number
   byCategory: Record<Category, CategoryCount>
+  /**
+   * Page-route arrivals this interval, counted in middleware.
+   *
+   * F5's original counters covered proxied ``/api/*`` traffic only, so
+   * the page renders — the other half of the service — were invisible.
+   * During the burst that produced revision 5's retracted finding the
+   * line read ``completions=0, clientDisconnects=0`` while 40 page
+   * requests were in flight, which is how a whole class of traffic
+   * went unmeasured through two incidents.
+   */
+  pageRequests: number
+  /**
+   * Page-route clients that went away before their response finished.
+   *
+   * The number this extension exists for. Measured against a real
+   * ``next start``, ``request.signal``'s ``abort`` fired on 20 of 20
+   * mid-stream disconnects and 0 of 20 completed requests — no false
+   * positives, so a non-zero reading here means real disconnects.
+   */
+  pageDisconnects: number
+  /**
+   * Page arrivals by area, reusing the same closed enum.
+   *
+   * A count only, with no byte figure: middleware returns before the
+   * page renders, so there is nothing to measure the size of. Leaving
+   * the field out is better than carrying a zero that reads like a
+   * measurement.
+   */
+  pageByCategory: Record<Category, number>
 }
 
 function emptyByCategory(): Record<Category, CategoryCount> {
   const out = {} as Record<Category, CategoryCount>
   for (const c of CATEGORIES) out[c] = { count: 0, bytesOutDeclared: 0 }
+  return out
+}
+
+function emptyPageByCategory(): Record<Category, number> {
+  const out = {} as Record<Category, number>
+  for (const c of CATEGORIES) out[c] = 0
   return out
 }
 
@@ -142,6 +200,9 @@ function freshState(): TelemetryState {
     upstreamErrors: 0,
     slotsRefused: 0,
     byCategory: emptyByCategory(),
+    pageRequests: 0,
+    pageDisconnects: 0,
+    pageByCategory: emptyPageByCategory(),
   }
 }
 
@@ -209,6 +270,35 @@ export function recordCompletion(category: Category, bytesOutDeclared: number): 
  */
 export function recordClientDisconnect(): void {
   telemetryState().clientDisconnects += 1
+}
+
+/**
+ * A page request arrived.
+ *
+ * Counted in middleware, which is the only supported place that sees
+ * every page route without a custom server. ``pathname`` is read for
+ * its **first segment only** and then discarded — :func:`classify`
+ * collapses anything unrecognised to ``other``, so no slug, id or
+ * query can reach a log line. The argument is a path, never stored.
+ *
+ * Deliberately not paired with a completion counter. Middleware
+ * returns before the page renders, so it cannot observe completion or
+ * bytes, and inventing an approximation and calling it ``completions``
+ * would repeat the conflation that left the proxy's own timeout
+ * covering headers only. ``pageRequests - pageDisconnects`` is an
+ * estimate a reader can make knowingly; it is not offered as a fact.
+ */
+export function recordPageRequest(pathname: string): void {
+  const s = telemetryState()
+  s.pageRequests += 1
+  // ``classify`` expects the path as the proxy joins it: no leading
+  // slash. A page pathname has one.
+  s.pageByCategory[classify((pathname || '').replace(/^\/+/, ''))] += 1
+}
+
+/** A page-route client went away before its response finished. */
+export function recordPageDisconnect(): void {
+  telemetryState().pageDisconnects += 1
 }
 
 export function recordTimeout(): void { telemetryState().timeouts += 1 }
@@ -356,6 +446,9 @@ export interface MemorySample {
   upstreamErrors: number
   slotsRefused: number
   byCategory: Record<Category, CategoryCount>
+  pageRequests: number
+  pageDisconnects: number
+  pageByCategory: Record<Category, number>
 }
 
 /**
@@ -406,6 +499,9 @@ export function buildSample(input: {
     upstreamErrors: counters.upstreamErrors,
     slotsRefused: counters.slotsRefused,
     byCategory: counters.byCategory,
+    pageRequests: counters.pageRequests,
+    pageDisconnects: counters.pageDisconnects,
+    pageByCategory: counters.pageByCategory,
   }
 }
 
@@ -457,8 +553,11 @@ export function rollInterval(): void {
   s.timeouts = 0
   s.upstreamErrors = 0
   s.slotsRefused = 0
+  s.pageRequests = 0
+  s.pageDisconnects = 0
   for (const c of CATEGORIES) {
     s.byCategory[c].count = 0
     s.byCategory[c].bytesOutDeclared = 0
+    s.pageByCategory[c] = 0
   }
 }

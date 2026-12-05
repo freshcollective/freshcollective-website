@@ -2,9 +2,36 @@ import { NextResponse, type NextRequest } from 'next/server'
 import { SESSION_COOKIE } from '@/lib/session'
 import { ACTIVE_SPACE_COOKIE } from '@/lib/activeSpaceCookie'
 import { decide, extractCreatorSpaceSlug } from '@/proxyRouting'
+import { recordPageDisconnect, recordPageRequest } from '@/lib/memoryTelemetry'
+
+/**
+ * Count the page request, and the client that gives up on it.
+ *
+ * Middleware is the only supported place that sees every page route:
+ * its matcher already covers them, and the alternative — a custom
+ * server or a patched framework internal — is excluded. The counters
+ * it can produce are arrivals and disconnects; it returns before the
+ * page renders, so completions and bytes are out of reach and are
+ * deliberately not approximated.
+ *
+ * Wrapped whole, because this is routing. Every visitor's navigation
+ * passes through here, and an instrument that can throw is worse than
+ * no instrument: a missing counter costs a diagnostic, a thrown error
+ * costs the page. ``request.signal`` is observed and never used to
+ * cancel anything.
+ */
+function observe(request: NextRequest, pathname: string): void {
+  try {
+    recordPageRequest(pathname)
+    request.signal.addEventListener('abort', recordPageDisconnect, { once: true })
+  } catch {
+    // A counter is not worth a redirect loop.
+  }
+}
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl
+  observe(request, pathname)
   // Presence-only auth check (SEC-002). The authoritative session check
   // lives in ``requireAuthenticatedUser`` on the backend side via
   // ``/api/auth/me``; the middleware only needs to know whether a

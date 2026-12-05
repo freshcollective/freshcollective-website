@@ -16,6 +16,8 @@ import {
   recordClientDisconnect,
   recordCompletion,
   recordFinish,
+  recordPageDisconnect,
+  recordPageRequest,
   recordSlotRefused,
   recordStart,
   recordTimeout,
@@ -497,18 +499,25 @@ describe('the counters are shared across module copies', () => {
 
   test('the registry holds one fixed-shape object, not a growing cache', () => {
     // The investigation audited fc-web *against* globalThis caches, so
-    // this one has to be defensibly bounded: six integers and seven
-    // fixed slots, and no key that varies with a request.
+    // this one has to be defensibly bounded: a fixed set of integers
+    // and two fixed category maps, with no key that varies with a
+    // request. Stage 3 added the three page fields; the list is spelled
+    // out so an accidental addition fails here rather than growing the
+    // object quietly.
     resetTelemetry()
     for (const p of ['spaces/a', 'embody/x', 'creator/y', 'nonsense/z']) {
       recordCompletion(classify(p), 1)
     }
+    for (const p of ['/spaces/a', '/embody/x', '/nonsense/z']) recordPageRequest(p)
     const held = (globalThis as Record<symbol, unknown>)[STATE_KEY] as Record<string, unknown>
     assert.deepEqual(Object.keys(held).sort(), [
       'activeProxied', 'byCategory', 'clientDisconnects', 'completions',
+      'pageByCategory', 'pageDisconnects', 'pageRequests',
       'peakActiveProxied', 'slotsRefused', 'timeouts', 'upstreamErrors',
     ])
     assert.equal(Object.keys(held.byCategory as object).length, CATEGORIES.length)
+    // Four distinct page paths, two of them unrecognised: still seven.
+    assert.equal(Object.keys(held.pageByCategory as object).length, CATEGORIES.length)
   })
 
   test('reset replaces the shared object rather than a local one', () => {
@@ -647,5 +656,120 @@ describe('a failing diagnostic cannot take the server down', () => {
       .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     assert.ok(!src.includes('Sentry'), 'the emitter reports to Sentry')
     assert.ok(!src.includes('captureException'))
+  })
+})
+
+describe('page routes are counted too (Stage 3)', () => {
+  const PROXY = 'proxy.ts'
+  const stripped = (p: string) => read(p)
+    .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+
+  test('an arrival is counted, and classified by first segment only', () => {
+    recordPageRequest('/spaces/embody/pathways/free-monthly-challenges')
+    const s = buildSample({ memoryUsage: USAGE, uptimeSec: 1, cgroup: CG })
+    assert.equal(s.pageRequests, 1)
+    assert.equal(s.pageByCategory.spaces, 1)
+    // The slug, the Pathway and the depth are all gone.
+    assert.equal(s.pageByCategory.other, 0)
+  })
+
+  test('a page pathname has a leading slash and the proxy path does not', () => {
+    // `classify` was written for the path as the BFF proxy joins it —
+    // no leading slash. Handing it a pathname unchanged would make
+    // every page request `other`, which would look like working
+    // instrumentation and measure nothing.
+    recordPageRequest('/creator-studio/pathways')
+    recordPageRequest('creator-studio/pathways')
+    const s = buildSample({ memoryUsage: USAGE, uptimeSec: 1, cgroup: CG })
+    assert.equal(s.pageByCategory.creator, 0, 'creator-studio is not creator')
+    assert.equal(s.pageByCategory.other, 2, 'both spellings agree')
+  })
+
+  test('the root path is counted, not dropped', () => {
+    // `/` is the page the whole false reproduction ran against, and it
+    // is the one most likely to be hit by a crawler.
+    recordPageRequest('/')
+    const s = buildSample({ memoryUsage: USAGE, uptimeSec: 1, cgroup: CG })
+    assert.equal(s.pageRequests, 1)
+    assert.equal(s.pageByCategory.other, 1)
+  })
+
+  test('a disconnect is counted separately from an arrival', () => {
+    recordPageRequest('/spaces/embody')
+    recordPageDisconnect()
+    const s = buildSample({ memoryUsage: USAGE, uptimeSec: 1, cgroup: CG })
+    assert.equal(s.pageRequests, 1)
+    assert.equal(s.pageDisconnects, 1)
+  })
+
+  test('nothing invents a page completion count', () => {
+    // Middleware returns before the page renders. An approximation
+    // named `completions` would be read as a measurement, which is the
+    // same conflation that left the proxy timeout covering headers
+    // only. `pageRequests - pageDisconnects` is the reader's estimate
+    // to make, knowingly.
+    const s = buildSample({ memoryUsage: USAGE, uptimeSec: 1, cgroup: CG })
+    assert.ok(!('pageCompletions' in s))
+    // And no byte figure, because there is nothing to measure.
+    assert.equal(typeof s.pageByCategory.spaces, 'number')
+  })
+
+  test('the page counters roll with the interval', () => {
+    recordPageRequest('/spaces/embody')
+    recordPageDisconnect()
+    rollInterval()
+    const s = buildSample({ memoryUsage: USAGE, uptimeSec: 1, cgroup: CG })
+    assert.equal(s.pageRequests, 0)
+    assert.equal(s.pageDisconnects, 0)
+    for (const c of CATEGORIES) assert.equal(s.pageByCategory[c], 0, c)
+  })
+
+  test('every category has a page slot, so a key cannot appear later', () => {
+    // Bounded cardinality is the safety property. A slot created on
+    // first use would mean the key set depends on traffic.
+    const s = buildSample({ memoryUsage: USAGE, uptimeSec: 1, cgroup: CG })
+    assert.deepEqual(Object.keys(s.pageByCategory).sort(), [...CATEGORIES].sort())
+  })
+
+  test('middleware observes the signal and never cancels with it', () => {
+    // The whole point of putting this in `proxy.ts` is that it is
+    // supported and passive. Using `request.signal` to abort anything
+    // would make an instrument into behaviour.
+    const src = stripped(PROXY)
+    assert.match(src, /request\.signal\.addEventListener\('abort'/)
+    assert.ok(!/\.abort\(/.test(src), 'middleware aborts something')
+    assert.ok(!/AbortController/.test(src), 'middleware creates a controller')
+  })
+
+  test('the observation cannot throw into the routing path', () => {
+    // Every visitor's navigation passes through this file. A missing
+    // counter costs a diagnostic; a thrown error costs the page.
+    const src = stripped(PROXY)
+    const i = src.indexOf('function observe')
+    assert.ok(i > 0, 'the observation is not isolated in its own function')
+    const fn = src.slice(i, src.indexOf('\n}', i))
+    assert.match(fn, /try \{/)
+    assert.match(fn, /\} catch \{/)
+  })
+
+  test('it is counted before any routing decision is made', () => {
+    // A redirect returns early. Counting after the decision would
+    // silently miss every unauthenticated visitor sent to a login
+    // door — exactly the traffic a crawler generates.
+    const src = stripped(PROXY)
+    assert.ok(
+      src.indexOf('observe(request, pathname)') < src.indexOf('decide(pathname'),
+      'the counter runs after the routing decision',
+    )
+  })
+
+  test('middleware imports nothing that needs a filesystem', () => {
+    // `readCgroup` takes `readFileSync` as a parameter rather than
+    // importing it, which is what makes this module safe to pull into
+    // middleware. If that ever changes, this breaks here rather than
+    // at build time.
+    const telemetry = read('lib/memoryTelemetry.ts')
+    assert.ok(!/from 'node:/.test(telemetry), 'the telemetry module imports a node builtin')
+    assert.ok(!/from 'node:/.test(read('lib/uploadConcurrency.ts')))
   })
 })
