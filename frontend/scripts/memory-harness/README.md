@@ -117,9 +117,30 @@ them together double-counts.
 | `api-disconnect` | streams | mid-stream disconnect on a proxied `/api/*` route |
 | `unbounded-fetch` | streams | the artefact, kept deliberately — see above |
 
-The upstream mode belongs to the scenario, not to how you start the
-server, because choosing it wrongly is exactly what went wrong. A result
-from `unbounded-fetch` says nothing about Next; a result from
+**The finite upstream is the default everywhere.** `run.mjs` with no
+`--scenario` runs `page-disconnect` against it, and `upstream.mjs` run
+directly is finite too — `MODE=stream` has to be asked for by name, and
+an unrecognised value stays finite so a typo cannot select it. The
+default used to be the other way round, and that is precisely how the
+retracted finding happened: the streaming stub was reached by doing
+nothing in particular. Dangerous behaviour should have to be named.
+
+The two streaming scenarios **narrow the general caps**, and a flag can
+lower them further but never raise them:
+
+| `--scenario` | requests | concurrency | RSS ceiling |
+|---|---|---|---|
+| `unbounded-fetch` | 12 | 1 | 1,024 MiB |
+| `api-disconnect` | 200 | 8 | 1,024 MiB |
+| everything else | 2,000 | 32 | 1,536 MiB |
+
+`unbounded-fetch` costs ~270 MiB per request, so at the general caps it
+would be 2,000 requests against a 1,536 MiB ceiling — a run that can
+only ever end by halting. Twelve requests show the shape, which is all
+the scenario is for. The run prints the caps that applied, so a
+narrowed run is never a surprise.
+
+A result from `unbounded-fetch` says nothing about Next; a result from
 `page-disconnect` alone says nothing either, until `page-nogzip` and
 `page-complete` have been run beside it.
 
@@ -195,7 +216,7 @@ dependency of anything.
 | `guard.mjs` | Every safeguard: allowlist, limits, memory guard, deadline, cleanup |
 | `dcpage.mjs` | One mid-stream disconnect on a page route |
 | `dc.mjs` | One mid-stream disconnect on a proxied `/api/*` route |
-| `upstream.mjs` | Stub fc-api. `MODE=finite` answers small JSON; the default streams forever and reports `aborted`/`closedEarly` |
+| `upstream.mjs` | Stub fc-api. Answers small JSON by default; `MODE=stream` streams forever and reports `aborted`/`closedEarly` |
 | `cancel-probe.mjs` | Isolated check of whether `cancel()`/`abort()` release an undici upstream |
 
 `cancel-probe.mjs` needs no server — it is self-contained, and it is the

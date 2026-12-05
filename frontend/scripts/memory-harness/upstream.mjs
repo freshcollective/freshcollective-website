@@ -12,16 +12,22 @@
  * Two modes, and the difference between them is the most important
  * thing this directory records:
  *
- *   ``MODE=stream`` (default) streams forever. This is what the first
- *     reproduction used, and it is **not** a realistic stand-in for
- *     fc-api. A page that fetches during render will buffer an infinite
- *     response without bound, which produced ~270 MiB per request and
- *     looked exactly like the production failure. It was an artefact of
- *     this script. Keep the mode — an unbounded render-time fetch is a
- *     real shape worth testing — but never read a result from it as
- *     evidence about Next itself.
- *   ``MODE=finite`` answers a small JSON body and ends, which is what
- *     fc-api actually does. This is the mode the controls run in.
+ *   ``MODE=finite`` (**the default**) answers a small JSON body and
+ *     ends, which is what fc-api actually does. Every realistic
+ *     scenario runs in this mode.
+ *   ``MODE=stream`` must be asked for by name. It streams forever,
+ *     which is **not** a stand-in for fc-api: a page that fetches
+ *     during render will buffer an infinite response without bound,
+ *     which produced ~270 MiB per request and looked exactly like the
+ *     production failure. It was an artefact of this script. The mode
+ *     is kept because an unbounded render-time fetch is a real shape
+ *     worth testing — but a result from it is never evidence about
+ *     Next itself.
+ *
+ * The default was the other way round once, and that is precisely how
+ * the retracted finding happened: the streaming stub was reached by
+ * doing nothing in particular. Dangerous behaviour should have to be
+ * named.
  *
  * Binds loopback only. Serves no real content and reads no real data:
  * every byte it emits is the letter "a".
@@ -45,7 +51,9 @@ const report = () => {
 }
 
 const chunk = Buffer.alloc(chunkKiB * 1024, 0x61)
-const mode = process.env.MODE === 'finite' ? 'finite' : 'stream'
+// Finite unless told otherwise. An unrecognised value is finite too:
+// a typo must not select the unbounded mode.
+const mode = process.env.MODE === 'stream' ? 'stream' : 'finite'
 
 const server = createServer((req, res) => {
   seen.opened += 1; report()

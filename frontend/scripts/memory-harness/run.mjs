@@ -47,15 +47,6 @@ function arg(name, fallback = null) {
   return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : fallback
 }
 
-const port = clamp('port', arg('port'), 65_535, 0)
-const requests = clamp('requests', arg('requests'), LIMITS.maxRequests, 40)
-const concurrency = clamp('concurrency', arg('concurrency'), LIMITS.maxConcurrency, 1)
-const seconds = clamp('seconds', arg('seconds'), LIMITS.maxSeconds, 180)
-const ceiling = clamp('max-rss-mib', arg('max-rss-mib'),
-  LIMITS.defaultTargetRssMiB, LIMITS.defaultTargetRssMiB)
-const scenario = arg('scenario', 'page-disconnect')
-const upstreamPort = clamp('upstream-port', arg('upstream-port'), 65_535, port ? port - 1 : 0)
-
 /**
  * `upstream` is part of the scenario, not part of the operator's setup.
  * Getting it wrong is what produced the false reproduction: a page that
@@ -67,9 +58,42 @@ const SCENARIOS = {
   'page-disconnect': { script: 'dcpage.mjs', path: '/', env: {}, upstream: 'finite' },
   'page-complete': { script: null, path: '/', env: {}, upstream: 'finite' },
   'page-nogzip': { script: 'dcpage.mjs', path: '/', env: { NO_GZIP: '1' }, upstream: 'finite' },
-  'api-disconnect': { script: 'dc.mjs', path: '/api/stream', env: {}, upstream: 'stream' },
-  'unbounded-fetch': { script: 'dcpage.mjs', path: '/', env: {}, upstream: 'stream' },
+  'api-disconnect': {
+    script: 'dc.mjs', path: '/api/stream', env: {}, upstream: 'stream',
+    // The upstream streams forever here too, but the body is proxied
+    // rather than buffered into a render, so the cost per request is
+    // bounded by the proxy. Still worth narrowing.
+    caps: { requests: 200, concurrency: 8, targetRssMiB: 1_024 },
+  },
+  'unbounded-fetch': {
+    script: 'dcpage.mjs', path: '/', env: {}, upstream: 'stream',
+    // ~270 MiB per request, measured. At the general caps this would
+    // be 2,000 requests against a 1,536 MiB ceiling — a scenario that
+    // can only ever end by halting, and which has no business being
+    // reachable at that size. Six requests is enough to show the
+    // shape, which is all this scenario is for.
+    caps: { requests: 12, concurrency: 1, targetRssMiB: 1_024 },
+  },
 }
+
+const port = clamp('port', arg('port'), 65_535, 0)
+const scenario = arg('scenario', 'page-disconnect')
+const upstreamPort = clamp('upstream-port', arg('upstream-port'), 65_535, port ? port - 1 : 0)
+
+// A scenario may narrow the general ceilings and never widen them, so
+// the cap that applies is always the smaller of the two. This is read
+// before the flags are, because the flags are clamped against it.
+const caps = SCENARIOS[scenario]?.caps ?? {}
+const cap = (name, general) => Math.min(general, caps[name] ?? general)
+
+const requestCap = cap('requests', LIMITS.maxRequests)
+const requests = clamp('requests', arg('requests'), requestCap, Math.min(40, requestCap))
+const concurrency = clamp('concurrency', arg('concurrency'),
+  cap('concurrency', LIMITS.maxConcurrency), 1)
+const seconds = clamp('seconds', arg('seconds'), LIMITS.maxSeconds, 180)
+const ceilingCap = cap('targetRssMiB', LIMITS.defaultTargetRssMiB)
+const ceiling = clamp('max-rss-mib', arg('max-rss-mib'), ceilingCap, ceilingCap)
+
 
 if (!port || !SCENARIOS[scenario]) {
   console.error(
@@ -116,6 +140,9 @@ const startRss = rssMiB(pid)
 console.log(`memory-harness: scenario=${scenario} target=127.0.0.1:${port} pid=${pid}`)
 console.log(`  upstream=${mode ?? 'none'} on 127.0.0.1:${upstreamPort}`)
 console.log(`  requests=${requests} concurrency=${concurrency} deadline=${deadline.limit}s`)
+if (Object.keys(caps).length) {
+  console.log(`  this scenario narrows the general caps: ${JSON.stringify(caps)}`)
+}
 console.log(`  stop if target RSS >= ${guard.ceiling} MiB or host < ${LIMITS.minHostAvailableMiB} MiB`)
 console.log(`  start: target RSS ${startRss} MiB, host available ${hostAvailableMiB()} MiB`)
 
