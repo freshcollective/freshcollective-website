@@ -62,8 +62,16 @@ const server = createServer((req, res) => {
     // Shaped like fc-api: a small JSON body, then end. Empty
     // collections are enough — the page renders, and nothing here
     // stands in for real creator or member content.
+    // A bare array, because that is what the pages under test actually
+    // expect. The first finite mode answered an *object*
+    // (``{items, artwork, results}``) and every page 500'd on it —
+    // ``X.map is not a function`` — so a whole memory comparison ran
+    // against error pages on both sides of an upgrade before anyone
+    // noticed. An empty array satisfies ``.map``, ``.some`` and
+    // ``.find``, which is every shape the render paths use, and the
+    // pages come back 200.
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ items: [], artwork: [], results: [] }))
+    res.end('[]')
     seen.finished += 1; report()
     return
   }

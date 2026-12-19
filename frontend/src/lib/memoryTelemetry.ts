@@ -164,30 +164,45 @@ interface TelemetryState {
   pageRequests: number
   /**
    * Page-route clients **observed** going away before their response
-   * finished — not the complete population.
+   * finished — not guaranteed to be the complete population.
    *
-   * Read it as a floor. ``request.signal``'s ``abort`` does not fire
-   * for every mid-stream disconnect, and **how often it fires changed
-   * between Next versions**: against a real ``next start`` driving 20
-   * disconnects, 16.2.4 reported 20 and 16.4.6 reported 10–13. Summing
-   * two intervals did not recover the difference, so they are lost
-   * rather than late.
+   * Read it as a floor. ``request.signal``'s ``abort`` carries no
+   * contract that it fires for every mid-stream disconnect, and **how
+   * often it fires has changed between Next versions**. Against a real
+   * ``next start`` driving a known number of disconnects:
    *
-   * What holds on both versions is the direction of the error: 0 of 25
-   * completed requests were ever counted as disconnects. It
+   * - 16.2.4 — 20 of 20.
+   * - 16.4.6 — 10–13 of 20, and 13 of 20 on 5 December 2026. Summing
+   *   two intervals did not recover the difference, so the missing
+   *   ones are lost rather than late.
+   * - 16.5.3 — 20 of 20, then 611 of about 620 in a sustained run
+   *   (19 December 2026).
+   *
+   * On 16.5.3 the figure is therefore close to a total again, rather
+   * than the substantial under-count 16.4.6 produced. That is a
+   * measured improvement on those runs and **not a guarantee of
+   * completeness**: the abort signal still promises nothing, 611 of
+   * about 620 is itself short, and both measurements come from a
+   * developer machine rather than production. Keep reading it as a
+   * floor.
+   *
+   * What holds on every version tested is the direction of the error:
+   * 0 of 25 completed requests were ever counted as disconnects. It
    * under-reports and never over-reports, so **a non-zero reading is
    * trustworthy evidence that disconnects are happening** — it is only
    * the magnitude that is incomplete.
    *
    * The consequence for reading the logs: **do not compare disconnect
    * rates across a framework upgrade** without accounting for this.
-   * A fall in ``pageDisconnects`` after an upgrade is as likely to be
-   * a change in detection as a change in traffic.
+   * The 16.4.6 to 16.5.3 boundary, deployed 19 December 2026, is one
+   * such boundary and it runs the opposite way to the usual warning:
+   * expect the figure to **rise** sharply against pre-upgrade lines.
+   * That rise is restored detection, not a change in traffic.
    *
-   * Deliberately not worked around. Improving the figure would mean
-   * extra instrumentation or a framework workaround, and a floor is
-   * enough for the question it exists to answer: whether disconnects
-   * coincide with memory growth at all.
+   * Deliberately not worked around. Improving the figure further would
+   * mean extra instrumentation or a framework workaround, and a floor
+   * is enough for the question it exists to answer: whether
+   * disconnects coincide with memory growth at all.
    */
   pageDisconnects: number
   /**
