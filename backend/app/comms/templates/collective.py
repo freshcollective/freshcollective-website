@@ -307,3 +307,61 @@ class CollectiveMembershipWelcomeEmailTemplate:
             to="", subject=subject, body_html=body_html, body_text=body_text,
             metadata={"notification_type": "collective_membership_welcome"},
         )
+
+
+@template_for(_EVENT_WELCOME, CHANNEL_IN_APP)
+class CollectiveMembershipWelcomeInAppTemplate:
+    """The same greeting, in the notification bell.
+
+    Every admission pathway already emitted
+    ``collective.membership.welcome``; for a long time email was the
+    only template registered for it, so a new member got the welcome
+    in their inbox and nothing on the platform. A *paid* joiner seemed
+    to behave differently only because a second event —
+    ``collective.membership.purchased`` — carries its own in-app
+    template. That one is about the purchase, and a free admission has
+    no purchase to announce.
+
+    The heading is read through ``resolver_for`` against the **email**
+    template's key, deliberately: those are the slots a creator edits
+    in Creator Studio, and a Collective that has rewritten its welcome
+    should sound like itself here too rather than reverting to
+    platform voice in the one place the member sees first.
+
+    The body does not reuse ``body.message``. That slot is authored as
+    several paragraphs opening on a salutation ("Hello Sophie,"), which
+    reads as a letter in an inbox and as a truncated fragment in a
+    notification list. A single line naming the Collective is what this
+    surface is for; the letter is already in their email.
+    """
+
+    key = "collective.membership.welcome.in_app"
+    version = "v1"
+
+    def render(
+        self, db: Session, event: CommunicationEvent, recipient: ResolvedRecipient,
+    ) -> RenderedPayload:
+        ctx = recipient.template_context
+        collective = (ctx.get("collective_name") or "").strip() or "your Collective"
+        first_name = (ctx.get("member_first_name") or "").strip()
+
+        r = resolver_for(db, CollectiveMembershipWelcomeEmailTemplate.key, {
+            **ctx,
+            "collective_name": collective,
+            "member_first_name": first_name or "there",
+        }, space_id=ctx.get("space_id") or None)
+
+        return RenderedPayload(
+            to="", subject=r.text("heading"), body_html="",
+            body_text=f"You're now a member of {collective}.",
+            metadata={
+                # Same ``notification_type`` the email carries, so the
+                # two channels describe one event rather than two.
+                "notification_type": "collective_membership_welcome",
+                # The provider reads this as the click-through and
+                # treats it as optional — without it the notification
+                # arrives unclickable. Built by the emitter through
+                # ``public_app_url``; nothing is assembled here.
+                "url": ctx.get("collective_url") or "",
+            },
+        )

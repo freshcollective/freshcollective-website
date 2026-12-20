@@ -705,14 +705,20 @@ function AddPersonForm({ spaceSlug, onDone }: { spaceSlug: string; onDone: () =>
   }
 
   const RESULT_LABEL: Record<string, string> = {
+    // ``added_as_member`` can no longer be returned — the door always
+    // invites now. Kept because deployment order between fc-web and
+    // fc-api is not guaranteed, so a new page may briefly meet the
+    // old API.
     added_as_member: 'Added to collective',
     invite_created: 'Invitation created',
+    pending_invite_created: 'Draft invitation created',
     already_member: 'Already a member',
     invite_already_pending: 'Invite already pending',
   }
   const RESULT_COLOR: Record<string, string> = {
     added_as_member: '#0f766e',
     invite_created: '#0f766e',
+    pending_invite_created: '#0f766e',
     already_member: '#64748b',
     invite_already_pending: '#64748b',
   }
@@ -798,7 +804,7 @@ function AddPersonForm({ spaceSlug, onDone }: { spaceSlug: string; onDone: () =>
           className="flex-1 rounded-xl py-2.5 text-[13px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-40"
           style={{ background: 'linear-gradient(135deg, #38A09E 0%, #55B8B6 100%)' }}
         >
-          {loading ? 'Adding…' : 'Add person'}
+          {loading ? 'Creating…' : 'Create invitation'}
         </button>
         <button
           onClick={onDone}
@@ -1647,7 +1653,7 @@ function PeopleTabContent({
               onClick={() => setShowAddForm(true)}
               className="flex items-center gap-1.5 rounded-xl border border-slate-200 px-4 py-2.5 text-[13px] font-semibold text-slate-600 transition-colors hover:border-teal-200 hover:text-teal-700"
             >
-              + Add person
+              + Invite to become a member
             </button>
           )}
           {showAddForm && (

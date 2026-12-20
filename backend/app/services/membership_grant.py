@@ -107,6 +107,7 @@ from uuid import uuid4
 from sqlalchemy.orm import Session
 
 from app.models.platform import Space, SpaceMembership, SpaceMembershipStatus
+from app.models.user import User
 from app.services import business_events
 
 logger = logging.getLogger(__name__)
@@ -167,6 +168,100 @@ def may_rejoin(membership: SpaceMembership) -> bool:
     # refuse. Of those, NULL is the one that matters most: see the
     # allow-list note above.
     return False
+
+
+def may_rejoin_by_invitation(membership: SpaceMembership) -> bool:
+    """Whether a creator's invitation may restore this ``removed`` row.
+
+    Everything :func:`may_rejoin` allows, plus the historical case —
+    and nothing else.
+
+    Until invitations became the only creator-side admission door, a
+    creator could re-add a removed member directly, bypassing
+    ``may_rejoin`` entirely. That bypass was deliberate and is named in
+    ``may_rejoin``'s own docstring as what makes refusing an unknown
+    historical removal "a recoverable mistake rather than a permanent
+    one": a pre-migration-166 row has ``removal_kind IS NULL``, nobody
+    can reconstruct why, and the creator putting them back was the
+    remedy.
+
+    Moving admission to acceptance would have quietly removed that
+    remedy and made every historical removal permanent, so the rule
+    moves with it rather than disappearing. What does **not** move:
+
+    * ``rejoin_blocked`` still refuses. An invitation is not authority
+      to overturn a block, and the invitation door refuses one before
+      it is even written.
+    * ``admin`` (a revoked, disputed purchase) and ``auto_role``
+      (platform eligibility) still refuse. Those are not the creator's
+      decisions to reverse, and the old direct re-add is not an
+      argument that they should be — it predates the distinction.
+    * the member-initiated doors — Join and purchase — keep reading
+      :func:`may_rejoin`, so nobody can let themselves back in. This
+      predicate needs a creator's invitation to be reached at all.
+    """
+    if may_rejoin(membership):
+        return True
+    return (
+        membership.removal_kind is None
+        and not bool(membership.rejoin_blocked)
+    )
+
+
+def _holds_live_invitation(
+    db, *, space_id: str, user_email: str | None,
+) -> bool:
+    """An unspent invitation to this Collective for this email.
+
+    Per-Collective and matched on the invited address, so it cannot be
+    satisfied by an invitation to somewhere else or by one already
+    used. ``live_invitation_for`` is the same lookup the invitation
+    door uses, so "invited" means one thing everywhere.
+    """
+    if not user_email:
+        return False
+    from app.services import space_invitation_create as _invite_create
+
+    return _invite_create.live_invitation_for(
+        db, space_id=space_id, email=user_email,
+    ) is not None
+
+
+def readmission_allowed(
+    db, membership: SpaceMembership, *, user_email: str | None,
+) -> bool:
+    """May this ``removed`` row be restored, given what is on record?
+
+    The single question every restoring door asks, so they cannot
+    disagree about who is let in — the free Join button, checkout's
+    Rule E guard, and fulfilment.
+
+    It is :func:`may_rejoin`, except that a live creator invitation
+    for this person on this Collective raises it to
+    :func:`may_rejoin_by_invitation`. An invitation is the creator
+    deliberately asking somebody back, which is the authority the
+    direct creator re-add used to carry; without this, a historically
+    removed person could accept an invitation to a *free* Collective
+    and be refused at checkout on a *paid* one, with the invitation
+    saying they belong and the till saying they do not.
+
+    "Live" means unspent (``accepted_at IS NULL``), per-Collective and
+    matched on the invited email — so it cannot be satisfied by an old
+    invitation to somewhere else, by one already used, or by anybody
+    who has not actually been invited. An approved access request is
+    deliberately NOT accepted here: that door has its own approved
+    workflow and is unchanged.
+
+    ``may_rejoin`` is still the floor. A block, an admin removal and an
+    auto-role restriction refuse whatever invitation exists.
+    """
+    if may_rejoin(membership):
+        return True
+    if not _holds_live_invitation(
+        db, space_id=membership.space_id, user_email=user_email,
+    ):
+        return False
+    return may_rejoin_by_invitation(membership)
 
 
 @dataclass(frozen=True)
@@ -247,10 +342,36 @@ def ensure_membership_for_purchase(
         # left alone rather than guessed at.
         return MembershipOutcome(skipped_reason=f"status_{status}")
 
-    if (existing.source or "") not in REACTIVATABLE_SOURCES:
+    _buyer = db.query(User).filter(User.id == user_id).first()
+    _buyer_email = getattr(_buyer, "email", None)
+    _invited_back = _holds_live_invitation(
+        db, space_id=space_id, user_email=_buyer_email,
+    )
+
+    if (
+        (existing.source or "") not in REACTIVATABLE_SOURCES
+        and not _invited_back
+    ):
+        # ``source`` asks "was this a relationship the person chose?",
+        # and ``invited`` is absent from the set because it used to
+        # mean the creator added somebody directly — not their choice.
+        # It no longer can: the creator-side door writes an invitation
+        # and the person accepts it, so an ``invited`` row is now
+        # exactly a relationship they chose.
+        #
+        # Rather than widen the set — which would also re-read every
+        # historical row written by the old automatic add — a live
+        # invitation to this Collective satisfies the condition on its
+        # own. That is the creator asking them back and the buyer
+        # paying: both halves of "chosen", on the record, for this
+        # Collective only.
+        #
+        # ``may_rejoin`` below is unaffected and still has to pass.
         return MembershipOutcome(skipped_reason=f"source_{existing.source}")
 
-    if not may_rejoin(existing):
+    if not readmission_allowed(
+        db, existing, user_email=_buyer_email,
+    ):
         # A card being charged is not consent to overturn a creator's
         # moderation, and it never was — this is the gap the module
         # docstring used to name. The purchase itself is NOT reversed

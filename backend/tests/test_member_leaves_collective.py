@@ -1922,12 +1922,15 @@ class TestCreatorRemovalCannotBeUndoneByTheMember:
         assert exc.value.status_code == 409
         assert "removed people" in str(exc.value.detail).lower()
 
-    def test_the_creator_endpoint_reactivates_rather_than_inserting(
+    def test_the_creator_endpoint_invites_rather_than_readmitting(
         self, db, space, member,
     ):
-        """``add_or_invite_member`` used to INSERT and hit the unique
-        constraint, so re-adding a removed member was a 500. Shown on an
-        ordinary removal — a banned one is refused until unblocked."""
+        """The creator no longer puts a removed member back directly.
+
+        Readmission is an offer now: the creator invites, and the
+        person decides. Shown on an ordinary removal — a banned one is
+        refused at the invitation door until it is unblocked.
+        """
         from app.creator.routes import add_or_invite_member
         from app.creator.schemas import AddMemberRequest
         from app.models.user import User
@@ -1941,7 +1944,23 @@ class TestCreatorRemovalCannotBeUndoneByTheMember:
             current_user=owner,
             background_tasks=None,
         )
-        assert result.result == "added_as_member"
+        assert result.result == "pending_invite_created"
+        assert _membership(db, space, member).status == (
+            SpaceMembershipStatus.removed
+        ), "inviting somebody must not readmit them"
+
+    def test_accepting_reactivates_rather_than_inserting(
+        self, db, space, member,
+    ):
+        """The 500 this guards against has moved doors, not vanished.
+
+        Re-adding a removed member used to INSERT and hit
+        ``space_memberships_user_space_unique``. Acceptance is now the
+        door that restores them, so it is the one that must reactivate
+        the existing row rather than write a second.
+        """
+        _ordinary_creator_removal(db, space, member)
+        assert _accept_invite(db, space, member)["accepted"] is True
         assert _membership(db, space, member).status == (
             SpaceMembershipStatus.active
         )

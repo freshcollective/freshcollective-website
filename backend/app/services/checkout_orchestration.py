@@ -906,7 +906,13 @@ def _membership_readmission_block(
     if status == SpaceMembershipStatus.active.value:
         return None
     if status == SpaceMembershipStatus.removed.value:
-        if membership_grant.may_rejoin(row):
+        # ``readmission_allowed`` rather than ``may_rejoin`` directly,
+        # so this guard keeps mirroring fulfilment: a live creator
+        # invitation readmits a historically removed buyer at both,
+        # and a block refuses at both.
+        if membership_grant.readmission_allowed(
+            db, row, user_email=user.email,
+        ):
             return None
         # Reported the same way ``membership_grant`` reports it, so an
         # operator reading a blocked-fulfilment log and one reading a

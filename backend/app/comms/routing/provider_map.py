@@ -57,12 +57,14 @@ PROVIDER_MAP: dict[tuple[str, str], str] = {
     (CATEGORY_PLATFORM_UPDATES, CHANNEL_IN_APP):              "in_app",
     # (platform_updates, email_marketing) intentionally deferred to M11.
     #
-    # Email only. A category absent from this map routes NOTHING —
+    # A category absent from this map routes NOTHING —
     # ``supported_channels_for_category`` derives the channel list from
     # these keys, so a seeded channel default with no entry here is
-    # silently never attempted. No in-app welcome template exists, so
-    # in_app is left out deliberately rather than registered and
-    # skipped on every join.
+    # silently never attempted. in_app was deliberately omitted until
+    # an in-app welcome template existed; migration 193 added it
+    # alongside the template and flipped the seeded default on, so
+    # every admission — free or paid — now produces both.
+    (CATEGORY_COLLECTIVE_WELCOME, CHANNEL_IN_APP):              "in_app",
     (CATEGORY_COLLECTIVE_WELCOME, CHANNEL_EMAIL_TRANSACTIONAL): "resend",
 }
 

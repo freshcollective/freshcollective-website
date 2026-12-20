@@ -2605,7 +2605,12 @@ def accept_invite(
             if hasattr(existing.status, "value") else str(existing.status)
         )
         if existing_status == SpaceMembershipStatus.removed.value:
-            if not membership_grant.may_rejoin(existing):
+            # ``may_rejoin_by_invitation``, not ``may_rejoin``: a
+            # creator's invitation carries the readmission authority
+            # that the direct creator re-add used to carry, including
+            # for a historical removal nobody can reconstruct. A block
+            # still refuses, and so do admin and auto_role removals.
+            if not membership_grant.may_rejoin_by_invitation(existing):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=(

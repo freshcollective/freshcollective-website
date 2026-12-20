@@ -61,6 +61,7 @@ from app.creator.plan_config import (
     get_plan_capability,
 )
 from app.services.creator_paid_content import derived_has_paid_content
+from app.services import space_invitation_create as _invite_create
 from app.services.collective_welcome_emit import (
     emit_collective_welcome as _emit_collective_welcome,
     schedule_welcome as _schedule_welcome,
@@ -3193,51 +3194,36 @@ def create_invitation(
     space = _get_managed_space(slug, current_user, db)
 
     # Reject if email already belongs to an active member of this space
-    existing_member = (
-        db.query(SpaceMembership)
-        .join(User, User.id == SpaceMembership.user_id)
-        .filter(
-            SpaceMembership.space_id == space.id,
-            SpaceMembership.status == "active",
-            func.lower(User.email) == body.email,  # body.email already lowercased
-        )
-        .first()
+    existing_member = _invite_create.membership_for_email(
+        db, space_id=space.id, email=body.email,
     )
-    if existing_member:
+    if _invite_create.is_active(existing_member):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This person is already a member of this collective.",
         )
 
-    # Reject duplicate pending invitation
-    existing_invite = (
-        db.query(SpaceInvitation)
-        .filter(
-            SpaceInvitation.space_id == space.id,
-            SpaceInvitation.email == body.email,
-        )
-        .first()
-    )
-    if existing_invite:
+    # Reject a duplicate *live* invitation. A spent one is history and
+    # must not block a fresh invitation — see ``live_invitation_for``.
+    if _invite_create.live_invitation_for(
+        db, space_id=space.id, email=body.email,
+    ) is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This person has already been invited to this collective.",
         )
 
-    invitation = SpaceInvitation(
-        id=str(uuid4()),
-        space_id=space.id,
+    invitation = _invite_create.create_draft_invitation(
+        db,
+        space=space,
         email=body.email,
         name=body.name,
         role=body.role,
         note=body.note,
         invited_by_id=current_user.id,
-        token=str(uuid4()),
         payment_option_id=body.payment_option_id,
         payment_status=body.payment_status,
-        # sent_at=None → draft; caller must POST /send to actually email
     )
-    db.add(invitation)
     db.commit()
     db.refresh(invitation)
     return _invitation_response(invitation, db)
@@ -7089,16 +7075,33 @@ def add_or_invite_member(
     # call this function directly with no request context.
     background_tasks: BackgroundTasks = None,
 ) -> AddMemberResponse:
-    """Add an existing user directly as a member, or create a draft invitation if not found.
+    """Invite somebody to become a member of this Collective.
+
+    Always a draft invitation, whether or not the recipient already
+    has a Fresh Collective account.
+
+    This used to branch: an email that matched an existing account was
+    made an active member on the spot, and only a stranger was sent an
+    invitation. That treated "has an account" as consent to join a
+    particular Collective, which it is not — an invitation is to join
+    *this* Collective, and the person decides. The branch also meant
+    the same button did two different things depending on a fact the
+    creator could not see, and on a paid Collective it would have
+    granted a fee-paying membership for nothing.
+
+    Admission now happens in one place, ``accept_invite``, which
+    already enforces everything that must hold at the moment somebody
+    actually becomes a member: the member allowance, the rejoining
+    rules, the payment requirement on a paid Collective (402, with the
+    invitation deliberately left unspent so it still proves
+    eligibility at checkout), consumption of the invitation, and the
+    welcome. None of that is duplicated here, and none of it changed.
 
     Result codes:
-    - added_as_member: user existed, now an active member
-    - already_member: user existed and was already a member
-    - pending_invite_created: user not found, draft invitation created (no email sent)
-    - invite_already_pending: draft/sent invitation already exists for this email
+    - pending_invite_created: draft invitation written (no email sent)
+    - already_member: an active member already holds this email
+    - invite_already_pending: an unspent invitation already exists
     """
-    from sqlalchemy import func as _func
-
     space = _get_managed_space(slug, current_user, db)
     email = body.email.strip().lower()
 
@@ -7114,134 +7117,73 @@ def add_or_invite_member(
     role_map = {"learner": SpaceRole.learner, "moderator": SpaceRole.moderator, "creator": SpaceRole.creator}
     role_enum = role_map.get(body.role, SpaceRole.learner)
 
-    # Check if a user account exists with this email
-    user = db.query(User).filter(_func.lower(User.email) == email).first()
-
-    if user:
-        # ANY membership row, not just an active one. Filtering on
-        # ``status == 'active'`` made this miss a ``removed`` row and
-        # fall through to the INSERT below, which
-        # ``space_memberships_user_space_unique`` then rejected — so
-        # re-adding somebody who had been removed failed with a 500
-        # rather than adding them. That made creator removal and
-        # voluntary departure both one-way doors.
-        existing = (
-            db.query(SpaceMembership)
-            .filter(
-                SpaceMembership.space_id == space.id,
-                SpaceMembership.user_id == user.id,
-            )
-            .first()
-        )
-        existing_status = (
-            existing.status.value
-            if existing is not None and hasattr(existing.status, "value")
-            else str(existing.status) if existing is not None else None
-        )
-        if existing_status == SpaceMembershipStatus.active.value:
-            return AddMemberResponse(
-                result="already_member",
-                message="This person is already a member of this collective.",
-            )
-        # Caretaker roles (creator / moderator) are not members for
-        # allowance purposes — only learners count against the cap.
-        if role_enum == SpaceRole.learner:
-            guard_member_allowance(space, db, for_creator=True)
-
-        if existing is not None:
-            # A live block is refused here too, and that is the one
-            # place it might look surprising: this IS the creator. But
-            # lifting a ban must be a deliberate, recorded act, not a
-            # side effect of typing an email into the add-member field
-            # — otherwise the restriction quietly disappears with no
-            # entry in ``membership_restriction_events`` saying who
-            # removed it. The owner lifts it from Removed People, then
-            # re-adds.
-            if existing.rejoin_blocked:
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "This person is blocked from rejoining this "
-                        "collective. Lift the restriction in Removed "
-                        "People before adding them back."
-                    ),
-                )
-            # Otherwise: re-add, in place. Deliberately NOT gated on
-            # ``may_rejoin`` beyond the block — that rule governs the
-            # member-initiated doors (Join, invitation, purchase), where
-            # the question is whether somebody may let themselves back
-            # in. This is the creator deciding to readmit, which is the
-            # authority that removed them — and it is the escape hatch
-            # that makes refusing historical, unknown removals at the
-            # other doors a recoverable mistake rather than a permanent
-            # one.
-            #
-            # Restores membership only. No cancelled pass, revoked
-            # entitlement or cancelled booking comes back; see
-            # ``membership_grant.reactivate``.
-            membership_grant.reactivate(db, existing, now=datetime.utcnow())
-            existing.role = role_enum
-            membership = existing
-        else:
-            # Add as active member — existing users are added directly, no email needed
-            membership = SpaceMembership(
-                id=str(uuid4()),
-                space_id=space.id,
-                user_id=user.id,
-                role=role_enum,
-                status=SpaceMembershipStatus.active,
-                source="invited",
-            )
-            db.add(membership)
-            business_events.membership_started(
-                db, membership, occurred_at=datetime.utcnow(),
-                actor_user_id=current_user.id, creator_user_id=space.creator_id,
-            )
-        # Added directly as an ACTIVE member, so they are a member now
-        # and the welcome is due. The ``else`` branch below creates a
-        # draft invitation instead — nobody has joined there, and it
-        # deliberately welcomes no one until the invitation is accepted.
-        _welcome = _emit_collective_welcome(
-            db, space=space, member=user, join_source="invited",
-        )
-        db.commit()
-        _schedule_welcome(_welcome, background_tasks)
-        display = user.name or email
+    membership = _invite_create.membership_for_email(
+        db, space_id=space.id, email=email,
+    )
+    if _invite_create.is_active(membership):
         return AddMemberResponse(
-            result="added_as_member",
-            message=f"{display} has been added to this collective.",
+            result="already_member",
+            message="This person is already a member of this collective.",
         )
-    else:
-        # No account — create draft invitation (sent_at=None, no email sent)
-        existing_invite = (
-            db.query(SpaceInvitation)
-            .filter(SpaceInvitation.space_id == space.id, SpaceInvitation.email == email)
-            .first()
+
+    # A live block is refused at the invitation door rather than left
+    # for acceptance. ``accept_invite`` would refuse it anyway, via
+    # ``membership_grant.may_rejoin`` — but refusing there means the
+    # creator sends an invitation that cannot work and the invited
+    # person meets the wall instead. Same rule, same authority,
+    # surfaced to the person who can act on it.
+    #
+    # Lifting a block stays a deliberate, recorded act in Removed
+    # People; it is still not a side effect of typing an email here.
+    if membership is not None and membership.rejoin_blocked:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This person is blocked from rejoining this "
+                "collective. Lift the restriction in Removed "
+                "People before inviting them back."
+            ),
         )
-        if existing_invite:
-            return AddMemberResponse(
-                result="invite_already_pending",
-                message="An invitation is already pending for this email address.",
-            )
-        invitation = SpaceInvitation(
-            id=str(uuid4()),
-            space_id=space.id,
-            email=email,
-            name=display_name,
-            role=role_enum,
-            note=body.note,
-            invited_by_id=current_user.id,
-            token=str(uuid4()),
-            payment_option_id=body.payment_option_id,
-            payment_status=body.payment_status,
-            # sent_at=None → draft invitation, no email sent yet
-        )
-        db.add(invitation)
-        db.commit()
+
+    if _invite_create.live_invitation_for(
+        db, space_id=space.id, email=email,
+    ) is not None:
         return AddMemberResponse(
-            result="pending_invite_created",
-            message=f"Draft invitation created for {display_name}. Use 'Send invite' to email them.",
+            result="invite_already_pending",
+            message="An invitation is already pending for this email address.",
         )
+
+    # The plan's member allowance is checked here as well as at
+    # acceptance. Acceptance is what actually enforces it — no
+    # membership is created on this path, so the cap cannot be
+    # exceeded by inviting — but a creator who is already at their
+    # limit should learn that while they are looking at the invite
+    # form, not by having the person they invited turned away. Same
+    # guard, same exemption: caretaker roles are not members for
+    # allowance purposes, so only learners count.
+    if role_enum == SpaceRole.learner:
+        guard_member_allowance(space, db, for_creator=True)
+
+    _invite_create.create_draft_invitation(
+        db,
+        space=space,
+        email=email,
+        name=display_name,
+        role=role_enum,
+        note=body.note,
+        invited_by_id=current_user.id,
+        payment_option_id=body.payment_option_id,
+        payment_status=body.payment_status,
+    )
+    db.commit()
+    # No welcome here, and no membership. Both belong to acceptance.
+    return AddMemberResponse(
+        result="pending_invite_created",
+        message=(
+            f"Draft invitation created for {display_name}. "
+            "Use 'Send invite' to email them."
+        ),
+    )
 
 
 @router.get("/spaces/{slug}/members/{user_id}/bookings", response_model=list[MemberBookingItem])
@@ -11845,35 +11787,29 @@ def invite_managed_member(
     if not email or "@" not in email:
         raise HTTPException(status_code=422, detail="A valid email address is required.")
     # Check if there's already an active member with this email
-    from app.models.user import User as UserModel
-    existing_user = db.query(UserModel).filter_by(email=email).first()
-    if existing_user:
-        existing_membership = db.query(SpaceMembership).filter_by(
-            user_id=existing_user.id, space_id=space.id
-        ).filter(SpaceMembership.status == SpaceMembershipStatus.active).first()
-        if existing_membership:
-            raise HTTPException(status_code=409, detail="A member with this email already exists in this collective.")
-    # Check for duplicate pending invite
-    existing_invite = db.query(SpaceInvitation).filter_by(
-        email=email, space_id=space.id
-    ).first()
-    if existing_invite:
+    if _invite_create.is_active(_invite_create.membership_for_email(
+        db, space_id=space.id, email=email,
+    )):
+        raise HTTPException(status_code=409, detail="A member with this email already exists in this collective.")
+    # Check for a duplicate *live* invite — a spent one is history and
+    # must not block a fresh invitation (see ``live_invitation_for``).
+    if _invite_create.live_invitation_for(
+        db, space_id=space.id, email=email,
+    ) is not None:
         raise HTTPException(status_code=409, detail="An invitation to this email address is already pending.")
     # Update member email + status
     member.email = email
     member.status = ManualMemberStatus.invited
     # Create invitation
     display = f"{member.first_name} {member.last_name}".strip() if member.last_name else member.first_name
-    invite = SpaceInvitation(
-        id=str(uuid4()),
-        space_id=space.id,
+    _invite_create.create_draft_invitation(
+        db,
+        space=space,
         email=email,
         name=display,
         role="learner",
-        token=str(uuid4()),
         invited_by_id=current_user.id,
     )
-    db.add(invite)
     db.commit()
     db.refresh(member)
     # TODO: Send invitation email when email service is connected.

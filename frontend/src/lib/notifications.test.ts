@@ -208,3 +208,34 @@ describe('Collective membership notifications navigate', () => {
     })), '/notifications')
   })
 })
+
+describe('the Collective welcome notification', () => {
+  // The welcome event had no in-app template at all, so this type
+  // never reached the tray and was never mapped. Both halves landed
+  // together; this is the half that decides how it reads once it
+  // arrives, and without it a welcome would show as "Update".
+  it('is not a generic update', () => {
+    assert.notEqual(notificationLabel('collective_membership_welcome'), 'Update')
+  })
+
+  it('greets rather than reports', () => {
+    assert.equal(notificationLabel('collective_membership_welcome'), 'Welcome')
+  })
+
+  it('sits with the other membership notifications', () => {
+    assert.deepEqual(
+      notificationTint('collective_membership_welcome'),
+      notificationTint('collective_membership_purchased'),
+    )
+  })
+
+  it('goes to the Collective, not to membership settings', () => {
+    // The notification carries its own url; the category fallback
+    // (/settings/membership) must not win over it.
+    const n = build({
+      notification_type: 'collective_membership_welcome',
+      url: '/spaces/moonlit-circle',
+    })
+    assert.equal(notificationDestination(n), '/spaces/moonlit-circle')
+  })
+})

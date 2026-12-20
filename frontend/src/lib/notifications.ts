@@ -54,6 +54,12 @@ const TYPE_MAP: Record<string, TypeMeta> = {
   // to the 'update' default, whose destination is /notifications — so
   // tapping one navigated to the page you were already on, which read
   // as nothing happening at all.
+  // The member's own arrival, emitted by every admission pathway —
+  // joining, an invitation, an approved request, a creator adding
+  // them, or a paid activation. Labelled 'Welcome' rather than
+  // 'Membership' because it is the one that greets rather than
+  // reports, and an unmapped type would have shown as 'Update'.
+  collective_membership_welcome:                { category: 'membership', label: 'Welcome' },
   collective_membership_purchased:              { category: 'membership', label: 'Membership' },
   collective_membership_renewed:                { category: 'membership', label: 'Membership' },
   collective_membership_payment_failed:         { category: 'membership', label: 'Membership' },

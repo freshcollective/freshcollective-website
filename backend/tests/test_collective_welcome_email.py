@@ -737,19 +737,21 @@ class TestItsOwnPreferenceCategory:
         assert locked is False, "a member must be able to switch it off"
         assert source == "default"
 
-    def test_in_app_is_disabled_until_it_is_supported(self, db, make_user):
-        """No in-app template exists and PROVIDER_MAP registers email
-        only, so an enabled in-app default would offer a member a
-        channel that cannot deliver. Enable it in the change that adds
-        the template, not before."""
+    def test_in_app_is_enabled_now_that_it_is_supported(self, db, make_user):
+        """Migration 165 seeded this off and said to flip it in the
+        same change that adds the template and the provider entry.
+        Migration 193 is that change, so a member holding default
+        settings must now get the welcome in both places."""
         from app.comms.preferences import get_effective_preference
 
         priority, locked, source = get_effective_preference(
             db, user_id=make_user().id, category_key=CATEGORY,
             channel="in_app",
         )
-        assert priority == "silent", "in_app must stay off until supported"
-        assert locked is False
+        assert priority == "immediate", (
+            "the in-app welcome must arrive by default"
+        )
+        assert locked is False, "a member must be able to switch it off"
         assert source == "default"
 
     def test_the_event_resolves_to_this_category(self, db, make_space, make_user):
@@ -781,16 +783,18 @@ class TestItsOwnPreferenceCategory:
 
         assert (CATEGORY, "email_transactional") not in CONSENT_GATES
 
-    def test_email_is_the_only_routed_channel(self):
+    def test_both_channels_are_routed(self):
         """A category missing from PROVIDER_MAP routes nothing at all —
         the channel list is derived from its keys, so a seeded channel
-        default with no provider entry is silently never attempted."""
+        default with no provider entry is silently never attempted.
+        That is exactly how the in-app welcome went missing, and this
+        is the assertion that would have caught it."""
         from app.comms.routing.provider_map import (
             supported_channels_for_category,
         )
 
         assert supported_channels_for_category(CATEGORY) == (
-            "email_transactional",
+            "in_app", "email_transactional",
         )
 
     def test_a_member_setting_persists_and_resolves(self, db, make_user):
@@ -1667,3 +1671,401 @@ class TestEditableTemplatesAreWired:
             "these declare editable slots but their renderer ignores them, so "
             "saved edits would not affect real emails: " + ", ".join(unwired)
         )
+
+
+class TestTheWelcomeArrivesInAppAsWellAsByEmail:
+    """The gap Sophie and Tom found.
+
+    Both were manually added to a free Collective, both got the
+    welcome email, and neither got a notification on the platform.
+    Paid membership looked different only because a *second* event
+    (``collective.membership.purchased``) carries its own in-app
+    template — that one announces the purchase, and a free admission
+    has no purchase to announce.
+
+    The welcome event itself was never pathway-specific: joining,
+    accepting an invitation, an approved access request, a creator
+    manually adding someone and the paid activation webhooks all emit
+    this one event. It simply had one template, for email. So these
+    assertions are deliberately written against the event rather than
+    against any single door — one template registration fixes every
+    pathway at once, and one missing registration broke every one.
+    """
+
+    def _intents(self, db, event_id):
+        from app.comms.models import CommunicationIntent
+        return (
+            db.query(CommunicationIntent)
+            .filter(CommunicationIntent.event_id == event_id)
+            .all()
+        )
+
+    def _notifications(self, db, user_id):
+        from app.models.notification import Notification
+        return (
+            db.query(Notification)
+            .filter(Notification.user_id == user_id)
+            .all()
+        )
+
+    def test_a_template_is_registered_for_the_in_app_channel(self):
+        """THE GUARD. A channel in ``PROVIDER_MAP`` with no template
+        renders nothing; a template with no ``PROVIDER_MAP`` entry is
+        never attempted. Both halves had to land together, and this
+        asserts the half that was missing for the welcome."""
+        from app.comms.categories import CHANNEL_IN_APP
+        from app.comms.templates.registry import get_template_for
+
+        tpl = get_template_for(EVENT_TYPE, CHANNEL_IN_APP)
+        assert tpl is not None, (
+            "no in-app welcome template — a free admission goes silent"
+        )
+
+    def test_routing_creates_an_in_app_intent_that_delivers(
+        self, db, make_space, make_user,
+    ):
+        """``recorded`` is the failure this started as: the member's
+        channel default was off, so the row was written already
+        finished and nothing reached them."""
+        from app.comms.rollout import _route_event_bg
+
+        space, member = make_space(), make_user()
+        event = emit_collective_welcome(
+            db, space=space, member=member, join_source="invited",
+        )
+        db.commit()
+
+        with _routing_against(db):
+            _route_event_bg(event.id, "live")
+
+        intents = self._intents(db, event.id)
+        by_channel = {i.channel: i for i in intents}
+        assert "in_app" in by_channel, (
+            f"no in-app intent; got {sorted(by_channel)}"
+        )
+        assert "email_transactional" in by_channel, (
+            "the email must keep working — this change adds a channel, "
+            "it does not move one"
+        )
+        inapp = by_channel["in_app"]
+        assert inapp.state in ("queued", "sent"), (
+            f"in-app intent is {inapp.state!r} "
+            f"(suppression={inapp.suppression_reason!r}) — nothing arrives"
+        )
+        assert inapp.suppression_reason is None
+
+    def test_the_notification_names_the_collective_and_is_clickable(
+        self, db, make_space, make_user,
+    ):
+        """A notification with no ``url`` arrives as dead text — the
+        defect six sibling notifications already shipped with."""
+        from app.comms.rollout import _route_event_bg
+
+        space, member = make_space(), make_user()
+        event = emit_collective_welcome(
+            db, space=space, member=member, join_source="joined",
+        )
+        db.commit()
+        with _routing_against(db):
+            _route_event_bg(event.id, "live")
+
+        notes = self._notifications(db, member.id)
+        assert len(notes) == 1, f"expected one notification, got {len(notes)}"
+        note = notes[0]
+        assert note.notification_type == "collective_membership_welcome"
+        assert space.name in note.title, (
+            f"the title must say where they landed: {note.title!r}"
+        )
+        assert note.url, "an unclickable welcome is a dead end"
+        assert space.slug in note.url, note.url
+
+    def test_the_creators_own_heading_carries_into_the_notification(
+        self, db, make_space, make_user,
+    ):
+        """A Collective that rewrote its welcome must sound like
+        itself here too. The in-app template resolves the *email*
+        template's slots on purpose — those are the ones Creator
+        Studio edits."""
+        from app.comms.rollout import _route_event_bg
+
+        space, member = make_space(), make_user()
+        db.add(CommunicationTemplateOverride(
+            id=_uid("cto"),
+            space_id=space.id,
+            template_key="collective.membership.welcome.email_transactional",
+            slot_id="heading",
+            value="Step inside, {{collective_name}}",
+            default_fingerprint="fp",
+        ))
+        db.flush()
+
+        event = emit_collective_welcome(
+            db, space=space, member=member, join_source="joined",
+        )
+        db.commit()
+        with _routing_against(db):
+            _route_event_bg(event.id, "live")
+
+        notes = self._notifications(db, member.id)
+        assert len(notes) == 1
+        assert notes[0].title == f"Step inside, {space.name}", notes[0].title
+
+    def test_a_member_who_switched_in_app_off_still_gets_the_email(
+        self, db, make_space, make_user,
+    ):
+        """The default is unlocked, so switching it off must actually
+        switch it off — and must not take the email with it."""
+        from app.comms.preferences import set_preference
+        from app.comms.rollout import _route_event_bg
+
+        space, member = make_space(), make_user()
+        set_preference(
+            db, user_id=member.id, category_key=CATEGORY,
+            channel="in_app", priority="silent",
+        )
+        db.flush()
+
+        event = emit_collective_welcome(
+            db, space=space, member=member, join_source="joined",
+        )
+        db.commit()
+        with _routing_against(db):
+            _route_event_bg(event.id, "live")
+
+        by_channel = {i.channel: i for i in self._intents(db, event.id)}
+        assert by_channel["in_app"].state == "recorded", (
+            "a silenced channel is written already-finished"
+        )
+        assert by_channel["email_transactional"].state in ("queued", "sent")
+        assert self._notifications(db, member.id) == []
+
+
+class TestNoDuplicateWelcomeNotifications:
+    """``dedupe_key_for`` carries no timestamp and no join source, so
+    the unique index on ``(event_type, dedupe_key)`` makes the welcome
+    exactly-once per (Collective, member) — forever.
+
+    That rule already governed the email. Adding a channel must not
+    give the in-app side a second chance the email never had: both
+    channels hang off one event, so one event means one of each.
+    """
+
+    def _notifications(self, db, user_id):
+        from app.models.notification import Notification
+        return (
+            db.query(Notification)
+            .filter(Notification.user_id == user_id)
+            .all()
+        )
+
+    def test_a_second_emit_produces_no_second_notification(
+        self, db, make_space, make_user,
+    ):
+        """An existing active member re-crossing an admission door —
+        re-added, re-invited, a replayed webhook — must hear nothing."""
+        from app.comms.rollout import _route_event_bg
+
+        space, member = make_space(), make_user()
+        first = emit_collective_welcome(
+            db, space=space, member=member, join_source="joined",
+        )
+        db.commit()
+        with _routing_against(db):
+            _route_event_bg(first.id, "live")
+        assert len(self._notifications(db, member.id)) == 1
+
+        second = emit_collective_welcome(
+            db, space=space, member=member, join_source="invited",
+        )
+        db.commit()
+        assert second is None, (
+            "the dedupe key must refuse a second welcome at the emitter"
+        )
+        assert len(self._notifications(db, member.id)) == 1, (
+            "a second welcome notification reached an existing member"
+        )
+
+    def test_one_event_yields_exactly_one_intent_per_channel(
+        self, db, make_space, make_user,
+    ):
+        """Adding a channel must not fan the welcome out twice on the
+        channel that already worked. One event, one email, one
+        notification."""
+        from app.comms.models import CommunicationIntent
+        from app.comms.rollout import _route_event_bg
+
+        space, member = make_space(), make_user()
+        event = emit_collective_welcome(
+            db, space=space, member=member, join_source="joined",
+        )
+        db.commit()
+        with _routing_against(db):
+            _route_event_bg(event.id, "live")
+
+        channels = sorted(
+            i.channel for i in db.query(CommunicationIntent)
+            .filter(CommunicationIntent.event_id == event.id).all()
+        )
+        assert channels == ["email_transactional", "in_app"], channels
+
+    def test_two_collectives_each_get_their_own_welcome(
+        self, db, make_space, make_user,
+    ):
+        """The dedupe key is per (Collective, member), not per member.
+        Sophie joined two Collectives and both must greet her."""
+        from app.comms.rollout import _route_event_bg
+
+        from app.comms.rollout import _route_event_bg
+
+        member, member_id = make_user(), None
+        first, second = make_space(), make_space()
+        events = [
+            emit_collective_welcome(
+                db, space=sp, member=member, join_source="invited",
+            )
+            for sp in (first, second)
+        ]
+        member_id = member.id
+        assert all(e is not None for e in events), (
+            "the second Collective was refused a welcome — the dedupe "
+            "key is per (Collective, member), not per member"
+        )
+        assert len({e.id for e in events}) == 2
+
+        db.commit()
+        with _routing_against(db):
+            _route_event_bg(events[1].id, "live")
+
+        notes = self._notifications(db, member_id)
+        assert len(notes) == 1
+        assert second.slug in (notes[0].url or ""), notes[0].url
+
+
+class TestInvitingSomebodyWelcomesNobody:
+    """The door Sophie and Tom came through — which no longer admits.
+
+    It used to add an existing account as an active member on the
+    spot, and welcomed them there. Now it writes a draft invitation
+    whoever the recipient is, so nobody is admitted and nobody is
+    welcomed until they accept. The welcome follows admission; that
+    rule is unchanged, and these assert it from the new door.
+    """
+
+    def test_inviting_an_existing_user_welcomes_nobody_yet(
+        self, db, creator_client, make_user,
+    ):
+        client, space, _owner = creator_client
+        joiner = make_user()
+
+        res = client.post(
+            f"/api/creator/spaces/{space.slug}/members/add",
+            json={"email": joiner.email, "role": "learner"},
+        )
+        assert res.status_code in (200, 201), res.text
+        assert res.json()["result"] == "pending_invite_created"
+        assert _welcomes(db, space.id) == [], (
+            "an invitation is an offer, not an admission — welcoming "
+            "here would greet somebody who has not joined"
+        )
+
+    def test_inviting_an_email_with_no_account_welcomes_nobody_yet(
+        self, db, creator_client,
+    ):
+        client, space, _owner = creator_client
+
+        res = client.post(
+            f"/api/creator/spaces/{space.slug}/members/add",
+            json={"email": "nobody-has-this@example.test", "role": "learner"},
+        )
+        assert res.status_code in (200, 201), res.text
+        assert _welcomes(db, space.id) == []
+
+    def test_accepting_is_what_welcomes_them(
+        self, db, creator_client, make_user,
+    ):
+        """Exactly once, on admission, through the same event both
+        channels hang off."""
+        from app.models.platform import SpaceInvitation
+        from app.spaces.routes import accept_invite
+
+        client, space, _owner = creator_client
+        joiner = make_user()
+        client.post(
+            f"/api/creator/spaces/{space.slug}/members/add",
+            json={"email": joiner.email, "role": "learner"},
+        )
+        invite = (
+            db.query(SpaceInvitation)
+            .filter(SpaceInvitation.space_id == space.id)
+            .one()
+        )
+
+        accept_invite(
+            invite.token, db=db, current_user=joiner, background_tasks=None,
+        )
+
+        events = _welcomes(db, space.id)
+        assert len(events) == 1, (
+            f"acceptance emitted {len(events)} welcomes, expected 1"
+        )
+        assert events[0].actor_user_id == joiner.id
+
+
+class TestMigration193LeavesMemberChoicesAlone:
+    """It moves the channel *default*. A member who has already said
+    what they want keeps it, in both directions — ``get_effective_
+    preference`` prefers a stored row over the default, and the
+    migration writes only to ``communication_channel_defaults``.
+    """
+
+    def test_a_member_who_switched_in_app_off_keeps_it_off(
+        self, db, make_user,
+    ):
+        from app.comms.preferences import (
+            get_effective_preference, set_preference,
+        )
+        user = make_user()
+        set_preference(
+            db, user_id=user.id, category_key=CATEGORY,
+            channel="in_app", priority="silent",
+        )
+        db.flush()
+
+        priority, _locked, origin = get_effective_preference(
+            db, user_id=user.id, category_key=CATEGORY, channel="in_app",
+        )
+        assert priority == "silent", (
+            "the new default overrode a member's own choice"
+        )
+        assert origin == "override"
+
+    def test_a_member_who_asked_for_it_is_unaffected(
+        self, db, make_user,
+    ):
+        """The other direction: an explicit opt-in set while the
+        default was off must still read as an override, not quietly
+        become 'default' once the default agrees with it."""
+        from app.comms.preferences import (
+            get_effective_preference, set_preference,
+        )
+        user = make_user()
+        set_preference(
+            db, user_id=user.id, category_key=CATEGORY,
+            channel="in_app", priority="immediate",
+        )
+        db.flush()
+
+        priority, _locked, origin = get_effective_preference(
+            db, user_id=user.id, category_key=CATEGORY, channel="in_app",
+        )
+        assert priority == "immediate"
+        assert origin == "override"
+
+    def test_the_email_default_is_untouched(self, db, make_user):
+        from app.comms.preferences import get_effective_preference
+
+        priority, locked, origin = get_effective_preference(
+            db, user_id=make_user().id, category_key=CATEGORY,
+            channel="email_transactional",
+        )
+        assert (priority, locked, origin) == ("immediate", False, "default")

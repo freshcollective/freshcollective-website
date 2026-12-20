@@ -2439,7 +2439,7 @@ function AddPersonModal({ spaceSlug, existingMemberEmails, existingInviteEmails,
         ) : (
           <>
             <div className="mb-1 flex items-center justify-between">
-              <h2 className="text-[17px] font-semibold text-navy-900">Add member</h2>
+              <h2 className="text-[17px] font-semibold text-navy-900">Invite to become a member</h2>
               <button onClick={onClose}
                 className="flex h-7 w-7 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-600"
                 aria-label="Close">
@@ -2449,7 +2449,7 @@ function AddPersonModal({ spaceSlug, existingMemberEmails, existingInviteEmails,
               </button>
             </div>
             <p className="mb-5 text-[13px] text-black">
-              If they have an account, they&apos;ll be added immediately. Otherwise a draft invitation is created — no email sent until you click &quot;Send invite&quot;.
+              An invitation is to join this Collective — so it&apos;s theirs to accept, whether or not they already have a Fresh Collective account. A draft is created here; no email is sent until you click &quot;Send invite&quot;.
             </p>
             <div className="space-y-4">
               <div className="grid grid-cols-2 gap-3">
@@ -2524,7 +2524,7 @@ function AddPersonModal({ spaceSlug, existingMemberEmails, existingInviteEmails,
                 iconStart={loading ? undefined : <PlusIcon />}
                 onClick={handleSubmit}
               >
-                {loading ? 'Adding…' : 'Add member'}
+                {loading ? 'Creating…' : 'Create invitation'}
               </Button>
               <Button variant="secondary" size="md" onClick={onClose}>
                 Cancel
@@ -3476,7 +3476,7 @@ export default function PeopleClient({ members: initialMembers, invitations, acc
             iconStart={<PlusIcon />}
             onClick={() => setAddPersonOpen(true)}
           >
-            Add member
+            Invite to become a member
           </Button>
         }
       />
@@ -3678,7 +3678,7 @@ export default function PeopleClient({ members: initialMembers, invitations, acc
                   <>
                     <p className="mb-1 text-[15px] font-semibold text-navy-900">No legacy offline members.</p>
                     <p className="text-[13px] text-black">
-                      Use &quot;Add member&quot; to add new clients — they&apos;ll appear in Pending invites.
+                      Use &quot;Invite to become a member&quot; for new clients — they&apos;ll appear in Pending invites.
                     </p>
                   </>
                 ) : (
