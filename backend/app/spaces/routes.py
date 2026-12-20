@@ -55,6 +55,7 @@ from app.models.platform import (
     StepResource,
 )
 from app.models.user import User
+from app.services import space_invitation_create as _invite_create
 from app.services.collective_welcome_emit import (
     emit_collective_welcome as _emit_collective_welcome,
     schedule_welcome as _schedule_welcome,
@@ -1492,6 +1493,10 @@ def get_my_access(
         .filter(
             SpaceInvitation.space_id == space.id,
             SpaceInvitation.email == current_user.email.lower(),
+            # ``has_pending_invite`` means outstanding. Without this a
+            # member who joined and left is told they still have an
+            # invitation waiting, and its link no longer works.
+            _invite_create.IS_LIVE,
         )
         .first()
     )
@@ -2477,6 +2482,19 @@ def request_access(
         existing_request.status = "pending"
         existing_request.admitted_at = None
         existing_request.updated_at = datetime.utcnow()
+        # And ``created_at``, because this row is now a *new* request.
+        #
+        # One row per (Collective, person) is reused rather than
+        # replaced, so after a re-request the row's own ``created_at``
+        # described a request that no longer exists — a declined or
+        # already-spent one. Creator Studio lists and sorts by it, so
+        # a request made today showed as months old and sorted to the
+        # bottom of the queue.
+        #
+        # The previous request's date is not preserved anywhere; it
+        # was not before this either, since ``status`` is overwritten
+        # in place. Keeping two dates would need a column of its own.
+        existing_request.created_at = existing_request.updated_at
         db.commit()
         return {"requested": True, "already_pending": False}
 
@@ -2582,6 +2600,28 @@ def accept_invite(
     if not space:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found.")
 
+    # Community Care — the same rule, wording and order the Join
+    # button has used since the freeze model shipped. An invitation is
+    # another way through the same door, and a frozen collective
+    # cannot take new members through any of them.
+    #
+    # Deliberately *before* the invitation is consumed: a refusal here
+    # must leave it standing, so the person can accept once the freeze
+    # lifts rather than having spent their invitation on a closed door.
+    # Nothing about an existing member's access, billing or refunds is
+    # touched — this only declines a new admission.
+    from app.community_care.shared import is_space_closed, is_space_frozen
+    if is_space_closed(space):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This collective has been closed.",
+        )
+    if is_space_frozen(space):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This collective is temporarily paused by Fresh Collective.",
+        )
+
     existing = (
         db.query(SpaceMembership)
         .filter(SpaceMembership.space_id == space.id, SpaceMembership.user_id == current_user.id)
@@ -2605,12 +2645,12 @@ def accept_invite(
             if hasattr(existing.status, "value") else str(existing.status)
         )
         if existing_status == SpaceMembershipStatus.removed.value:
-            # ``may_rejoin_by_invitation``, not ``may_rejoin``: a
-            # creator's invitation carries the readmission authority
+            # ``may_rejoin_by_creator_decision``, not ``may_rejoin``:
+            # a creator's invitation carries the readmission authority
             # that the direct creator re-add used to carry, including
             # for a historical removal nobody can reconstruct. A block
             # still refuses, and so do admin and auto_role removals.
-            if not membership_grant.may_rejoin_by_invitation(existing):
+            if not membership_grant.may_rejoin_by_creator_decision(existing):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=(

@@ -3177,7 +3177,7 @@ def list_invitations(
     space = _get_managed_space(slug, current_user, db)
     invitations = (
         db.query(SpaceInvitation)
-        .filter(SpaceInvitation.space_id == space.id)
+        .filter(SpaceInvitation.space_id == space.id, _invite_create.IS_LIVE)
         .order_by(SpaceInvitation.created_at.desc())
         .all()
     )
@@ -3242,6 +3242,11 @@ def delete_invitation(
         .filter(
             SpaceInvitation.space_id == space.id,
             SpaceInvitation.id == invitation_id,
+            # A spent invitation is history and is not cancellable.
+            # Filtering here does double duty: it stops a stale tab
+            # cancelling something already used, and it stops the row
+            # that records an admission being deleted.
+            _invite_create.IS_LIVE,
         )
         .first()
     )
@@ -3276,6 +3281,11 @@ def send_invitation(
         .filter(
             SpaceInvitation.space_id == space.id,
             SpaceInvitation.id == invitation_id,
+            # Not merely defensive: "Copy link" can be used on a draft,
+            # so an invitation can be accepted while ``sent_at`` is
+            # still NULL. Without this the sent-check below would pass
+            # and a creator would email a link that cannot work.
+            _invite_create.IS_LIVE,
         )
         .first()
     )
@@ -3385,8 +3395,12 @@ def export_members_csv(
         .all()
     )
     invitations = (
+        # Outstanding ones only. A spent invitation belongs to somebody
+        # who became a member, so they are already in the rows above —
+        # listing it again would report one person twice, the second
+        # time as still "Invited".
         db.query(SpaceInvitation)
-        .filter(SpaceInvitation.space_id == space.id)
+        .filter(SpaceInvitation.space_id == space.id, _invite_create.IS_LIVE)
         .order_by(SpaceInvitation.created_at.asc())
         .all()
     )
@@ -3497,6 +3511,10 @@ def _classify_import(
             .filter(
                 SpaceInvitation.space_id == space.id,
                 func.lower(SpaceInvitation.email).in_(emails),
+                # Same rule the single-invite path follows: a spent
+                # invitation must not classify somebody as already
+                # invited and silently skip them.
+                _invite_create.IS_LIVE,
             ).all()
         }
 
@@ -3844,6 +3862,27 @@ def approve_access_request(
 ) -> dict:
     """Approve a pending access request — creates membership with learner role."""
     space = _get_managed_space(slug, current_user, db)
+    # Community Care — the established creator-side guard: closure
+    # refuses everybody, and a restricted creator cannot act.
+    #
+    # Before anything is recorded, so a refusal leaves the request
+    # pending and approvable once the freeze lifts.
+    _ensure_creator_write_allowed(current_user, space, db)
+
+    # And the freeze again, without the caretaker exception.
+    #
+    # ``_ensure_creator_write_allowed`` returns early for an admin so
+    # triage and reversal can proceed during a freeze — which is right
+    # for editing a collective's content and wrong here. Admission is
+    # not caretaker work: the member-side rule is that a frozen
+    # collective cannot accept new members, and it has never had an
+    # exception for anybody. Relying on the shared guard alone would
+    # have quietly given admins one.
+    if is_space_frozen(space):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This collective is temporarily paused by Fresh Collective.",
+        )
     req = (
         db.query(SpaceAccessRequest)
         .filter(SpaceAccessRequest.id == request_id, SpaceAccessRequest.space_id == space.id)
@@ -3879,28 +3918,81 @@ def approve_access_request(
         space.pricing_type
     )
 
-    if not existing and not _fee_applies:
-        # Approving an access request admits a new learner, so the plan's
-        # member allowance applies. The creator is the caller here, so the
+    # A ``removed`` row is not a membership. Treating any row as one
+    # meant an approved former member was never readmitted: no
+    # membership, no welcome, nothing spent, and the request left
+    # reading "Approved — they haven't joined yet" forever, with no
+    # action that would finish it. Jenson hit this on Moonlit Circle.
+    #
+    # The rejoining safeguard was never involved — this path has never
+    # consulted it. It is consulted now, because readmitting somebody
+    # is exactly what this branch does.
+    _existing_removed = (
+        existing is not None
+        and (
+            existing.status.value if hasattr(existing.status, "value")
+            else str(existing.status)
+        ) == SpaceMembershipStatus.removed.value
+    )
+
+    if _existing_removed and not membership_grant.may_rejoin_by_creator_decision(
+        existing
+    ):
+        # Refused before the approval is recorded, exactly as the
+        # invitation door refuses, and for the same reason: approving
+        # somebody who cannot be readmitted would tell the creator the
+        # matter is settled and tell the person they may come back,
+        # when neither is true. A block, an admin removal and an
+        # auto-role restriction all land here.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This person cannot rejoin this collective. Review the "
+                "restriction in Removed People before approving their "
+                "request."
+            ),
+        )
+
+    #: Nobody is a member yet and a fee stands between them and
+    #: membership — a newcomer or a returning member alike.
+    _awaiting_payment = existing is None or _existing_removed
+
+    if _awaiting_payment and not _fee_applies:
+        # Approving an access request admits a learner, so the plan's
+        # member allowance applies — to a returning member too, who
+        # takes a place again. The creator is the caller here, so the
         # refusal names their plan and limit.
         guard_member_allowance(space, db, for_creator=True)
-        _bi_membership = SpaceMembership(
-            id=str(uuid4()),
-            user_id=req.user_id,
-            space_id=space.id,
-            role=SpaceRole.learner,
-            status=SpaceMembershipStatus.active,
-            source="joined",
-        )
-        db.add(_bi_membership)
-        business_events.membership_started(
-            db, _bi_membership, occurred_at=datetime.utcnow(),
-            actor_user_id=current_user.id, creator_user_id=space.creator_id,
-        )
+        if _existing_removed:
+            # In place, so ``joined_at``, ``source`` and the record of
+            # their first arrival survive. Restores membership only —
+            # no cancelled pass, revoked entitlement or cancelled
+            # booking comes back; see ``membership_grant.reactivate``.
+            membership_grant.reactivate(
+                db, existing, now=datetime.utcnow(),
+            )
+            existing.role = SpaceRole.learner
+            _bi_membership = existing
+        else:
+            _bi_membership = SpaceMembership(
+                id=str(uuid4()),
+                user_id=req.user_id,
+                space_id=space.id,
+                role=SpaceRole.learner,
+                status=SpaceMembershipStatus.active,
+                source="joined",
+            )
+            db.add(_bi_membership)
+            business_events.membership_started(
+                db, _bi_membership, occurred_at=datetime.utcnow(),
+                actor_user_id=current_user.id, creator_user_id=space.creator_id,
+            )
         # Approval is the moment the person becomes a member; the
-        # pending request before it is not, and welcomes nobody. Inside
-        # ``if not existing`` so re-approving someone already in the
-        # Collective cannot produce a second welcome.
+        # pending request before it is not, and welcomes nobody. Only
+        # reached when somebody was actually admitted, so re-approving
+        # an active member cannot produce a second welcome — and a
+        # returning member gets none either, because the welcome is
+        # exactly-once per (Collective, member) at the emitter.
         _approved_user = (
             db.query(User).filter(User.id == req.user_id).first()
         )
@@ -3946,11 +4038,11 @@ def approve_access_request(
     # landed, because routing opens its own session and cannot see an
     # event that is merely flushed.
     #
-    # ``_fee_applies and not existing``: the same condition that
-    # withheld the membership, so the notice and the withholding cannot
-    # disagree. A re-approval of somebody already in the Collective
-    # emits nothing.
-    if _fee_applies and not existing:
+    # The same condition that withheld the membership, so the notice
+    # and the withholding cannot disagree — a returning member owes
+    # the fee just as a newcomer does, and must be told so. A
+    # re-approval of somebody already an active member emits nothing.
+    if _fee_applies and _awaiting_payment:
         _approved_for_payment = (
             db.query(User).filter(User.id == req.user_id).first()
         )
@@ -3969,7 +4061,7 @@ def approve_access_request(
 
     db.commit()
     _schedule_welcome(_welcome, background_tasks)
-    if _fee_applies and not existing:
+    if _fee_applies and _awaiting_payment:
         from app.services import collective_membership_emit as _cmem_emit
 
         _cmem_emit.route_pending(db)
@@ -3978,7 +4070,7 @@ def approve_access_request(
     # the response is indistinguishable from an ordinary approval and
     # the creator would reasonably expect a new member to appear.
     return {"approved": True, "awaiting_payment": bool(
-        _fee_applies and not existing
+        _fee_applies and _awaiting_payment
     )}
 
 

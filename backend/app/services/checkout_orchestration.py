@@ -911,7 +911,7 @@ def _membership_readmission_block(
         # invitation readmits a historically removed buyer at both,
         # and a block refuses at both.
         if membership_grant.readmission_allowed(
-            db, row, user_email=user.email,
+            db, row, user=user, space=space,
         ):
             return None
         # Reported the same way ``membership_grant`` reports it, so an

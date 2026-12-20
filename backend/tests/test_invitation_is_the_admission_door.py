@@ -14,7 +14,7 @@ travel with it.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
@@ -627,3 +627,760 @@ class TestOffPlatformPaymentDetailsSurviveTheMove:
             "the creator's record of an off-platform payment must "
             "survive acceptance"
         )
+
+
+class TestAConsumedInvitationIsNotPending:
+    """Jenson accepted an invitation to Life in Full Colour, was
+    welcomed, then left voluntarily — and his invitation reappeared
+    under Pending invites with working Cancel and Copy link actions.
+
+    Migration 192 made acceptance stamp ``accepted_at`` instead of
+    deleting the row, so "a row exists" and "an invitation is
+    outstanding" stopped being the same question. The duplicate checks
+    were taught the difference; the lists, counts and by-id lookups
+    were not. Departure was not the cause — it merely made the row
+    visible by removing the membership that had been standing in
+    front of it.
+    """
+
+    def _joined_then_left(self, db, space, person):
+        _invite(db, space, person.email)
+        token = _invitation(db, space).token
+        accept_invite(
+            token, db=db, current_user=person, background_tasks=None,
+        )
+        membership_removal.end_membership(
+            db,
+            membership=_membership(db, space, person),
+            space=space,
+            actor_user_id=person.id,
+            now=datetime.utcnow(),
+            decision=membership_removal.RemovalDecision(
+                kind=membership_removal.REMOVAL_VOLUNTARY,
+            ),
+            revoke_purchased_access=False,
+            cancel_passes=False,
+            cancel_future_bookings=False,
+            note="left",
+        )
+        db.flush()
+        return token
+
+    def _listed(self, db, space):
+        from app.creator.routes import list_invitations
+        return list_invitations(
+            space.slug, db=db, current_user=_owner(db, space),
+        )
+
+    def _spent_row(self, db, space) -> SpaceInvitation:
+        return (
+            db.query(SpaceInvitation)
+            .filter(
+                SpaceInvitation.space_id == space.id,
+                SpaceInvitation.accepted_at.isnot(None),
+            )
+            .one()
+        )
+
+    def test_it_does_not_reappear_when_the_member_leaves(
+        self, db, make_space, make_user,
+    ):
+        """THE REGRESSION."""
+        space, person = make_space(), make_user()
+        self._joined_then_left(db, space, person)
+
+        assert self._listed(db, space) == [], (
+            "a consumed invitation is listed as pending again"
+        )
+
+    def test_the_count_is_zero_too(self, db, make_space, make_user):
+        """Both Creator Studio surfaces derive the Pending invites
+        count from the length of this same list, so the count is
+        correct exactly when the list is."""
+        space, person = make_space(), make_user()
+        self._joined_then_left(db, space, person)
+
+        assert len(self._listed(db, space)) == 0
+
+    def test_the_row_survives_as_history(self, db, make_space, make_user):
+        """Hidden from the pending list, not deleted. The row is the
+        Collective's record of who was invited and when they acted."""
+        space, person = make_space(), make_user()
+        self._joined_then_left(db, space, person)
+
+        row = self._spent_row(db, space)
+        assert row.email == person.email.lower()
+        assert row.accepted_at is not None
+
+    def test_the_link_cannot_be_used_again(
+        self, db, make_space, make_user,
+    ):
+        space, person = make_space(), make_user()
+        token = self._joined_then_left(db, space, person)
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                token, db=db, current_user=person, background_tasks=None,
+            )
+        assert exc.value.status_code == 404
+
+    def test_cancel_is_refused_and_the_history_kept(
+        self, db, make_space, make_user,
+    ):
+        """Cancel deletes the row, so refusing here protects the
+        record as well as the action."""
+        from app.creator.routes import delete_invitation
+
+        space, person = make_space(), make_user()
+        self._joined_then_left(db, space, person)
+        spent_id = self._spent_row(db, space).id
+
+        with pytest.raises(HTTPException) as exc:
+            delete_invitation(
+                space.slug, spent_id, db=db, current_user=_owner(db, space),
+            )
+        assert exc.value.status_code == 404
+        assert self._spent_row(db, space).id == spent_id
+
+    def test_send_is_refused(self, db, make_space, make_user):
+        from app.creator.routes import send_invitation
+
+        space, person = make_space(), make_user()
+        self._joined_then_left(db, space, person)
+        spent_id = self._spent_row(db, space).id
+
+        with pytest.raises(HTTPException) as exc:
+            send_invitation(
+                space.slug, spent_id, None,
+                db=db, current_user=_owner(db, space),
+            )
+        assert exc.value.status_code == 404
+
+    def test_send_is_refused_even_for_an_unsent_draft(
+        self, db, make_space, make_user,
+    ):
+        """The case the ``sent_at`` check cannot catch. "Copy link"
+        works on a draft, so an invitation can be accepted while
+        ``sent_at`` is still NULL — and the 409 below it would let a
+        creator email a link that can no longer work."""
+        from app.creator.routes import send_invitation
+
+        space, person = make_space(), make_user()
+        _invite(db, space, person.email)
+        draft = _invitation(db, space)
+        assert draft.sent_at is None
+        accept_invite(
+            draft.token, db=db, current_user=person, background_tasks=None,
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            send_invitation(
+                space.slug, draft.id, None,
+                db=db, current_user=_owner(db, space),
+            )
+        assert exc.value.status_code == 404
+
+    def test_the_member_is_not_told_an_invitation_is_waiting(
+        self, db, make_space, make_user,
+    ):
+        from app.spaces.routes import get_my_access
+
+        space, person = make_space(), make_user()
+        self._joined_then_left(db, space, person)
+
+        status = get_my_access(space.slug, db=db, current_user=person)
+        assert status.is_member is False
+        assert status.has_pending_invite is False, (
+            "they are offered an invitation whose link no longer works"
+        )
+
+    def test_a_fresh_invitation_can_still_be_created_and_is_listed(
+        self, db, make_space, make_user,
+    ):
+        """The other half: hiding spent rows must not hide live ones,
+        and the spent row must not block a new one."""
+        space, person = make_space(), make_user()
+        self._joined_then_left(db, space, person)
+
+        assert _invite(db, space, person.email).result == (
+            "pending_invite_created"
+        )
+        listed = self._listed(db, space)
+        assert len(listed) == 1
+        assert listed[0].email == person.email.lower()
+
+    def test_a_live_invitation_is_still_listed(
+        self, db, make_space, make_user,
+    ):
+        """Guards against over-filtering — the whole feature is the
+        list, so an empty one is not success."""
+        space, person = make_space(), make_user()
+        _invite(db, space, person.email)
+
+        listed = self._listed(db, space)
+        assert len(listed) == 1
+        assert listed[0].sent_at is None
+
+
+# ---------------------------------------------------------------------------
+# The other creator door: approving an access request
+# ---------------------------------------------------------------------------
+
+
+def _request_row(db, space, person, *, status="pending", **kw):
+    """Lodge an access request directly, bypassing the endpoint's
+    public/auto-grant preconditions."""
+    from app.models.platform import SpaceAccessRequest
+    import uuid as _uuid
+    row = SpaceAccessRequest(
+        id=f"ar_{_uuid.uuid4().hex[:10]}",
+        space_id=space.id,
+        user_id=person.id,
+        status=status,
+        **kw,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _approve(db, space, request_id):
+    from app.creator.routes import approve_access_request
+    return approve_access_request(
+        space.slug, request_id,
+        db=db, current_user=_owner(db, space), background_tasks=None,
+    )
+
+
+def _joined_then_removed(db, space, person, *, kind, blocked=False,
+                         historical=False):
+    _invite(db, space, person.email)
+    accept_invite(
+        _invitation(db, space).token,
+        db=db, current_user=person, background_tasks=None,
+    )
+    membership_removal.end_membership(
+        db,
+        membership=_membership(db, space, person),
+        space=space,
+        actor_user_id=space.creator_id,
+        now=datetime.utcnow(),
+        decision=membership_removal.RemovalDecision(
+            kind=kind,
+            reason=membership_removal.REASON_INAPPROPRIATE_BEHAVIOUR
+            if blocked else None,
+            note="moderation" if blocked else None,
+            rejoin_blocked=blocked,
+        ),
+        revoke_purchased_access=False,
+        cancel_passes=False,
+        cancel_future_bookings=False,
+        note="removed",
+    )
+    db.flush()
+    row = _membership(db, space, person)
+    if historical:
+        row.removal_kind = None          # the pre-migration-166 shape
+        db.flush()
+    return row
+
+
+class TestApprovalReadmitsARemovedMember:
+    """Jenson asked to join Moonlit Circle (private, free), the creator
+    approved, and nothing happened: no membership, and the request
+    stuck at "Approved — they haven't joined yet" with no action that
+    could ever finish it.
+
+    The cause was not the rejoining safeguard — this path had never
+    consulted it. ``existing`` was *any* membership row, so a
+    ``removed`` row read as "already a member" and the whole admission
+    branch was skipped.
+    """
+
+    def test_a_historical_removal_is_readmitted(
+        self, db, make_space, make_user,
+    ):
+        """THE REGRESSION. ``removal_kind IS NULL``, exactly Jenson's
+        row."""
+        space, person = make_space(), make_user()
+        _joined_then_removed(
+            db, space, person,
+            kind=membership_removal.REMOVAL_BY_CREATOR, historical=True,
+        )
+        req = _request_row(db, space, person)
+
+        out = _approve(db, space, req.id)
+
+        assert out["approved"] is True
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        ), "approved, and still not a member"
+
+    def test_the_request_does_not_stay_awaiting_admission(
+        self, db, make_space, make_user,
+    ):
+        """The symptom the creator actually saw. On a free Collective
+        an approval that admits somebody must spend itself."""
+        space, person = make_space(), make_user()
+        _joined_then_removed(
+            db, space, person,
+            kind=membership_removal.REMOVAL_BY_CREATOR, historical=True,
+        )
+        req = _request_row(db, space, person)
+
+        _approve(db, space, req.id)
+
+        db.refresh(req)
+        assert req.status == "approved"
+        assert req.admitted_at is not None, (
+            'still reads "Approved — they haven\'t joined yet"'
+        )
+
+    def test_it_reactivates_in_place(self, db, make_space, make_user):
+        space, person = make_space(), make_user()
+        _joined_then_removed(
+            db, space, person,
+            kind=membership_removal.REMOVAL_BY_CREATOR, historical=True,
+        )
+        req = _request_row(db, space, person)
+        _approve(db, space, req.id)
+
+        rows = (
+            db.query(SpaceMembership)
+            .filter(
+                SpaceMembership.space_id == space.id,
+                SpaceMembership.user_id == person.id,
+            )
+            .count()
+        )
+        assert rows == 1, "a second membership row was written"
+
+    def test_an_ordinary_creator_removal_is_readmitted(
+        self, db, make_space, make_user,
+    ):
+        space, person = make_space(), make_user()
+        _joined_then_removed(
+            db, space, person, kind=membership_removal.REMOVAL_BY_CREATOR,
+        )
+        req = _request_row(db, space, person)
+        _approve(db, space, req.id)
+
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_a_newcomer_is_unaffected(self, db, make_space, make_user):
+        space, person = make_space(), make_user()
+        req = _request_row(db, space, person)
+
+        _approve(db, space, req.id)
+
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_an_active_member_is_left_alone(
+        self, db, make_space, make_user,
+    ):
+        """Re-approving somebody already in the Collective still does
+        nothing, and welcomes nobody a second time."""
+        from app.services.collective_welcome_emit import EVENT_TYPE
+        from app.comms.models import CommunicationEvent
+
+        space, person = make_space(), make_user()
+        _invite(db, space, person.email)
+        accept_invite(
+            _invitation(db, space).token,
+            db=db, current_user=person, background_tasks=None,
+        )
+        req = _request_row(db, space, person)
+
+        _approve(db, space, req.id)
+
+        welcomes = (
+            db.query(CommunicationEvent)
+            .filter(
+                CommunicationEvent.event_type == EVENT_TYPE,
+                CommunicationEvent.source_id == space.id,
+            )
+            .count()
+        )
+        assert welcomes == 1
+
+
+class TestApprovalRespectsTheSafeguards:
+    """The principle's limit: an approval carries a creator's
+    readmission authority, and nothing more. Each of these refuses
+    *before* the approval is recorded, so the creator learns rather
+    than the request silently stalling.
+    """
+
+    def _refused(self, db, space, person):
+        req = _request_row(db, space, person)
+        with pytest.raises(HTTPException) as exc:
+            _approve(db, space, req.id)
+        assert exc.value.status_code == 409
+        db.refresh(req)
+        assert req.status == "pending", (
+            "the approval was recorded despite being refused"
+        )
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.removed
+        )
+        return exc.value
+
+    def test_an_explicit_block_is_not_overridden(
+        self, db, make_space, make_user,
+    ):
+        space, person = make_space(), make_user()
+        _joined_then_removed(
+            db, space, person,
+            kind=membership_removal.REMOVAL_BY_CREATOR, blocked=True,
+        )
+        exc = self._refused(db, space, person)
+        assert "Removed People" in exc.detail
+
+    def test_an_admin_removal_is_not_overridden(
+        self, db, make_space, make_user,
+    ):
+        space, person = make_space(), make_user()
+        _joined_then_removed(
+            db, space, person, kind=membership_removal.REMOVAL_BY_ADMIN,
+        )
+        self._refused(db, space, person)
+
+
+class TestPaidApprovalEstablishesEligibilityOnly:
+    """For a fee-paying Collective the principle is explicit:
+    approval establishes eligibility, activation waits for payment.
+    That must hold for a returning member too — previously a removed
+    row skipped the branch entirely, so they were neither admitted nor
+    told they owed anything.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _enable_billing(self, monkeypatch):
+        from app.core.config import settings
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", True,
+        )
+
+    @pytest.fixture
+    def paid_space(self, db, make_space):
+        """Free to begin with. Each test seeds the prior membership
+        through the ordinary door and then the Collective starts
+        charging — the real shape of this case."""
+        return make_space()
+
+    def _starts_charging(self, db, space):
+        space.pricing_type = "paid_monthly"
+        db.flush()
+
+    def test_approval_grants_no_membership(
+        self, db, paid_space, make_user,
+    ):
+        person = make_user()
+        _joined_then_removed(
+            db, paid_space, person,
+            kind=membership_removal.REMOVAL_BY_CREATOR, historical=True,
+        )
+        self._starts_charging(db, paid_space)
+        req = _request_row(db, paid_space, person)
+
+        out = _approve(db, paid_space, req.id)
+
+        assert out["awaiting_payment"] is True, (
+            "a returning member owes the fee and must be told so"
+        )
+        assert _membership(db, paid_space, person).status == (
+            SpaceMembershipStatus.removed
+        )
+
+    def test_the_approval_stays_live_for_checkout(
+        self, db, paid_space, make_user,
+    ):
+        person = make_user()
+        _joined_then_removed(
+            db, paid_space, person,
+            kind=membership_removal.REMOVAL_BY_CREATOR, historical=True,
+        )
+        self._starts_charging(db, paid_space)
+        req = _request_row(db, paid_space, person)
+        _approve(db, paid_space, req.id)
+
+        db.refresh(req)
+        assert req.status == "approved"
+        assert req.admitted_at is None, (
+            "spending it here would delete the eligibility checkout needs"
+        )
+
+    def test_checkout_accepts_them(self, db, paid_space, make_user):
+        """The journey has to finish. An approved returning member
+        refused at the till would have the creator's decision saying
+        they belong and nothing able to act on it."""
+        from app.services.checkout_orchestration import (
+            _membership_readmission_block,
+        )
+        person = make_user()
+        _joined_then_removed(
+            db, paid_space, person,
+            kind=membership_removal.REMOVAL_BY_CREATOR, historical=True,
+        )
+        self._starts_charging(db, paid_space)
+        req = _request_row(db, paid_space, person)
+        _approve(db, paid_space, req.id)
+
+        assert _membership_readmission_block(
+            db, user=person, space=paid_space,
+        ) is None
+
+    def test_fulfilment_reactivates_them(self, db, paid_space, make_user):
+        from app.services import membership_grant
+
+        person = make_user()
+        _joined_then_removed(
+            db, paid_space, person,
+            kind=membership_removal.REMOVAL_BY_CREATOR, historical=True,
+        )
+        self._starts_charging(db, paid_space)
+        req = _request_row(db, paid_space, person)
+        _approve(db, paid_space, req.id)
+
+        outcome = membership_grant.ensure_membership_for_purchase(
+            db, user_id=person.id, space_id=paid_space.id,
+            now=datetime.utcnow(),
+        )
+
+        assert outcome.reactivated is True, outcome.skipped_reason
+        assert _membership(db, paid_space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_without_an_approval_checkout_still_refuses(
+        self, db, paid_space, make_user,
+    ):
+        """The precondition. Nothing here loosens the default."""
+        from app.services.checkout_orchestration import (
+            _membership_readmission_block,
+        )
+        person = make_user()
+        _joined_then_removed(
+            db, paid_space, person,
+            kind=membership_removal.REMOVAL_BY_CREATOR, historical=True,
+        )
+        self._starts_charging(db, paid_space)
+
+        assert _membership_readmission_block(
+            db, user=person, space=paid_space,
+        ) is not None
+
+
+class TestAReopenedRequestIsDatedWhenItWasAsked:
+    """Jenson's request showed its original October date despite being
+    lodged again today. One row per (Collective, person) is reused
+    rather than replaced, and the re-request stamped ``updated_at``
+    only — so Creator Studio, which lists and sorts by ``created_at``,
+    showed a request made today as months old and sorted it to the
+    bottom of the queue.
+    """
+
+    def test_re_requesting_redates_the_row(
+        self, db, make_space, make_user,
+    ):
+        from app.spaces.routes import request_access
+
+        space, person = make_space(), make_user()
+        space.is_public = False
+        db.flush()
+        old = datetime(2026, 10, 1, 9, 0, 0)
+        req = _request_row(db, space, person, status="declined")
+        req.created_at = old
+        db.flush()
+
+        request_access(space.slug, db=db, current_user=person)
+
+        db.refresh(req)
+        assert req.status == "pending"
+        assert req.created_at > old, (
+            "a request made today is still dated October"
+        )
+
+    def test_an_untouched_request_keeps_its_date(
+        self, db, make_space, make_user,
+    ):
+        """Only a genuine re-request redates the row."""
+        space, person = make_space(), make_user()
+        old = datetime(2026, 10, 1, 9, 0, 0)
+        req = _request_row(db, space, person)
+        req.created_at = old
+        db.flush()
+
+        _approve(db, space, req.id)
+
+        db.refresh(req)
+        assert req.created_at == old
+
+
+class TestCommunityCareClosesBothCreatorDoors:
+    """A freeze stopped the Join button and every other creator write,
+    but neither invitation acceptance nor access-request approval
+    consulted it — so a frozen or closed Collective could still take
+    on new members through either.
+
+    The existing predicates and the existing wording, applied at two
+    more doors. No new Community Care rule, and nothing about an
+    established member's access, billing or refunds is touched.
+    """
+
+    def _freeze(self, db, space):
+        space.frozen_at = datetime.utcnow()
+        space.frozen_until = None
+        db.flush()
+
+    def _close(self, db, space):
+        space.closed_at = datetime.utcnow()
+        db.flush()
+
+    # -- acceptance ------------------------------------------------
+
+    def test_a_freeze_refuses_acceptance(
+        self, db, make_space, make_user,
+    ):
+        space, person = make_space(), make_user()
+        _invite(db, space, person.email)
+        token = _invitation(db, space).token
+        self._freeze(db, space)
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                token, db=db, current_user=person, background_tasks=None,
+            )
+        assert exc.value.status_code == 403
+        assert "temporarily paused" in exc.value.detail
+        assert _membership(db, space, person) is None
+
+    def test_a_refused_acceptance_leaves_the_invitation_usable(
+        self, db, make_space, make_user,
+    ):
+        """It must survive the freeze. Spending it on a closed door
+        would cost them their way in once the freeze lifts."""
+        space, person = make_space(), make_user()
+        _invite(db, space, person.email)
+        token = _invitation(db, space).token
+        self._freeze(db, space)
+        with pytest.raises(HTTPException):
+            accept_invite(
+                token, db=db, current_user=person, background_tasks=None,
+            )
+
+        assert _invitation(db, space).accepted_at is None
+
+        space.frozen_at = None
+        db.flush()
+        accept_invite(
+            token, db=db, current_user=person, background_tasks=None,
+        )
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_a_closure_refuses_acceptance(
+        self, db, make_space, make_user,
+    ):
+        space, person = make_space(), make_user()
+        _invite(db, space, person.email)
+        token = _invitation(db, space).token
+        self._close(db, space)
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                token, db=db, current_user=person, background_tasks=None,
+            )
+        assert exc.value.status_code == 403
+        assert "has been closed" in exc.value.detail
+
+    def test_an_expired_freeze_does_not_refuse(
+        self, db, make_space, make_user,
+    ):
+        """``frozen_until`` in the past is not an active freeze — the
+        shared predicate's rule, not a new one."""
+        space, person = make_space(), make_user()
+        _invite(db, space, person.email)
+        token = _invitation(db, space).token
+        space.frozen_at = datetime.utcnow() - timedelta(days=10)
+        space.frozen_until = datetime.utcnow() - timedelta(days=1)
+        db.flush()
+
+        accept_invite(
+            token, db=db, current_user=person, background_tasks=None,
+        )
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    # -- approval --------------------------------------------------
+
+    def test_a_freeze_refuses_approval(self, db, make_space, make_user):
+        space, person = make_space(), make_user()
+        req = _request_row(db, space, person)
+        self._freeze(db, space)
+
+        with pytest.raises(HTTPException) as exc:
+            _approve(db, space, req.id)
+        assert exc.value.status_code == 403
+        assert "temporarily paused" in exc.value.detail
+
+    def test_a_refused_approval_leaves_the_request_pending(
+        self, db, make_space, make_user,
+    ):
+        space, person = make_space(), make_user()
+        req = _request_row(db, space, person)
+        self._freeze(db, space)
+        with pytest.raises(HTTPException):
+            _approve(db, space, req.id)
+
+        db.refresh(req)
+        assert req.status == "pending"
+        assert _membership(db, space, person) is None
+
+        space.frozen_at = None
+        db.flush()
+        _approve(db, space, req.id)
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_a_closure_refuses_approval(self, db, make_space, make_user):
+        space, person = make_space(), make_user()
+        req = _request_row(db, space, person)
+        self._close(db, space)
+
+        with pytest.raises(HTTPException) as exc:
+            _approve(db, space, req.id)
+        assert exc.value.status_code == 403
+        assert "has been closed" in exc.value.detail
+
+
+    def test_an_admin_cannot_approve_during_a_freeze_either(
+        self, db, make_space, make_user,
+    ):
+        """The caretaker exception is for triage, not admission.
+
+        ``_ensure_creator_write_allowed`` returns early for an admin so
+        a frozen collective can still be worked on — right for content,
+        wrong for letting somebody in. The member-side freeze rule has
+        never had an exception, and approving must not invent one.
+        """
+        space, person = make_space(), make_user()
+        req = _request_row(db, space, person)
+        self._freeze(db, space)
+
+        admin = _owner(db, space)
+        admin.role = "admin"
+        db.flush()
+
+        with pytest.raises(HTTPException) as exc:
+            _approve(db, space, req.id)
+        assert exc.value.status_code == 403
+        assert "temporarily paused" in exc.value.detail
+        assert _membership(db, space, person) is None

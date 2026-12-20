@@ -7,6 +7,13 @@ Three endpoints issued ``SpaceInvitation`` rows independently —
 and they shared a defect (see ``live_invitation_for``). This module is
 the shared implementation they now call, so a rule lives once.
 
+It also owns :data:`IS_LIVE` — the answer to "is this invitation
+still outstanding?" — because the same drift happened to the *reading*
+side: migration 192 made an accepted invitation survive as history,
+and every list, count and lookup still matched on ``space_id`` alone.
+A member who joined and then left reappeared under Pending invites,
+with working Cancel and Copy link actions.
+
 It deliberately does **not** create memberships. An invitation is an
 offer to join one specific Collective; admission happens when the
 person accepts it, in ``accept_invite``, which is where the member
@@ -29,6 +36,22 @@ from app.models.platform import (
     SpaceMembershipStatus,
 )
 from app.models.user import User
+
+
+#: An invitation that has not been spent.
+#:
+#: Acceptance stamps ``accepted_at`` instead of deleting the row, so
+#: "exists" and "outstanding" stopped being the same question in
+#: migration 192. Every surface that means *outstanding* — the Pending
+#: invites list and its count, the member's own
+#: ``has_pending_invite``, the admin worklist, the CSV export, the
+#: duplicate checks, and the Send and Cancel endpoints — filters on
+#: this. Surfaces that genuinely mean *ever existed*, such as
+#: ``pathway_commerce``'s deletion guard, deliberately do not.
+#:
+#: Matches the partial unique index 192 created,
+#: ``uq_space_invitations_live_email WHERE accepted_at IS NULL``.
+IS_LIVE = SpaceInvitation.accepted_at.is_(None)
 
 
 def live_invitation_for(
@@ -60,7 +83,7 @@ def live_invitation_for(
         .filter(
             SpaceInvitation.space_id == space_id,
             func.lower(SpaceInvitation.email) == email.strip().lower(),
-            SpaceInvitation.accepted_at.is_(None),
+            IS_LIVE,
         )
         .first()
     )

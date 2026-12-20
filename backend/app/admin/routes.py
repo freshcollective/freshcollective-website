@@ -99,6 +99,7 @@ from app.models.platform import (
 )
 from app.models.user import User
 from app.services import business_events
+from app.services import space_invitation_create as _invite_create
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -1534,7 +1535,11 @@ def get_platform_overview(
         .filter(SpaceAccessRequest.status == "pending")
         .scalar() or 0
     )
-    pending_invitations = db.query(func.count(SpaceInvitation.id)).scalar() or 0
+    pending_invitations = (
+        db.query(func.count(SpaceInvitation.id))
+        .filter(_invite_create.IS_LIVE)
+        .scalar() or 0
+    )
 
     succeeded_transactions = (
         db.query(func.count(PaymentTransaction.id))
@@ -2680,6 +2685,7 @@ def list_access_and_invites(
     )
     invitations = (
         db.query(SpaceInvitation)
+        .filter(_invite_create.IS_LIVE)
         .order_by(SpaceInvitation.created_at.desc())
         .all()
     )
