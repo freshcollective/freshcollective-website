@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { apiUrl } from '@/lib/api'
+import { collectivePath } from '@/lib/routes'
 
 interface Props {
   token: string
@@ -85,7 +86,7 @@ export default function InviteAcceptClient({
           Welcome! You&apos;ve joined the collective.
         </div>
         <button
-          onClick={() => router.push(`/spaces/${spaceSlug}/community`)}
+          onClick={() => router.push(collectivePath(spaceSlug))}
           className={tealBtn}
           style={tealStyle}
         >

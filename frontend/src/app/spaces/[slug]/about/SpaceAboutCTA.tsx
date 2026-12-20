@@ -17,6 +17,7 @@ import {
   paidJoinAction,
 } from '@/lib/membership'
 import type { CollectivePaletteMeta } from '@/lib/collectivePalette'
+import { collectivePath } from '@/lib/routes'
 import type {
   JoinPolicy, JoiningOption, MembershipState, PricingType,
 } from '@/types/platform'
@@ -84,7 +85,7 @@ export default function SpaceAboutCTA({
       })
       if (res.ok) {
         setState('joined')
-        router.push(`/spaces/${slug}/community`)
+        router.push(collectivePath(slug))
       } else {
         const body = await res.json().catch(() => ({}))
         setError(typeof body.detail === 'string' ? body.detail : 'Could not join. Please try again.')

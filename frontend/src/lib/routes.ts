@@ -15,3 +15,25 @@
 
 /** The member dashboard — titled "Your World". */
 export const DASHBOARD_PATH = '/dashboard'
+
+/**
+ * A Collective's own dashboard — where somebody lands after being
+ * admitted to it.
+ *
+ * The second case of the drift this file exists for. Four surfaces
+ * name this destination: accepting an invitation, joining from the
+ * About page, the joining offer, and the return from membership
+ * checkout. Two of them had drifted to `/spaces/<slug>/community`,
+ * so a new member was dropped into Conversations while the welcome
+ * email and the in-app welcome — both generated from
+ * `collective_welcome_emit.collective_url` — pointed at the
+ * dashboard. Arriving somewhere other than the two messages about
+ * that very moment made admission read as a different event from
+ * being welcomed.
+ *
+ * Keep this in step with `collective_url` on the backend; they are
+ * the same destination described in two languages.
+ */
+export function collectivePath(slug: string): string {
+  return `/spaces/${slug}`
+}

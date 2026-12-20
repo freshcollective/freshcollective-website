@@ -22,6 +22,7 @@ import Link from 'next/link'
 import { apiUrl } from '@/lib/api'
 import { formatDay, formatRecurring } from '@/lib/membership'
 import type { MembershipState } from '@/types/platform'
+import { collectivePath } from '@/lib/routes'
 
 type Phase = 'checking' | 'active' | 'processing' | 'unpaid' | 'cancelled' | 'error'
 
@@ -125,7 +126,7 @@ export default function MembershipReturnFlow({
 
   const backToCollective = (
     <Link
-      href={`/spaces/${slug}`}
+      href={collectivePath(slug)}
       className="mt-5 inline-flex rounded-xl px-5 py-2.5 text-[14px] font-semibold text-white"
       style={{ background: 'linear-gradient(135deg, #126E6C 0%, #17807E 100%)' }}
     >

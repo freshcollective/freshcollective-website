@@ -10,6 +10,7 @@ import {
   subscribeRefusalMessage,
 } from '@/lib/membership'
 import type { JoiningOffer } from '@/types/platform'
+import { collectivePath } from '@/lib/routes'
 
 /**
  * The decision, and the one action that follows from it.
@@ -64,7 +65,7 @@ export default function JoinOfferClient({ offer }: { offer: JoiningOffer }) {
         credentials: 'include',
       })
       if (res.ok) {
-        router.push(`/spaces/${space.slug}`)
+        router.push(collectivePath(space.slug))
         return
       }
       const body = await res.json().catch(() => ({}))
