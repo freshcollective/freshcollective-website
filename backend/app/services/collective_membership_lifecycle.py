@@ -42,6 +42,7 @@ from app.models.collective_membership import (
 )
 from app.models.payment import (
     PaymentFulfilmentStatus, PaymentProvider, PaymentTransaction,
+    PayoutStatus,
     PaymentTransactionStatus, PaymentTransactionType,
 )
 from app.services import membership_grant
@@ -109,6 +110,7 @@ def record_membership_payment(
     period_end: datetime | None,
     now: datetime,
     transaction_type: PaymentTransactionType | None = None,
+    fulfilment_status: PaymentFulfilmentStatus | None = None,
 ) -> PaymentTransaction | None:
     """One ledger row per paid invoice, or ``None`` if already recorded.
 
@@ -143,6 +145,27 @@ def record_membership_payment(
             f"{subscription.currency!r}"
         )
 
+    _payout = _payout_fields(subscription)
+    if fulfilment_status == PaymentFulfilmentStatus.blocked:
+        # Collected, not delivered — so not payable.
+        #
+        # The narrowest correction available: ``compute_payable_summary``
+        # selects ``payout_status = 'pending'``, so moving this one row
+        # to ``held`` takes it out of a creator's payable balance
+        # without touching that shared query or any other product
+        # area's reporting. ``held`` already means exactly this —
+        # "payout is on hold" — and was simply never used.
+        #
+        # Everything else about the record is unchanged: amounts, fee
+        # split and refund fields all stay accurate, which is what
+        # keeps the refund arithmetic and the ledger honest.
+        #
+        # Nothing moves it back automatically. A payment that was
+        # withheld and then resolved is an operator's decision, and a
+        # flag that un-held itself would be the ``payment_action_required``
+        # mistake again.
+        _payout["payout_status"] = PayoutStatus.held
+
     gross = invoice_amount_cents
     platform_fee = round(gross * subscription.platform_fee_basis_points / 10000)
     txn = PaymentTransaction(
@@ -153,7 +176,13 @@ def record_membership_payment(
         ),
         status=PaymentTransactionStatus.succeeded,
         payment_provider=PaymentProvider.stripe,
-        fulfilment_status=PaymentFulfilmentStatus.applied,
+        # ``applied`` unless the caller knows the access was not
+        # granted. The two axes are deliberately separate: Stripe can
+        # collect money FC cannot fulfil, and that state must not be
+        # invisible.
+        fulfilment_status=(
+            fulfilment_status or PaymentFulfilmentStatus.applied
+        ),
         payer_user_id=subscription.user_id,
         creator_user_id=subscription.creator_user_id,
         space_id=subscription.space_id,
@@ -172,7 +201,7 @@ def record_membership_payment(
         billing_period_end=period_end,
         created_at=now,
         updated_at=now,
-        **_payout_fields(subscription),
+        **_payout,
     )
     db.add(txn)
     db.flush()
@@ -198,6 +227,7 @@ def activate_from_first_invoice(
     period_end: datetime | None,
     now: datetime,
     transaction_type: PaymentTransactionType | None = None,
+    paid_at: datetime | None = None,
 ) -> ActivationOutcome:
     """Record the first payment and make the buyer a member.
 
@@ -210,9 +240,32 @@ def activate_from_first_invoice(
         subscription.status == CollectiveMembershipStatus.active.value
     )
 
+    # Whether this payment will become access is decided below. The
+    # Community Care guard may refuse it, in which case the ledger must
+    # say so rather than claim fulfilment that did not happen — so the
+    # question is asked first and its answer sets the fulfilment state.
+    from app.models.platform import Space as _SpaceForGuard
+    from app.services import (
+        collective_membership_restrictions as _cc_guard,
+    )
+
+    _guard_space = db.query(_SpaceForGuard).filter(
+        _SpaceForGuard.id == subscription.space_id,
+    ).first()
+    _admission_refused = None if _guard_space is None else (
+        _cc_guard.admission_blocked(
+            db, space=_guard_space, user_id=subscription.user_id,
+            paid_at=paid_at,
+        )
+    )
+
     txn = record_membership_payment(
         db,
         subscription=subscription,
+        fulfilment_status=(
+            PaymentFulfilmentStatus.blocked if _admission_refused
+            else None
+        ),
         invoice_id=invoice_id,
         invoice_amount_cents=invoice_amount_cents,
         invoice_currency=invoice_currency,
@@ -244,6 +297,46 @@ def activate_from_first_invoice(
     recovered = recover_payment_problem(
         db, subscription=subscription, now=now,
     )
+
+    # Stage 5A.4e — Community Care. Money is recorded above; whether it
+    # becomes *access* is asked here.
+    #
+    # Deliberately after ``record_membership_payment`` and before
+    # anything that grants: the payment is the fact of record either
+    # way, and a restriction must never make FC lose track of money it
+    # has taken. What it does is withhold the membership.
+    #
+    # Asked of the **payment's own instant**, not the clock, so a
+    # delayed webhook for a payment made before a freeze still admits —
+    # and so does an established member's renewal, which is not an
+    # admission at all. See
+    # ``collective_membership_restrictions.admission_blocked``.
+    #
+    # No new column carries the result. The agreement is left exactly as
+    # it was — ``pending``, not ``active`` — and the existing
+    # ``needs_attention`` channel below names the reason, which is what
+    # the reconciler reads to surface it and what suppresses the welcome
+    # message. An agreement set ``active`` here would also keep Stripe
+    # billing for access nobody has.
+    from app.models.user import User as _User
+
+    _blocked = _admission_refused
+    if _blocked is not None:
+        logger.error(
+            "collective membership: PAID BUT ADMISSION RESTRICTED sub=%s "
+            "user=%s space=%s invoice=%s reason=%s — payment recorded, "
+            "membership withheld, agreement left pending",
+            subscription.id, subscription.user_id, subscription.space_id,
+            invoice_id, _blocked,
+        )
+        subscription.updated_at = now
+        db.flush()
+        return ActivationOutcome(
+            subscription=subscription, transaction=txn,
+            applied=txn is not None, membership=_blocked,
+            needs_attention=_blocked,
+        )
+
     if not already_active and not recovered:
         subscription.status = CollectiveMembershipStatus.active.value
     if subscription.activated_at is None:
@@ -282,6 +375,28 @@ def activate_from_first_invoice(
     # which is correct — and leaves a payment that needs a human. Named
     # here so the webhook can log it loudly rather than returning
     # success for something that is not.
+    # Paid admission: spend the eligibility that allowed it.
+    #
+    # Here rather than when the checkout opened, which is the rule the
+    # whole lifecycle turns on — somebody who abandons a payment page
+    # keeps their invitation and can come back to it. Only a membership
+    # that now exists counts, so the list below is the same one
+    # ``needs_attention`` treats as success, and a payment that was
+    # recorded while admission was refused spends nothing.
+    if membership in ("created", "reactivated", "unpaused"):
+        from app.services import (
+            collective_membership_eligibility as _consume_elig,
+        )
+
+        _space_for_eligibility = _guard_space
+        _buyer = db.query(_User).filter(
+            _User.id == subscription.user_id,
+        ).first()
+        if _space_for_eligibility is not None and _buyer is not None:
+            _consume_elig.consume_eligibility(
+                db, user=_buyer, space=_space_for_eligibility, now=now,
+            )
+
     needs_attention = None
     if membership not in (
         "created", "reactivated", "already_active", "unpaused",
@@ -293,6 +408,46 @@ def activate_from_first_invoice(
             subscription.id, subscription.user_id, subscription.space_id,
             invoice_id, membership,
         )
+
+    # Stage 5A.4g — the creator's share enters the transfer pipeline.
+    #
+    # This was simply missing. ``mark_transfer_owed`` is called by the
+    # finite-plan handlers and by ``_attempt_connect_transfer`` in the
+    # **generic** pay-in-full checkout handler, and Collective
+    # membership events are claimed by their own handler chain — which
+    # never called it. So a Connect-routed creator's membership
+    # payments sat at ``awaiting_payment`` and nothing ever moved them
+    # on; ``connect_earnings`` documents that state as "expected to be
+    # zero … a stuck row to investigate".
+    #
+    # Placed **after fulfilment**, matching the generic handler's own
+    # stated ordering — fulfilment first, transfer second — so a
+    # transfer is never owed for access that was not granted.
+    #
+    # Four properties this relies on rather than re-implements:
+    #
+    # * ``needs_attention is None`` — a blocked or refused admission
+    #   never reaches here, so an unfulfilled purchase cannot pay a
+    #   creator;
+    # * ``txn is not None`` — a replayed webhook records no second
+    #   payment and so marks nothing a second time;
+    # * ``mark_transfer_owed`` itself requires ``awaiting_payment`` and
+    #   returns False otherwise, so a duplicate call is inert even if
+    #   both guards above were somehow passed;
+    # * it returns False for a non-Connect payout model, so manual and
+    #   platform-owned rows are untouched.
+    #
+    # Renewals included, deliberately: a renewal reaches this same
+    # function with its own invoice and its own ledger row, and the
+    # creator is owed their share of it exactly as for a first payment.
+    if txn is not None and needs_attention is None:
+        from app.services import connect_transfers as _connect_transfers
+
+        if _connect_transfers.mark_transfer_owed(db, txn):
+            logger.info(
+                "collective membership: creator transfer owed for txn=%s "
+                "sub=%s", txn.id, subscription.id,
+            )
 
     db.flush()
 
@@ -330,6 +485,7 @@ def activate_from_one_time_payment(
     charge_id: str | None,
     payment_intent_id: str | None,
     now: datetime,
+    paid_at: datetime | None = None,
 ) -> ActivationOutcome:
     """A one-off joining fee has been paid. Make them a member.
 
@@ -364,6 +520,11 @@ def activate_from_one_time_payment(
         period_end=None,
         now=now,
         transaction_type=PaymentTransactionType.member_collective_purchase,
+        # Threaded, not defaulted. Without it the Community Care guard
+        # sees no payment instant and withholds the membership as
+        # "uncertain" — which also excludes it from the automatic
+        # refund, leaving the buyer with neither access nor money.
+        paid_at=paid_at,
     )
 
 

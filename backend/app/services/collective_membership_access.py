@@ -82,6 +82,29 @@ def holds_satisfying_agreement(
     ) is not None
 
 
+def _another_agreement_still_pays(
+    db: Session, *, subscription: CollectiveMembership,
+) -> bool:
+    """Does this member hold a *different* live agreement here?
+
+    Same predicate as :func:`holds_satisfying_agreement`, minus the
+    agreement that is ending. Written separately rather than adding a
+    parameter there because the two questions differ: that one asks
+    "is there anything to buy", this one asks "is the belonging still
+    paid for by something else".
+    """
+    return (
+        db.query(CollectiveMembership.id)
+        .filter(
+            CollectiveMembership.user_id == subscription.user_id,
+            CollectiveMembership.space_id == subscription.space_id,
+            CollectiveMembership.id != subscription.id,
+            CollectiveMembership.status.in_(sorted(SATISFYING_STATUSES)),
+        )
+        .first()
+    ) is not None
+
+
 def members_without_agreement(
     db: Session, *, space: Space,
 ) -> list[SpaceMembership]:
@@ -214,6 +237,15 @@ def pause_membership_for_lapse(
       just the same — it is membership-derived access that has stopped
       being paid for, however it began. What is *not* touched is any
       purchased entitlement, which lives in its own tables.
+    * **Unless another live agreement is still paying for it.** That
+      sentence above is true of one agreement at a time, which is the
+      only case this function was written for. A member who left and
+      rejoined has a *newer* agreement, and a delayed
+      ``customer.subscription.deleted`` for the one they left would
+      otherwise pause the belonging the new one is paying for — ending
+      an old agreement correctly, then revoking current access as a
+      side effect. The lookup that finds the agreement is already
+      agreement-specific; this is the consequence catching up with it.
     """
     space = db.query(Space).filter(Space.id == subscription.space_id).first()
     if space is not None and space.creator_id == subscription.user_id:
@@ -223,14 +255,39 @@ def pause_membership_for_lapse(
         )
         return LapseOutcome(False, 0, skipped_reason="collective_owner")
 
+
+    # Locked before the question below is asked, and that order is
+    # the whole point. Deciding whether to pause is a read ("does
+    # anything else still pay?") followed by a write ("pause this membership"),
+    # and two Stripe deliveries can run those concurrently: a late
+    # cancellation for an old agreement and the activation of a new
+    # one. Under READ COMMITTED the cancellation's read can miss an
+    # activation that commits a moment later, and then pause a
+    # membership that is paid for.
+    #
+    # The activation path writes this same row —
+    # ``reactivate_paused_membership`` sets it ``active``,
+    # ``ensure_membership_for_purchase`` inserts or updates it — so it
+    # holds the row lock until it commits. This blocks, then reads the
+    # committed truth rather than a stale snapshot.
     membership = (
         db.query(SpaceMembership)
         .filter(
             SpaceMembership.space_id == subscription.space_id,
             SpaceMembership.user_id == subscription.user_id,
         )
+        .with_for_update()
         .first()
     )
+
+    if _another_agreement_still_pays(db, subscription=subscription):
+        logger.info(
+            "membership lapse: not pausing — a newer agreement still pays "
+            "(user=%s space=%s ending=%s)",
+            subscription.user_id, subscription.space_id, subscription.id,
+        )
+        return LapseOutcome(False, 0, skipped_reason="newer_agreement_pays")
+
     if membership is None:
         return LapseOutcome(False, 0, skipped_reason="no_membership")
 
@@ -289,12 +346,39 @@ def reactivate_paused_membership(
     owns that case and refuses a creator's removal or an admin's
     revocation, which is correct and is left alone.
     """
+    # Locked even though this function may not write the row, and that
+    # is the point.
+    #
+    # ``pause_membership_for_lapse`` locks this row before deciding, so
+    # the two serialise — but only if *both* sides take the lock. While
+    # this side merely read, the lock protected one case and missed its
+    # sibling:
+    #
+    #   * membership ``paused`` — this function unpauses it, the UPDATE
+    #     takes a row lock, and a concurrent lapse blocks behind it.
+    #     Covered.
+    #   * membership already ``active`` — this function returned
+    #     ``already_active`` **without touching the row**, so there was
+    #     nothing for the lapse to block on. It could read this
+    #     member's agreements before the new one committed, see only a
+    #     ``pending`` row, and pause a member who had just paid. Nothing
+    #     unpauses them afterwards: this function has already run.
+    #
+    # Reproduced, not theorised — roughly one race in ten in
+    # ``test_stage5a4d_concurrency.py``, which recorded
+    # ``{'activate': 'activated', 'lapse': 'paused'}`` with a live
+    # agreement behind it.
+    #
+    # Taking the lock on the read makes the "already active" case
+    # serialise exactly like the paused one: the lapse waits, then asks
+    # its question of committed truth.
     membership = (
         db.query(SpaceMembership)
         .filter(
             SpaceMembership.space_id == subscription.space_id,
             SpaceMembership.user_id == subscription.user_id,
         )
+        .with_for_update()
         .first()
     )
     if membership is None:

@@ -1622,6 +1622,40 @@ export interface SpaceAccessStatus {
   has_pending_invite: boolean
 }
 
+/**
+ * What an invited or approved person may buy — a deliberately thin
+ * allowlist, mirroring the backend's ``JoiningOffer``.
+ *
+ * Carries nothing from inside the Collective: no About story, no
+ * guidance bodies, no Pathways, Gatherings or Conversations, no member
+ * data and no counts. Adding a field here means adding it on the
+ * server first, which is the direction that mistake should run.
+ */
+export interface JoiningOffer {
+  space: {
+    slug: string
+    name: string
+    tagline: string | null
+    creator_name: string | null
+    timezone: string | null
+    /** False for a private Collective — do not link to About. */
+    about_readable: boolean
+  }
+  terms: {
+    pricing_type: string | null
+    amount_cents: number | null
+    currency: string | null
+    is_paid: boolean
+    one_time: boolean
+    /** Is payment required to join right now? */
+    fee_applies: boolean
+  }
+  /** Which of the viewer's own records admits them. */
+  eligibility: 'invitation' | 'approval'
+  can_subscribe: boolean
+  subscribe_refusal: string | null
+}
+
 export interface AccessRequest {
   id: string
   space_id: string
@@ -1631,6 +1665,23 @@ export interface AccessRequest {
   status: 'pending' | 'approved' | 'declined'
   message: string | null
   created_at: string
+  /**
+   * Approved and not yet admitted, whether or not a fee is owed.
+   *
+   * Survives a creator making membership free: the signal is the
+   * approval's own `admitted_at`, not the price.
+   */
+  awaiting_admission?: boolean
+  /**
+   * Approved, and still not a member because the fee is unpaid.
+   *
+   * Only ever true on a paid Collective: approval there establishes
+   * eligibility to join rather than granting membership, so the person
+   * is in neither the pending queue nor the member list until they pay.
+   * Computed by the server per row from live facts, so it stops being
+   * true the moment they pay or are added by hand.
+   */
+  awaiting_payment?: boolean
 }
 
 export interface InviteLookupResponse {

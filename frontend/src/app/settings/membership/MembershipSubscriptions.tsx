@@ -26,7 +26,8 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { apiUrl } from '@/lib/api'
 import {
-  formatDay, formatMoment, formatRecurring, offerPhrase,
+  formatDay, formatMoment, formatRecurring, joinVerb,
+  offerPhrase,
 } from '@/lib/membership'
 import SubscribeButton from '@/components/membership/SubscribeButton'
 import type { MembershipState } from '@/types/platform'
@@ -302,7 +303,13 @@ export default function MembershipSubscriptions({
               {actions.can_subscribe && (!sub || sub.status !== 'pending') && (
                 <SubscribeButton
                   slug={space.slug}
-                  label={sub ? 'Subscribe again' : 'Subscribe'}
+                  // "Rejoin Collective" regardless of the previous
+                  // arrangement and of what the Collective charges now:
+                  // the member is coming back, and what they come back
+                  // to is decided at checkout, not by this label.
+                  label={sub ? 'Rejoin Collective' : joinVerb(
+                    row.offer?.pricing_type,
+                  )}
                   className={PRIMARY}
                   style={PRIMARY_STYLE}
                 />

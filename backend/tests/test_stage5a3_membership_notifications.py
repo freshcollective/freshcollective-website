@@ -589,3 +589,100 @@ class TestTheResolverSuppliesWhatTemplatesRead:
         ).render(db, None, recipient)
         assert "21 December 2026 at 1:00 am" in out.body_text
         assert "20 December" not in out.body_text
+
+
+# ---------------------------------------------------------------------------
+# §5A.4c — a one-time membership is not a subscription, and its departure
+# messages must not say it is
+# ---------------------------------------------------------------------------
+
+
+_DEPARTED_EVENT = "collective.membership.voluntary_departure"
+
+_ONE_TIME_CTX = {
+    **BASE_CTX,
+    "amount_label": "A$7.99",
+    "interval_label": "once",
+    "one_time": True,
+    # True because the departure path reports the Stripe sweep's
+    # outcome regardless of arrangement. A one-time agreement has no
+    # subscription, so this flag must not decide the wording.
+    "billing_cancelled": True,
+}
+
+
+class TestOneTimeDepartureSaysNothingAboutSubscriptions:
+    """Production testing on 15 December found the recurring wording
+    reused verbatim for a one-time membership. The email claimed "your
+    membership subscription has been cancelled, so no further payments
+    will be taken" to somebody who never had a subscription and was
+    never going to be charged again.
+
+    ``one_time`` already travelled in the payload — ``_base_payload``
+    derives it from ``is_one_time(sub)``, which reads the **agreement's**
+    stored interval. The templates simply did not branch on it.
+    """
+
+    def test_email_never_mentions_a_subscription(self, db):
+        out = _render(db, _DEPARTED_EVENT, _ONE_TIME_CTX)
+        body = f"{out.subject} {out.body_text}"
+        assert "subscription" not in body.lower()
+        assert "no further payments" not in body.lower()
+        assert "renewal" not in body.lower()
+        assert "finalising" not in body.lower()
+
+    def test_email_says_the_payment_is_not_refunded_automatically(self, db):
+        out = _render(db, _DEPARTED_EVENT, _ONE_TIME_CTX)
+        body = out.body_text
+        assert "Leaving does not automatically refund" in body
+        # The opening already states the membership ended; the billing
+        # paragraph must not repeat it.
+        assert body.count("membership has ended") <= 1
+        # The agreement's own amount, not the Collective's list price.
+        assert "A$7.99" in body
+
+    def test_email_still_says_what_is_kept_and_how_to_return(self, db):
+        out = _render(db, _DEPARTED_EVENT, _ONE_TIME_CTX)
+        body = out.body_text
+        assert "Offerings" in body
+        assert "rejoin" in body.lower()
+        # Rejoining may cost again, which a one-time member has no other
+        # way to infer — there is no renewal to tell them.
+        assert "membership fee" in body.lower()
+
+    def test_in_app_is_short_and_subscription_free(self, db):
+        out = _render_in_app(db, _DEPARTED_EVENT, _ONE_TIME_CTX)
+        assert out.subject == f"You've left {BASE_CTX['collective_name']}"
+        assert out.body_text == (
+            "Your membership has ended. Anything you bought separately "
+            "is still yours."
+        )
+        assert "subscription" not in out.body_text.lower()
+
+    def test_billing_cancelled_does_not_reach_a_one_time_member(self, db):
+        """Both recurring branches are unreachable for a one-time
+        agreement, so neither flag value may change the wording."""
+        for flag in (True, False):
+            ctx = {**_ONE_TIME_CTX, "billing_cancelled": flag}
+            email = _render(db, _DEPARTED_EVENT, ctx)
+            in_app = _render_in_app(db, _DEPARTED_EVENT, ctx)
+            for body in (email.body_text, in_app.body_text):
+                assert "subscription" not in body.lower(), flag
+                assert "finalising" not in body.lower(), flag
+
+    def test_recurring_departure_wording_is_unchanged(self, db):
+        """The brief asked for monthly and annual to be preserved
+        exactly. This is the assertion that keeps them."""
+        ctx = {**BASE_CTX, "one_time": False, "billing_cancelled": True}
+        out = _render(db, _DEPARTED_EVENT, ctx)
+        assert (
+            "Your membership subscription has been cancelled, so no "
+            "further payments will be taken." in out.body_text
+        )
+        in_app = _render_in_app(db, _DEPARTED_EVENT, ctx)
+        assert "Your subscription is cancelled" in in_app.body_text
+
+    def test_recurring_pending_cancellation_wording_is_unchanged(self, db):
+        ctx = {**BASE_CTX, "one_time": False, "billing_cancelled": False}
+        out = _render(db, _DEPARTED_EVENT, ctx)
+        assert "still finalising" in out.body_text

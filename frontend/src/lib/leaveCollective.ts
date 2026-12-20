@@ -29,6 +29,17 @@
  * paid for" would be wrong in both directions — they keep the pass, and
  * they also keep the charge.
  *
+ * **A one-time membership gets its own paragraph.** Production testing
+ * on 15 December found the recurring wording reused for it, which made
+ * four false claims at once: that Stripe was confirming a cancellation,
+ * that no further payments would be taken, that a paid period was not
+ * being refunded, and that cancelling renewal was an alternative. A
+ * one-time membership has no subscription, no renewal and no period.
+ * The branch reads the **agreement's** stored ``interval``, not the
+ * Collective's current pricing — somebody who bought a one-time
+ * membership is leaving a one-time membership even if the creator has
+ * since switched to monthly.
+ *
  * **``included_with_offer`` is called out separately.** It is the one
  * access type that is paid for but still gated on active membership
  * (see ``spaces.routes._check_pathway_access``), so it is the one place
@@ -36,7 +47,7 @@
  * line rather than being folded into the general warning.
  */
 
-import { formatRecurring } from './membership.ts'
+import { formatMoney, formatRecurring, ONE_TIME_INTERVAL } from './membership.ts'
 
 export interface DeparturePreview {
   can_leave: boolean
@@ -127,7 +138,21 @@ export function departureConsequenceLines(
         cents, currency, interval, preview.membership_interval_count ?? 1,
       )
     : null
-  if (paid) {
+  if (paid && interval === ONE_TIME_INTERVAL) {
+    // A one-time membership has no subscription to cancel, no renewal
+    // to turn off and no paid period to run out, so every clause in
+    // the recurring version below would be false. What is true is that
+    // it ends now and the money does not come back on its own.
+    //
+    // "does not automatically refund" rather than "is not refunded":
+    // leaving issues no refund, but a creator may still choose to give
+    // one, and a flat denial would overstate what the product decides.
+    lines.push(
+      'Your membership will end immediately. Leaving does not '
+      + 'automatically refund your one-time membership payment of '
+      + `${formatMoney(cents!, currency!)}.`,
+    )
+  } else if (paid) {
     lines.push(
       `Your ${paid} membership is cancelled immediately. Once Stripe `
       + 'confirms it, no further payments will be taken.',
@@ -214,8 +239,12 @@ export function departureConsequenceLines(
   // promise — the condition is the Collective's own join policy and
   // allowance, both re-checked on rejoin. See the module docstring.
   lines.push(
-    'You can rejoin this Collective later, subject to its membership '
-    + 'requirements.',
+    paid
+      ? 'You can rejoin this Collective later, subject to its membership '
+        + 'requirements. If a membership fee applies when you rejoin, '
+        + 'you’ll need to pay it again.'
+      : 'You can rejoin this Collective later, subject to its membership '
+        + 'requirements.',
   )
 
   return lines

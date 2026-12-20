@@ -23,6 +23,7 @@
 import type {
   ConnectRecoveryOutstanding,
   ConnectRoutingReadyCreator,
+  MembershipMoneyOutstanding,
 } from '@/lib/serverApi'
 
 export type AttentionSeverity = 'routine' | 'critical'
@@ -102,6 +103,38 @@ export function connectRecoveryItems(
       href: row.sample_transaction_id
         ? `/admin/payments?txn=${row.sample_transaction_id}`
         : '/admin/payments',
+      severity: 'critical' as const,
+    }
+  })
+}
+
+/**
+ * Membership money that has not landed where it should.
+ *
+ * ``critical`` for all three, and deliberately so: each one is either
+ * somebody's money FC is holding that it said it would return, or a
+ * card still being charged for something nobody received. The Connect
+ * routing line is routine because nothing is broken there; none of
+ * these are that.
+ *
+ * One line per item rather than a count, for the same reason the
+ * Connect lines are: the useful part is which agreement, and a line
+ * saying "3 memberships need attention" sends an admin looking.
+ */
+export function membershipMoneyItems(
+  outstanding: MembershipMoneyOutstanding[] | undefined,
+): AttentionItem[] {
+  return (outstanding ?? []).map((row) => {
+    const amount = formatMoney(row.amount_cents, row.currency)
+    const lead =
+      row.kind === 'refund'
+        ? `A refund of ${amount} has not completed`
+        : row.kind === 'billing'
+          ? `${amount} is still being billed with no membership granted`
+          : `${amount} was paid and did not become a membership`
+    return {
+      label: `${lead} — ${row.detail}.`,
+      href: '/admin/payments',
       severity: 'critical' as const,
     }
   })

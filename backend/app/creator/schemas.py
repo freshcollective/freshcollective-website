@@ -1717,6 +1717,28 @@ class AccessRequestOut(BaseModel):
     status: str                # pending | approved | declined
     message: str | None
     created_at: datetime
+    #: Approved and not yet admitted — whether or not a fee is owed.
+    #:
+    #: Read from ``admitted_at``, so it stays true when a creator makes
+    #: membership free while somebody is approved and waiting. Before
+    #: that column existed the fee was the only signal, and turning it
+    #: off removed the person from this list entirely.
+    awaiting_admission: bool = False
+    #: Approved, and not a member yet because the fee is unpaid.
+    #:
+    #: Stage 5A.4d. On a paid Collective, approval establishes
+    #: eligibility to join and stops — so the person neither remains in
+    #: the pending queue nor appears in Members, and before this field
+    #: existed they simply vanished from the creator's view at the
+    #: moment the creator acted. The flag is what lets the list show
+    #: them as waiting on payment rather than silently dropping them.
+    #:
+    #: Computed per row at read time, never stored: it is the
+    #: conjunction of a persisted ``approved`` status and two facts that
+    #: can change without this row changing — whether the Collective
+    #: charges, and whether they have since taken a place. A column
+    #: would be wrong the moment either moved.
+    awaiting_payment: bool = False
 
 
 # ---------------------------------------------------------------------------

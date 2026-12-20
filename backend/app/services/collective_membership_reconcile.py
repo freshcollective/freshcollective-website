@@ -66,6 +66,14 @@ class ReconcileReport:
     billing_after_departure_failed: int = 0
     transitions_paused: int = 0
     bookings_released: int = 0
+    #: Stage 5A.4e — payments Stripe took that FC had not recorded.
+    #: ``recovery_needs_attention`` is the one an alert should key on:
+    #: a paid agreement that could not be resolved automatically and is
+    #: deliberately **not** forced.
+    recovery_recovered: int = 0
+    recovery_closed_dead: int = 0
+    recovery_needs_attention: int = 0
+    recovery_unreadable: int = 0
     errors: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -77,6 +85,10 @@ class ReconcileReport:
                 self.billing_after_departure_failed,
             "transitions_paused": self.transitions_paused,
             "bookings_released": self.bookings_released,
+            "recovery_recovered": self.recovery_recovered,
+            "recovery_closed_dead": self.recovery_closed_dead,
+            "recovery_needs_attention": self.recovery_needs_attention,
+            "recovery_unreadable": self.recovery_unreadable,
             "errors": self.errors,
         }
 
@@ -148,6 +160,35 @@ def _sweep_period_elapsed(
             )
 
 
+#: What this sweep may cancel: a billing agreement left behind by a
+#: departure. Deliberately ``_CANCELLABLE_STATUSES`` **minus**
+#: ``pending``.
+#:
+#: The reason is *not* that a pending agreement has never billed — it
+#: may well have. Stripe can take the money and the webhook can still
+#: be in flight, so ``pending`` means "we have not yet recorded an
+#: outcome", not "no money has moved". That is precisely why it must be
+#: excluded: of the two things a pending row can be, cancelling is
+#: wrong for both.
+#:
+#:   * **Paid, webhook in flight** — the member has been charged and
+#:     is about to become active. Cancelling destroys a membership they
+#:     have paid for.
+#:   * **Abandoned checkout** — there is nothing to cancel.
+#:     ``cancel_subscription_now`` only calls Stripe when
+#:     ``stripe_subscription_id`` is set, and a pending row from an
+#:     unfinished checkout has none, so sweeping it only rewrites a
+#:     local status. The row is tidied by ``_supersede`` the next time
+#:     that member opens checkout, and it blocks nothing meanwhile.
+#:
+#: So the exclusion protects the first case and costs nothing in the
+#: second. See :func:`_sweep_billing_after_departure`.
+_SWEEPABLE_AFTER_DEPARTURE: frozenset[str] = (
+    lifecycle._CANCELLABLE_STATUSES
+    - {CollectiveMembershipStatus.pending.value}
+)
+
+
 def _sweep_billing_after_departure(
     db: Session, *, now: datetime, report: ReconcileReport,
 ) -> None:
@@ -156,6 +197,44 @@ def _sweep_billing_after_departure(
     The retry behind ``end_membership``'s promise. A failure here is
     logged as an ERROR and counted, never swallowed: it means somebody
     who has left is still being charged.
+
+    **Scoped to agreements that existed when the member left**, and that
+    is not a refinement — without it this sweep reaches across a
+    departure into the member's *next* agreement. A paid rejoin inserts
+    a ``pending`` agreement while the ``SpaceMembership`` is still
+    ``removed``, because activation only happens when the webhook
+    arrives. That pair matched every filter here, so a member who left
+    and rejoined inside one reconciler cadence had the subscription they
+    had just bought cancelled by the cleanup for the one they left.
+    Production testing on 15 December saw the visible half of this: a
+    "payments have stopped" notice arriving minutes after a new
+    purchase.
+
+    Two independent rails, because one of them has a hole:
+
+    * **``created_at <= removed_at``** — the agreement existed when the
+      member left. ``removed_at`` is the boundary rather than agreement
+      identity because the sweep has to find agreements nobody recorded
+      a link to.
+    * **never ``pending``** — and this is the rail that does not depend
+      on a timestamp. A rejoin's new agreement is exactly ``pending``
+      until its webhook lands, so even where ``removed_at`` is null and
+      the first rail cannot apply, a new agreement is out of reach.
+      Note this is not a claim that a pending agreement has not billed:
+      it may have, with the webhook still in flight, which is the
+      stronger reason not to cancel it. See
+      ``_SWEEPABLE_AFTER_DEPARTURE``.
+
+    A null ``removed_at`` predates migration 166 and so does any
+    *billing* agreement it could match, so those are still let through
+    rather than stranded — leaving a departed member being billed is the
+    worse failure. The ``pending`` rail is what makes that fallback safe
+    instead of a reopened hole.
+
+    Boundary equality is deliberately inclusive: an agreement created at
+    exactly ``removed_at`` reads as pre-existing. A rejoin is created
+    strictly after the departure commits, and the ``pending`` rail
+    covers it regardless, so the tie cannot admit a newer agreement.
     """
     rows = (
         db.query(CollectiveMembership, SpaceMembership)
@@ -166,9 +245,13 @@ def _sweep_billing_after_departure(
         )
         .filter(
             CollectiveMembership.status.in_(
-                sorted(lifecycle._CANCELLABLE_STATUSES)
+                sorted(_SWEEPABLE_AFTER_DEPARTURE)
             ),
             SpaceMembership.status == SpaceMembershipStatus.removed,
+            or_(
+                SpaceMembership.removed_at.is_(None),
+                CollectiveMembership.created_at <= SpaceMembership.removed_at,
+            ),
         )
         .all()
     )
@@ -181,8 +264,17 @@ def _sweep_billing_after_departure(
             )
             report.billing_after_departure += 1
             # Closes the departure notice that could only say the
-            # cancellation was still being finalised.
-            _emit.emit_departure_billing_stopped(db, sub=sub)
+            # cancellation was still being finalised — and *only* that
+            # one. ``payment_action_required`` is set by
+            # ``end_membership`` exactly when the Stripe cancellation
+            # failed, which is exactly when the member was told it was
+            # unfinished. Emitting without checking produced a
+            # "the cancellation we were finalising is complete" notice
+            # to a member whose departure notice had already said it was
+            # done: a message referring back to a state they were never
+            # in. Silence is correct when there is nothing to close.
+            if membership.payment_action_required:
+                _emit.emit_departure_billing_stopped(db, sub=sub)
             logger.warning(
                 "membership reconcile: stopped billing that outlived a "
                 "departure sub=%s user=%s space=%s",
@@ -276,6 +368,64 @@ def _sweep_paid_transitions(
                 )
 
 
+def _sweep_paid_but_pending(
+    db: Session, *, now: datetime, report: ReconcileReport,
+) -> None:
+    """Record payments Stripe took that no webhook ever landed.
+
+    Stage 5A.4e. Lives here rather than in its own cron because the
+    reconciler already runs every fifteen minutes and already owns
+    "catch what the webhooks missed" — a second job would be a second
+    place for that answer to drift.
+
+    Per-row transactions, like every sweep above: one agreement that
+    cannot be resolved must not roll back the ones already recorded.
+
+    The work itself is in
+    ``collective_membership_recovery``, which reads Stripe and **writes
+    nothing there**. What it cannot resolve it reports rather than
+    forces — an admission legitimately refused stays refused.
+    """
+    from app.services import collective_membership_recovery as recovery
+
+    rows = recovery.candidates(db, now=now)
+    if not rows:
+        return
+
+    sweep = recovery.RecoveryReport()
+    for row in rows:
+        try:
+            recovery.recover_one(db, row=row, now=now, report=sweep)
+            db.commit()
+            _emit.route_pending(db)
+        except Exception as exc:                 # pragma: no cover - defensive
+            db.rollback()
+            _emit.discard_pending(db)
+            report.errors.append(f"recovery {row.id}: {exc}")
+            logger.exception(
+                "membership reconcile: recovery failed for sub=%s", row.id,
+            )
+
+    report.recovery_recovered += sweep.recovered
+    report.recovery_closed_dead += sweep.closed_dead
+    report.recovery_needs_attention += sweep.needs_attention
+    report.recovery_unreadable += sweep.unreadable
+
+    if sweep.needs_attention:
+        # ERROR so it reaches Sentry, which is where these are triaged.
+        # Each row was already logged individually with its reason; this
+        # is the one line that says a run needs looking at.
+        logger.error(
+            "membership reconcile: %s paid membership(s) could not be "
+            "resolved automatically and need a person — %s",
+            sweep.needs_attention, sweep.details,
+        )
+    if sweep.recovered or sweep.closed_dead:
+        logger.warning(
+            "membership reconcile: recovery %s", sweep.as_dict(),
+        )
+
+
 def reconcile_collective_memberships(
     db: Session, *, now: datetime | None = None,
 ) -> ReconcileReport:
@@ -286,5 +436,6 @@ def reconcile_collective_memberships(
     _sweep_period_elapsed(db, now=now, report=report)
     _sweep_billing_after_departure(db, now=now, report=report)
     _sweep_paid_transitions(db, now=now, report=report)
+    _sweep_paid_but_pending(db, now=now, report=report)
     logger.info("membership reconcile: %s", report.as_dict())
     return report

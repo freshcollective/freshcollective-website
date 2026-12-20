@@ -3737,14 +3737,78 @@ def list_access_requests(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_creator_user),
 ) -> list[AccessRequestOut]:
-    """Return pending access requests for a space."""
+    """Return access requests the creator still has something to see.
+
+    Pending ones, and — Stage 5A.4d — those approved on a paid
+    Collective where the fee has not been paid yet.
+
+    The second group exists because approval stopped being admission.
+    On a paid Collective ``approve_access_request`` records the decision
+    and creates no membership, so an approved person appears in neither
+    the pending queue nor the Members list: the creator pressed Approve
+    and watched the row disappear into nothing. Showing them as
+    awaiting payment is the other half of that change.
+
+    Each approved row is filtered on **live** facts rather than on its
+    own status alone: the Collective must still charge, and the person
+    must not have taken a place since. So the list empties itself when
+    they pay, when they are added by hand, or when the creator makes
+    membership free — without a sweep, and without a stored flag that
+    would be wrong in all three cases.
+
+    Historical approvals on free Collectives are therefore invisible
+    here, exactly as before.
+    """
     space = _get_managed_space(slug, current_user, db)
+    _fee_applies = membership_pricing.free_join_blocked_by_payment(
+        space.pricing_type
+    )
     requests = (
         db.query(SpaceAccessRequest)
-        .filter(SpaceAccessRequest.space_id == space.id, SpaceAccessRequest.status == "pending")
+        .filter(
+            SpaceAccessRequest.space_id == space.id,
+            SpaceAccessRequest.status.in_(["pending", "approved"]),
+        )
         .order_by(SpaceAccessRequest.created_at.desc())
         .all()
     )
+
+    from app.services import collective_membership_eligibility as _elig
+
+    _users_by_id = {
+        u.id: u
+        for u in db.query(User)
+        .filter(User.id.in_([r.user_id for r in requests]))
+        .all()
+    }
+
+    def _still_outstanding(r: SpaceAccessRequest) -> bool:
+        """Is there anything left for the creator to see here?
+
+        Pending always. Approved only while **unadmitted** — which
+        ``admitted_at`` now answers directly, where before it had to be
+        guessed from whether the Collective charged. That guess is what
+        made an approved person vanish from this list the moment a
+        creator made membership free: the fee was the only signal, and
+        turning it off looked identical to the approval being spent.
+
+        Migration 192 backfilled every historical approval as admitted,
+        so an unadmitted one genuinely is somebody still waiting rather
+        than a years-old record of somebody who joined and left.
+        """
+        if r.status != "approved":
+            return True
+        if r.admitted_at is not None:
+            return False
+        _u = _users_by_id.get(r.user_id)
+        if _u is None:
+            return False
+        # Belt and braces against a membership created by a door that
+        # did not record consumption: somebody holding a place is in,
+        # whatever this row says.
+        return not _elig.occupies_a_place(db, user=_u, space=space)
+
+    requests = [r for r in requests if _still_outstanding(r)]
     if not requests:
         return []
 
@@ -3773,6 +3837,8 @@ def list_access_requests(
             status=r.status,
             message=r.message,
             created_at=r.created_at,
+            awaiting_admission=(r.status == "approved"),
+            awaiting_payment=(_fee_applies and r.status == "approved"),
         )
         for r in requests
     ]
@@ -3808,7 +3874,26 @@ def approve_access_request(
         .first()
     )
     _welcome = None
-    if not existing:
+    _admitted_now = False
+    _approved_user = None
+
+    # Stage 5A.4c — approval grants eligibility to join, not a
+    # complimentary membership.
+    #
+    # On a paid Collective the approval is recorded and nothing else
+    # happens: no membership row, no welcome. ``req.status`` persists,
+    # and ``collective_membership_eligibility.was_admitted_but_has_not_paid``
+    # reads it, so the approved person can reach checkout on a
+    # Collective that refuses strangers. Welcoming them here would
+    # announce a belonging they have not got yet.
+    #
+    # Inert while ``paid_collective_membership_enabled`` is off, so
+    # free Collectives — and every Collective today — are unchanged.
+    _fee_applies = membership_pricing.free_join_blocked_by_payment(
+        space.pricing_type
+    )
+
+    if not existing and not _fee_applies:
         # Approving an access request admits a new learner, so the plan's
         # member allowance applies. The creator is the caller here, so the
         # refusal names their plan and limit.
@@ -3837,13 +3922,78 @@ def approve_access_request(
             _welcome = _emit_collective_welcome(
                 db, space=space, member=_approved_user, join_source="joined",
             )
+            # Admission happened. The eligibility is spent below,
+            # after ``req.status`` is set — ``consume_eligibility``
+            # looks for an *approved* request, and this row is still
+            # ``pending`` at this point, so consuming here silently
+            # matched nothing.
+            _admitted_now = True
 
     req.status = "approved"
     from datetime import datetime as _dt
     req.updated_at = _dt.utcnow()
+
+    # Spend the eligibility now the request reads ``approved``, and
+    # only where somebody was actually admitted. On a paid Collective
+    # nothing is admitted here, so nothing is spent: the approval has
+    # to stay live for the checkout that follows.
+    if _admitted_now and _approved_user is not None:
+        from app.services import (
+            collective_membership_eligibility as _consume_elig,
+        )
+
+        _consume_elig.consume_eligibility(
+            db, user=_approved_user, space=space, now=_dt.utcnow(),
+        )
+
+    # Stage 5A.4d — tell them, because nothing else will.
+    #
+    # On a paid Collective this approval creates no membership and
+    # sends no welcome, so without this the person who asked to join
+    # is never told they were approved: they wait on a creator who has
+    # already acted. The message names the fee and links to the About
+    # page, where the purchase button is.
+    #
+    # Emitted before the commit and routed after it, which is the rule
+    # this whole family follows — ``_queue_for_routing`` holds the
+    # decision until the transaction that produced the event has
+    # landed, because routing opens its own session and cannot see an
+    # event that is merely flushed.
+    #
+    # ``_fee_applies and not existing``: the same condition that
+    # withheld the membership, so the notice and the withholding cannot
+    # disagree. A re-approval of somebody already in the Collective
+    # emits nothing.
+    if _fee_applies and not existing:
+        _approved_for_payment = (
+            db.query(User).filter(User.id == req.user_id).first()
+        )
+        if _approved_for_payment is not None:
+            from app.services import collective_membership_emit as _cmem_emit
+
+            _cmem_emit.emit_join_approved_awaiting_payment(
+                db, space=space, user=_approved_for_payment,
+                # What makes this approval distinct from the last one.
+                # A creator may now revoke an unused approval, so the
+                # same person can legitimately be approved twice — and
+                # keyed on the pair alone the second would have been
+                # deduped into silence.
+                occasion=f"{req.id}:{req.updated_at.isoformat()}",
+            )
+
     db.commit()
     _schedule_welcome(_welcome, background_tasks)
-    return {"approved": True}
+    if _fee_applies and not existing:
+        from app.services import collective_membership_emit as _cmem_emit
+
+        _cmem_emit.route_pending(db)
+    # ``awaiting_payment`` tells the creator what their approval did:
+    # the person may now join, and will once they have paid. Without it
+    # the response is indistinguishable from an ordinary approval and
+    # the creator would reasonably expect a new member to appear.
+    return {"approved": True, "awaiting_payment": bool(
+        _fee_applies and not existing
+    )}
 
 
 @router.post("/spaces/{slug}/access-requests/{request_id}/decline", status_code=200)
@@ -3862,7 +4012,35 @@ def decline_access_request(
     )
     if not req:
         raise HTTPException(status_code=404, detail="Access request not found.")
-    if req.status != "pending":
+
+    # Stage 5A.4e — an approval that has not been used is revocable.
+    #
+    # Approval stopped being admission in 5A.4c, which left it standing
+    # as durable, unrevocable permission to buy: ``decline`` refused
+    # any non-pending row, and nothing else could withdraw it. A
+    # creator who approved the wrong person had no way back.
+    #
+    # Only while it is **unused**. Somebody who already holds a place
+    # here is a member, and taking a membership away is removal — a
+    # different decision, with its own rules, its own record and its
+    # own notifications. Declining them through this door would revoke
+    # the eligibility and leave the membership behind it untouched,
+    # which is the worst of both.
+    if req.status == "approved":
+        from app.services import collective_membership_eligibility as _elig
+
+        _subject = db.query(User).filter(User.id == req.user_id).first()
+        if _subject is not None and _elig.occupies_a_place(
+            db, user=_subject, space=space,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This person is already a member. Remove them from "
+                    "the collective instead."
+                ),
+            )
+    elif req.status != "pending":
         raise HTTPException(status_code=409, detail=f"Request is already {req.status}.")
 
     req.status = "declined"

@@ -909,6 +909,35 @@ _RESOLUTION_TITLES_BY_KIND: dict[str, str] = {
 }
 
 
+def _expire_outstanding_membership_checkouts(
+    db: Session, space, reason: str,
+) -> None:
+    """Close live membership payment pages for a restricted Collective.
+
+    Wrapped so a Community Care resolution can never fail because
+    Stripe was unreachable: the restriction is the decision of record
+    and closing the pages is cleanup behind it. Anything left open is
+    still refused at fulfilment, which is the boundary that matters.
+    """
+    try:
+        from app.services import (
+            collective_membership_restrictions as _cc_restrictions,
+        )
+
+        _cc_restrictions.expire_outstanding_checkouts(
+            db, space=space, reason=reason,
+        )
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).exception(
+            "community care: could not expire outstanding membership "
+            "checkouts for space=%s after %s — the restriction stands "
+            "and fulfilment still refuses admission",
+            getattr(space, "id", "?"), reason,
+        )
+
+
 def _notify_resolution(
     db: Session,
     *,
@@ -1063,6 +1092,10 @@ def _apply_resolution_outcome(
         space.closed_at = datetime.utcnow()
         space.closure_reason = action.internal_note or action.reason
         space.closed_by_action_id = action.id
+        # Stage 5A.4e — see the freeze branch. A closure is terminal, so
+        # an outstanding payment page here is worse: there is nothing
+        # left to admit anybody to.
+        _expire_outstanding_membership_checkouts(db, space, "a closure")
         recipient_id = space.creator_id
 
     if recipient_id:
@@ -1289,6 +1322,21 @@ def _apply_protective_enforcement(
         space.frozen_until = action.ends_at
         space.freeze_reason = action.internal_note or action.reason
         space.frozen_by_action_id = action.id
+        # Stage 5A.4e — the door is already shut to new membership
+        # checkouts, but a page opened before this moment is still live
+        # at Stripe and could still admit somebody. Close the ones
+        # nothing has been paid for.
+        #
+        # Only those: a Session Stripe reports ``complete`` has been
+        # paid and is not ours to discard, and an unreadable one is
+        # treated as possibly paid. Whether such a payment becomes
+        # access is decided at fulfilment, against the payment's own
+        # instant, so a payment made before this freeze still admits.
+        #
+        # Established members are untouched — only ``pending``
+        # agreements are considered, and nobody's membership is paused
+        # or cancelled here.
+        _expire_outstanding_membership_checkouts(db, space, "a freeze")
     elif kind == "suspension_pending_review":
         assert action.affected_user_id is not None
         user = db.query(User).filter(User.id == action.affected_user_id).first()

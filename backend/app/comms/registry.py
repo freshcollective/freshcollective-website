@@ -285,6 +285,20 @@ _EVENT_DEFINITIONS: tuple[EventDefinition, ...] = (
     # out. Telling them their access had been restored would invent
     # an interruption that never happened.
     EventDefinition("collective.membership.renewal_resumed",        TOPIC_ACCOUNT, PRIORITY_IMMEDIATE),
+    # Stage 5A.4d — approved to join, and the fee is still owed.
+    #
+    # An account notice rather than a purchase: no money has moved yet,
+    # which is the whole subject of the message. It is the answer to a
+    # request this person made, so it belongs to the family that
+    # answers them rather than to the billing receipts.
+    EventDefinition("collective.membership.join_approved_awaiting_payment",
+                    TOPIC_ACCOUNT, PRIORITY_IMMEDIATE),
+    # Stage 5A.4f — bought, and we could not deliver it. Says the
+    # refund is **on its way**, never that it has landed; the
+    # confirmation is ``purchase.refunded``, emitted when Stripe
+    # settles it.
+    EventDefinition("collective.membership.purchase_undeliverable",
+                    TOPIC_ACCOUNT, PRIORITY_IMMEDIATE),
     # A card change is a security-sensitive account event, not a
     # purchase: no money moves, but somebody who did not make the
     # change needs to find out that it happened.
@@ -424,6 +438,14 @@ TRANSACTIONAL_EVENT_TYPES: frozenset[str] = frozenset({
     "collective.membership.reactivated",
     "collective.membership.renewal_resumed",
     "collective.membership.payment_method_updated",
+    # The reply to somebody's own request to join. Silenceable by a
+    # preference, it would strand the person it approves: they asked,
+    # the creator said yes, and the only notice of it never arrives —
+    # so they wait for access that is waiting on them.
+    "collective.membership.join_approved_awaiting_payment",
+    # Somebody's money was taken for something they did not get. A
+    # preference must never be able to silence that.
+    "collective.membership.purchase_undeliverable",
     "collective.membership.voluntary_departure",
     "collective.membership.departure_billing_stopped",
 })

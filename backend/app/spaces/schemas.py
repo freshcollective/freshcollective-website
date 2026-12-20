@@ -812,6 +812,71 @@ class BookingResponse(BaseModel):
     booking_id: str | None = None
 
 
+class JoiningOfferSpace(BaseModel):
+    """The least a person needs to recognise what they are buying."""
+
+    slug: str
+    name: str
+    tagline: str | None = None
+    creator_name: str | None = None
+    timezone: str | None = None
+    #: Whether this Collective has a readable About page for this
+    #: viewer. False for ``visibility='private'``, where the joining
+    #: surface is the only page they can reach — so the client knows
+    #: not to offer a link that would 404.
+    about_readable: bool = False
+
+
+class JoiningOfferTerms(BaseModel):
+    """The offer, never an agreement. Nobody holding one is reading this."""
+
+    pricing_type: str | None = None
+    amount_cents: int | None = None
+    currency: str | None = None
+    is_paid: bool = False
+    one_time: bool = False
+    #: Is payment actually required to join right now? False once the
+    #: creator makes membership free, which is the case that would
+    #: otherwise strand an approved person between the two lists.
+    fee_applies: bool = False
+
+
+class JoiningOffer(BaseModel):
+    """What an invited or approved person may buy, and nothing else.
+
+    An **allowlist**, for the same reason ``PublicCollectiveAbout`` is
+    one: the alternative is relaxing ``get_space`` for people holding
+    eligibility, which would hand them ``about_content``, the guidance
+    bodies, ``home_tiles``, the Pathway list, ``joining_options`` and
+    the member counts — every one of them the inside of a Collective
+    they have not joined. Here a new private field is invisible until
+    somebody writes it in.
+
+    Served **only** to an authenticated caller who holds a pending
+    invitation or an approved access request, checked server-side by
+    ``collective_membership_eligibility.was_admitted_but_has_not_paid``.
+    Everyone else gets 404 — not 403 — matching ``get_space`` and
+    ``require_area``: a refusal must not confirm that a private
+    Collective exists.
+
+    Deliberately **not** in it: anything about other members, any
+    Pathway, Gathering or Conversation, any content body, and any count.
+    Somebody deciding whether to pay needs to know what it is, who runs
+    it and what it costs.
+    """
+
+    space: JoiningOfferSpace
+    terms: JoiningOfferTerms
+    #: ``invitation`` or ``approval`` — which of the viewer's own
+    #: records admits them. Their own record, so naming it discloses
+    #: nothing they do not already hold.
+    eligibility: str
+    #: Asked of the same authority the checkout endpoint asks, so a
+    #: button shown here cannot lead to a door that refuses.
+    can_subscribe: bool = False
+    subscribe_refusal: str | None = None
+
+
 class PublicCollectiveAbout(BaseModel):
     """The public introduction to a Collective whose inside is private.
 

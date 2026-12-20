@@ -343,10 +343,15 @@ class TestAcceptingAnInvitation:
         )
         assert row.status == SpaceMembershipStatus.active
         assert row.source == "invited"
-        # Consumed.
+        # Consumed — and since migration 192 that means **spent**,
+        # not deleted. The row survives as the Collective's record of
+        # who was invited and when they acted on it; ``accepted_at`` is
+        # what makes it unusable a second time.
+        db.refresh(inv)
+        assert inv.accepted_at is not None
         assert db.query(SpaceInvitation).filter(
             SpaceInvitation.id == inv.id,
-        ).first() is None
+        ).first() is not None
 
     def test_accepting_an_invitation_that_carries_a_payment_option(
         self, db, creator_space, make_user,

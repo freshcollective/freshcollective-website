@@ -142,6 +142,28 @@ def create_payout_batch(
               AND pt.payout_model = 'manual'
               AND pt.status IN ('succeeded', 'partially_refunded')
               AND pt.payment_provider = 'stripe'
+              -- Collected, and never delivered.
+              --
+              -- ``fulfilment_status = 'blocked'`` means Stripe took the
+              -- money and Fresh Collective wrote no grants at all — the
+              -- buyer received nothing. Paying a creator for it would
+              -- pay for an undelivered purchase, and the payable query
+              -- did not look at this column.
+              --
+              -- Written as a **query** condition rather than by holding
+              -- the row's ``payout_status``, because most blocks are
+              -- temporary: the data is fixed, Stripe re-delivers, the
+              -- handler sets ``applied``, and the row becomes payable
+              -- again here with nothing to remember to clear. A held
+              -- status would also be unreliable — the generic
+              -- ``checkout.session.completed`` path resets
+              -- ``payout_status`` to 'pending' on every delivery.
+              --
+              -- ``IS DISTINCT FROM`` rather than ``<>``: the column is
+              -- NOT NULL today, so this is defence rather than a fix,
+              -- but ``NULL <> 'blocked'`` is NULL and would silently
+              -- drop a row if that ever changed.
+              AND pt.fulfilment_status IS DISTINCT FROM 'blocked'
               AND (pt.net_creator_amount_cents
                    - pt.refunded_creator_amount_cents) > 0
               AND NOT EXISTS (
@@ -392,6 +414,28 @@ def compute_payable_summary(
               AND pt.payout_model = 'manual'
               AND pt.status IN ('succeeded', 'partially_refunded')
               AND pt.payment_provider = 'stripe'
+              -- Collected, and never delivered.
+              --
+              -- ``fulfilment_status = 'blocked'`` means Stripe took the
+              -- money and Fresh Collective wrote no grants at all — the
+              -- buyer received nothing. Paying a creator for it would
+              -- pay for an undelivered purchase, and the payable query
+              -- did not look at this column.
+              --
+              -- Written as a **query** condition rather than by holding
+              -- the row's ``payout_status``, because most blocks are
+              -- temporary: the data is fixed, Stripe re-delivers, the
+              -- handler sets ``applied``, and the row becomes payable
+              -- again here with nothing to remember to clear. A held
+              -- status would also be unreliable — the generic
+              -- ``checkout.session.completed`` path resets
+              -- ``payout_status`` to 'pending' on every delivery.
+              --
+              -- ``IS DISTINCT FROM`` rather than ``<>``: the column is
+              -- NOT NULL today, so this is defence rather than a fix,
+              -- but ``NULL <> 'blocked'`` is NULL and would silently
+              -- drop a row if that ever changed.
+              AND pt.fulfilment_status IS DISTINCT FROM 'blocked'
               AND (pt.net_creator_amount_cents
                    - pt.refunded_creator_amount_cents) > 0
               AND NOT EXISTS (

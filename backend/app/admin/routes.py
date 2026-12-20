@@ -1557,6 +1557,7 @@ def get_platform_overview(
     from datetime import datetime, timedelta
     from app.admin.schemas import (
         ConnectRecoveryOutstandingOut,
+        MembershipMoneyOut,
         ConnectRoutingReadyCreator,
         MotherWorldHealth,
         MotherWorldMoment,
@@ -1647,6 +1648,25 @@ def get_platform_overview(
         for row in connect_recovery_watch.outstanding_recoveries(db)
     ]
 
+    # Membership money nobody has resolved. Derived on read like the
+    # Connect items above, so an entry clears itself the moment the
+    # refund completes, the billing stops or the membership lands —
+    # which is what makes it safe to surface without a resolve step.
+    from app.services import collective_membership_watch as _money_watch
+
+    membership_money_outstanding = [
+        MembershipMoneyOut(
+            kind=item.kind,
+            agreement_id=item.agreement_id,
+            user_id=item.user_id,
+            space_id=item.space_id,
+            amount_cents=item.amount_cents,
+            currency=item.currency,
+            detail=item.detail,
+        )
+        for item in _money_watch.outstanding_membership_money(db)
+    ]
+
     world_health = MotherWorldHealth(
         platform_ok=True,  # if we're serving this response, the platform is up
         stripe_ok=bool(_s.stripe_enabled),
@@ -1682,6 +1702,7 @@ def get_platform_overview(
         world_health=world_health,
         connect_routing_ready=connect_routing_ready,
         connect_recovery_outstanding=connect_recovery_outstanding,
+        membership_money_outstanding=membership_money_outstanding,
     )
 
 
@@ -3250,7 +3271,12 @@ def _compute_revenue_summary(
     # Pending Payouts — retained third-party creator amount currently
     # payable (payout_status='pending'). Excludes not_applicable
     # (platform-owned or failed rows), paid (already batched), held
-    # and cancelled (require operator review).
+    # and cancelled (require operator review), and — since the
+    # payability safeguard — rows whose fulfilment was blocked.
+    #
+    # The exclusion is here as well as in the batch queries so this
+    # figure cannot promise money a batch will then refuse to include.
+    # A total an operator cannot act on is worse than no total.
     pending_payout = int(
         _mode_filter(
             db.query(func.sum(_retained(
@@ -3260,6 +3286,8 @@ def _compute_revenue_summary(
             .filter(
                 PaymentTransaction.status.in_(money_statuses),
                 PaymentTransaction.payout_status == PayoutStatus.pending,
+                PaymentTransaction.fulfilment_status
+                != PaymentFulfilmentStatus.blocked,
                 PaymentTransaction.transaction_type.in_(
                     [t.value for t in _MEMBER_TXN_TYPES],
                 ),
@@ -3721,6 +3749,10 @@ def get_revenue_by_creator(
             .filter(
                 PaymentTransaction.status == succeeded,
                 PaymentTransaction.payout_status == PayoutStatus.pending,
+                # Collected and never delivered — not payable, and so
+                # not part of a per-creator pending figure either.
+                PaymentTransaction.fulfilment_status
+                != PaymentFulfilmentStatus.blocked,
                 PaymentTransaction.transaction_type.in_([t.value for t in _MEMBER_TXN_TYPES]),
                 PaymentTransaction.creator_user_id.isnot(None),
                 PaymentTransaction.net_creator_amount_cents.isnot(None),

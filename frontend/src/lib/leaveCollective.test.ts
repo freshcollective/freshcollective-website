@@ -453,4 +453,89 @@ describe('leaving a paid Collective states the billing consequences', () => {
     assert.doesNotMatch(text, /cancelled immediately|isn’t refunded|Stripe/)
     assert.match(text, /lose access to this Collective/)
   })
+
+  test('a one-time membership is not described as a subscription', () => {
+    // The 15 December defect. Every clause the recurring branch adds is
+    // false of a one-time membership, and all four were shown to a real
+    // member: Stripe confirming a cancellation, no further payments,
+    // a paid period not refunded, and cancelling renewal instead.
+    const text = departureConsequenceLines(paid({
+      membership_amount_cents: 799,
+      membership_currency: 'AUD',
+      membership_interval: 'one_time',
+    })).join(' ')
+
+    assert.doesNotMatch(text, /Stripe/)
+    assert.doesNotMatch(text, /no further payments/i)
+    assert.doesNotMatch(text, /renewal/i)
+    assert.doesNotMatch(text, /period you’ve already paid for/)
+    assert.doesNotMatch(text, /subscription/i)
+
+    // And what it does say instead.
+    assert.match(text, /membership will end immediately/)
+    assert.match(text, /does not automatically refund/)
+    assert.match(text, /one-time membership payment of A\$7\.99/)
+  })
+
+  test('the one-time branch is chosen by the agreement, not the price', () => {
+    // A creator who has since switched to monthly must not change what
+    // a departing one-time member is told. The interval comes from the
+    // agreement row via ``_paid_membership_terms``, which reads the
+    // live CollectiveMembership rather than the Collective's pricing.
+    const oneTime = departureConsequenceLines(paid({
+      membership_amount_cents: 799, membership_currency: 'AUD',
+      membership_interval: 'one_time',
+    })).join(' ')
+    const monthly = departureConsequenceLines(paid({
+      membership_amount_cents: 799, membership_currency: 'AUD',
+      membership_interval: 'month',
+    })).join(' ')
+    assert.doesNotMatch(oneTime, /no further payments/i)
+    assert.match(monthly, /no further payments/)
+  })
+
+  test('monthly and annual wording is untouched', () => {
+    // Explicitly protected: the brief asked for the recurring
+    // behaviour to be preserved exactly.
+    for (const interval of ['month', 'year']) {
+      const text = departureConsequenceLines(paid({
+        membership_amount_cents: 599, membership_currency: 'AUD',
+        membership_interval: interval,
+      })).join(' ')
+      assert.match(text, /is cancelled immediately/)
+      assert.match(text, /Once Stripe confirms it, no further payments/)
+      assert.match(text, /The period you’ve already paid for isn’t refunded/)
+      assert.match(text, /Cancelling renewal instead/)
+    }
+  })
+
+  test('a paid departure warns that rejoining may cost again', () => {
+    const paidText = departureConsequenceLines(paid({
+      membership_amount_cents: 799, membership_currency: 'AUD',
+      membership_interval: 'one_time',
+    })).join(' ')
+    assert.match(paidText, /If a membership fee applies when you rejoin/)
+
+    // A free Collective charges nothing, so the sentence would be
+    // noise — and implying a fee where there is none is its own error.
+    const freeText = departureConsequenceLines(paid({
+      membership_amount_cents: null, membership_currency: null,
+      membership_interval: null,
+    })).join(' ')
+    assert.doesNotMatch(freeText, /membership fee applies/)
+    assert.match(freeText, /rejoin this Collective later/)
+  })
+
+  test('what was bought separately is still described as kept', () => {
+    // The brief asked that access-loss wording account for separately
+    // purchased content. It does, and it must keep doing so on the
+    // one-time path too.
+    const text = departureConsequenceLines(paid({
+      membership_amount_cents: 799, membership_currency: 'AUD',
+      membership_interval: 'one_time',
+      purchased_pathways: 2, offerings_retained: 3,
+    })).join(' ')
+    assert.match(text, /2 Pathways you bought outright will stay available/)
+    assert.match(text, /3 Offerings you’ve acquired will stay in Your Collection/)
+  })
 })

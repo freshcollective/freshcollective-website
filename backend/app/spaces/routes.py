@@ -70,6 +70,9 @@ from app.services import membership_grant
 from app.spaces import retained_reservations
 from app.spaces import area_policies
 from app.spaces.schemas import (
+    JoiningOffer,
+    JoiningOfferSpace,
+    JoiningOfferTerms,
     PublicCollectiveAbout,
     SitemapCollective,
     AccessRequestOut,
@@ -1915,6 +1918,139 @@ def my_membership_state(
     return _cmem_view.membership_state(db, user=current_user, space=space)
 
 
+@router.get(
+    "/{slug}/joining-offer",
+    response_model=JoiningOffer,
+    status_code=200,
+)
+def my_joining_offer(
+    slug: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_verified_current_user),
+) -> JoiningOffer:
+    """What an invited or approved person may buy here — and no more.
+
+    Stage 5A.4e. The gap this fills: a Collective with
+    ``visibility='private'`` answers 404 from ``get_space`` to anybody
+    without an active membership, and the public About fallback is
+    allowlisted to World Builders alone. So an invited or approved
+    person on a private **paid** Collective had nowhere to pay — the
+    402 from ``accept_invite`` and the approval notification both
+    pointed at an About page that does not render for them.
+
+    The private boundary is **not** relaxed to fix it. This is a
+    separate, deliberately thin payload: what the Collective is, who
+    runs it, what it costs. No ``about_content``, no guidance bodies,
+    no ``home_tiles``, no Pathways, no Gatherings, no Conversations, no
+    member data and no counts. See :class:`JoiningOffer`.
+
+    **Eligibility is checked here, server-side**, and not inferred from
+    anything the client sends. Holding a pending invitation for your
+    email address or an approved access request is the only way in;
+    everything else is a 404, which is also the answer for a slug that
+    does not exist, so the endpoint cannot be used to discover that a
+    private Collective is there.
+
+    An **active member** is deliberately *not* served: they have the
+    Collective itself, and ``/membership/state`` is where their own
+    agreement lives. This is for people who are not in yet.
+    """
+    space = _get_space_by_slug_or_404(slug, db)
+
+    from app.services import collective_membership_eligibility as _elig
+
+    # Which of their own records admits them. Asked in the same order
+    # ``was_admitted_but_has_not_paid`` asks it, so the two cannot
+    # disagree about whether somebody qualifies.
+    from app.models.platform import SpaceAccessRequest as _Req
+    from app.models.platform import SpaceInvitation as _Inv
+
+    invited = (
+        db.query(_Inv.id)
+        .filter(
+            _Inv.space_id == space.id,
+            func.lower(_Inv.email) == (current_user.email or "").lower(),
+        )
+        .first()
+    )
+    if invited is not None:
+        eligibility = "invitation"
+    else:
+        approved = (
+            db.query(_Req.id)
+            .filter(
+                _Req.space_id == space.id,
+                _Req.user_id == current_user.id,
+                _Req.status == "approved",
+            )
+            .first()
+        )
+        eligibility = "approval" if approved is not None else ""
+
+    if not eligibility:
+        # 404, not 403. A refusal must not confirm the Collective
+        # exists to somebody who may not see it.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Space not found.",
+        )
+
+    # Somebody who already holds a place here does not need a joining
+    # offer — they have the Collective itself, and ``/membership/state``
+    # is where their own agreement lives. Serving this to them would be
+    # offering a stranger's door to a member, and it can happen: a
+    # pending invitation survives on a paid Collective by design, so an
+    # invited person who was then added by hand would still match the
+    # eligibility lookup above.
+    if _elig.occupies_a_place(db, user=current_user, space=space):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Space not found.",
+        )
+
+    refusal = _elig.refusal_for(db, user=current_user, space=space)
+    _creator = (
+        db.query(User).filter(User.id == space.creator_id).first()
+        if space.creator_id else None
+    )
+    _creator_name = None
+    if _creator is not None:
+        from app.services.member_identity import display_name as _display_name
+
+        _creator_name = (_display_name(_creator) or "").strip() or None
+
+    _fee_applies = _membership_pricing.free_join_blocked_by_payment(
+        space.pricing_type
+    )
+    _one_time = (space.pricing_type or "") == "paid_one_time"
+
+    return JoiningOffer(
+        space=JoiningOfferSpace(
+            slug=space.slug,
+            name=space.name or "",
+            tagline=space.tagline,
+            creator_name=_creator_name,
+            timezone=getattr(space, "timezone", None) or "",
+            # False for a private Collective, so the client does not
+            # offer a link to a page that would 404 for this viewer.
+            about_readable=not area_policies.requires_relationship_to_read(
+                space
+            ),
+        ),
+        terms=JoiningOfferTerms(
+            pricing_type=space.pricing_type,
+            amount_cents=space.pricing_amount_cents,
+            currency=space.pricing_currency,
+            is_paid=_membership_pricing.is_paid_membership(
+                space.pricing_type
+            ),
+            one_time=_one_time,
+            fee_applies=_fee_applies,
+        ),
+        eligibility=eligibility,
+        can_subscribe=refusal is None,
+        subscribe_refusal=None if refusal is None else refusal.code,
+    )
+
+
 @router.post("/{slug}/membership/cancel", status_code=200)
 def cancel_membership_renewal(
     slug: str,
@@ -2084,8 +2220,39 @@ def join_space(
         )
 
     if not space.is_public:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                            detail="This collective is private. Request access instead.")
+        # Stage 5A.4e — eligibility is a way in, and this is the door it
+        # opens once no fee stands in the way.
+        #
+        # The case that needed it: a Collective charges, somebody is
+        # approved, and before they pay the creator makes membership
+        # free. Their approval is still good, but nothing could act on
+        # it — ``approve_access_request`` refuses a non-pending request
+        # with a 409, and this endpoint refused every private
+        # Collective, so they sat approved, unadmitted and invisible:
+        # in neither the request list nor the member list.
+        #
+        # Narrow on purpose. It admits only somebody who already holds
+        # a pending invitation or an approved request — the same
+        # ``was_admitted_but_has_not_paid`` the checkout door reads —
+        # and only while **no fee applies**. A paid Collective still
+        # refuses here, so this can never become a way to join one
+        # without paying; that door is the membership checkout and it
+        # charges.
+        #
+        # Everything below this point still applies to them: the
+        # Community Care checks, the plan's member allowance, the
+        # auto-grant refusal and ``join_policy``.
+        _eligible_without_fee = (
+            not _membership_pricing.free_join_blocked_by_payment(
+                space.pricing_type
+            )
+            and _cmem_eligibility.was_admitted_but_has_not_paid(
+                db, user=current_user, space=space,
+            )
+        )
+        if not _eligible_without_fee:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail="This collective is private. Request access instead.")
 
     # Purchase-required Collectives have no free door. Enforced here
     # rather than by hiding the button: the endpoint is the boundary,
@@ -2208,6 +2375,14 @@ def join_space(
     _welcome = _emit_collective_welcome(
         db, space=space, member=current_user, join_source="joined",
     )
+    # Admission, so any eligibility behind it is spent. Usually there
+    # is none — an open Collective admits anybody and nothing is
+    # consumed — but a private one reached through this door was
+    # admitted by an invitation or an approval, and that authorised
+    # this one admission rather than a standing right to return.
+    _cmem_eligibility.consume_eligibility(
+        db, user=current_user, space=space, now=datetime.utcnow(),
+    )
     db.commit()
     _schedule_welcome(_welcome, background_tasks)
     return {"joined": True, "already_member": False}
@@ -2263,8 +2438,44 @@ def request_access(
     if existing_request:
         if existing_request.status == "pending":
             return {"requested": True, "already_pending": True}
-        # Allow re-requesting if previously declined
+        # Stage 5A.4d — an approval must not be undone by the approved
+        # person asking again.
+        #
+        # This branch used to reset *any* non-pending row to
+        # ``pending``, which was right while approval immediately
+        # created a membership: an approved person was a member, the
+        # ``existing_member`` check above caught them, and the only row
+        # that could reach here was a declined one.
+        #
+        # On a paid Collective there is no membership row until the fee
+        # is paid, so an approved-but-unpaid person reaches this line —
+        # and resetting their row would delete the very eligibility
+        # ``was_admitted_but_has_not_paid`` reads to let them check out.
+        # They would be sent back to the queue by trying to join, with
+        # no way to tell they had undone their own approval.
+        #
+        # Their approval stands and the answer names what is actually
+        # outstanding, so the caller can route them to checkout rather
+        # than lodge a second request.
+        if (
+            existing_request.status == "approved"
+            and existing_request.admitted_at is None
+        ):
+            return {
+                "requested": False,
+                "already_pending": False,
+                "already_approved": True,
+                "awaiting_payment": _membership_pricing
+                .free_join_blocked_by_payment(space.pricing_type),
+            }
+        # Allow re-requesting if previously declined — or if a
+        # previous approval has already been **spent** on an admission
+        # they have since left. That approval authorised one admission
+        # and it has had it; asking again is how they come back, and
+        # treating a spent approval as one still standing would leave
+        # them unable to either join or ask.
         existing_request.status = "pending"
+        existing_request.admitted_at = None
         existing_request.updated_at = datetime.utcnow()
         db.commit()
         return {"requested": True, "already_pending": False}
@@ -2294,7 +2505,14 @@ def get_invite_by_token(
     """Look up an invite by token — public endpoint (no auth required)."""
     invite = (
         db.query(SpaceInvitation)
-        .filter(SpaceInvitation.token == token)
+        .filter(
+            SpaceInvitation.token == token,
+            # Spent invitations are kept as history and must not work a
+            # second time. Deletion used to make that automatic; now the
+            # filter does, and the message is unchanged because "already
+            # used" is exactly what it was always saying.
+            SpaceInvitation.accepted_at.is_(None),
+        )
         .first()
     )
     if not invite:
@@ -2341,7 +2559,14 @@ def accept_invite(
     """
     invite = (
         db.query(SpaceInvitation)
-        .filter(SpaceInvitation.token == token)
+        .filter(
+            SpaceInvitation.token == token,
+            # Spent invitations are kept as history and must not work a
+            # second time. Deletion used to make that automatic; now the
+            # filter does, and the message is unchanged because "already
+            # used" is exactly what it was always saying.
+            SpaceInvitation.accepted_at.is_(None),
+        )
         .first()
     )
     if not invite:
@@ -2398,6 +2623,45 @@ def accept_invite(
             existing.role = role_value
     if not existing:
         role_value = invite.role.value if hasattr(invite.role, "value") else str(invite.role)
+
+        # Stage 5A.4c — an invitation grants eligibility to join, not a
+        # complimentary membership.
+        #
+        # On a paid Collective the invitee still owes the fee, so this
+        # door stops here: no membership row, no welcome, and — the part
+        # that matters — **the invitation is not consumed**. It is the
+        # durable record of the creator's decision, and
+        # ``collective_membership_eligibility.was_admitted_but_has_not_paid``
+        # reads it to let this person reach checkout on a Collective
+        # that would otherwise refuse a stranger. Deleting it here would
+        # delete the very eligibility the buyer is about to need.
+        #
+        # Learners only. A creator or moderator being invited is a
+        # caretaker, not a paying member, and their admission is
+        # unchanged.
+        #
+        # ``free_join_blocked_by_payment`` is false while
+        # ``paid_collective_membership_enabled`` is off, so a free
+        # Collective — and every Collective today — is untouched.
+        if (
+            role_value == SpaceRole.learner.value
+            and _membership_pricing.free_join_blocked_by_payment(
+                space.pricing_type
+            )
+        ):
+            db.commit()       # keep the invitation; nothing else changed
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail={
+                    "code": "membership_payment_required",
+                    "message": (
+                        "You're invited to this collective. Membership "
+                        "here is paid, so the last step is checkout."
+                    ),
+                    "space_slug": space.slug,
+                },
+            )
+
         # An invitation does not exempt the Collective from its plan's
         # member allowance — otherwise the cap could be bypassed simply
         # by inviting past it. Caretaker roles (creator / moderator) are
@@ -2426,8 +2690,18 @@ def accept_invite(
             db, space=space, member=current_user, join_source="invited",
         )
 
-    # Delete the invite — consumed
-    db.delete(invite)
+    # Spent, not deleted. Deletion consumed the invitation and
+    # destroyed the record of it in one stroke; the row now survives as
+    # the Collective's history of who was invited and when they acted
+    # on it, and ``accepted_at`` is what makes it unusable again.
+    #
+    # ``consume_eligibility`` rather than a bare assignment, because
+    # somebody may hold an approved access request as well and being
+    # admitted once must spend both. It is idempotent, so a row already
+    # carrying a timestamp keeps the one it has.
+    _cmem_eligibility.consume_eligibility(
+        db, user=current_user, space=space, now=datetime.utcnow(),
+    )
     db.commit()
     _schedule_welcome(_welcome, background_tasks)
     return {"accepted": True, "space_slug": space.slug}

@@ -9,7 +9,7 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 // @ts-expect-error - Node-native import
-import { connectRoutingItems } from './adminAttention.ts'
+import { connectRoutingItems, membershipMoneyItems } from './adminAttention.ts'
 
 describe('connectRoutingItems', () => {
   test('a ready creator gets a line naming them, linking to their page', () => {
@@ -147,5 +147,63 @@ describe('connectRecoveryItems', () => {
       owed({ creator_user_id: 'usr_2', creator_name: 'Grace' }),
     ])
     assert.equal(items.length, 3)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Stage 5A.4f — membership money that has not landed
+// ---------------------------------------------------------------------------
+
+describe('membershipMoneyItems', () => {
+  // Money here is rendered by this module's own ``formatMoney`` —
+  // ``Intl`` at ``en-AU``, so AUD reads as a bare "$29.00" rather than
+  // the "A$29" the membership surfaces use. That is the known
+  // formatter split, deliberately not widened here: these lines sit
+  // beside the Connect ones and must read like them.
+  test('an unfinished refund says so, and reads as critical', () => {
+    const items = membershipMoneyItems([{
+      kind: 'refund', agreement_id: null, user_id: 'u1', space_id: 's1',
+      amount_cents: 2900, currency: 'AUD',
+      detail: 'refund failed since 20 Dec',
+    }])
+    assert.equal(items.length, 1)
+    assert.match(items[0].label, /A refund of \$29\.00 has not completed/)
+    assert.equal(items[0].severity, 'critical')
+  })
+
+  test('billing still running is named as still running', () => {
+    // The one an operator must act on fastest: a card is being charged
+    // for something nobody received.
+    const items = membershipMoneyItems([{
+      kind: 'billing', agreement_id: 'cm1', user_id: 'u1', space_id: 's1',
+      amount_cents: 2900, currency: 'AUD',
+      detail: 'still billable at Stripe with no membership granted',
+    }])
+    assert.match(items[0].label, /still being billed with no membership/)
+  })
+
+  test('a paid-but-unfulfilled membership is named plainly', () => {
+    const items = membershipMoneyItems([{
+      kind: 'unfulfilled', agreement_id: 'cm1', user_id: 'u1',
+      space_id: 's1', amount_cents: 799, currency: 'AUD',
+      detail: 'paid, and not a member',
+    }])
+    assert.match(items[0].label, /\$7\.99 was paid and did not become/)
+  })
+
+  test('nothing outstanding produces no lines', () => {
+    assert.deepEqual(membershipMoneyItems([]), [])
+    assert.deepEqual(membershipMoneyItems(undefined), [])
+  })
+
+  test('one line per item, never a count', () => {
+    // A line saying "3 need attention" sends an admin looking for which.
+    const items = membershipMoneyItems([
+      { kind: 'refund', agreement_id: null, user_id: 'a', space_id: 's',
+        amount_cents: 100, currency: 'AUD', detail: 'x' },
+      { kind: 'billing', agreement_id: 'b', user_id: 'b', space_id: 's',
+        amount_cents: 200, currency: 'AUD', detail: 'y' },
+    ])
+    assert.equal(items.length, 2)
   })
 })

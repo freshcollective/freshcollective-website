@@ -163,6 +163,14 @@ AUDITED: dict[str, str] = {
     "collective.membership.payment_method_updated":  LOCKED,
     "collective.membership.voluntary_departure":     LOCKED,
     "collective.membership.departure_billing_stopped": LOCKED,
+    # Stage 5A.4d. Locked for the same reason as the rest: it is the
+    # answer to a request this person made, and a preference that
+    # silenced it would leave somebody approved and never told —
+    # waiting on a creator who has already said yes.
+    "collective.membership.join_approved_awaiting_payment": LOCKED,
+    # Stage 5A.4f. Money was taken for something not delivered; a
+    # preference that silenced this would hide a refund in flight.
+    "collective.membership.purchase_undeliverable": LOCKED,
 
     # ── Creator plan billing ─────────────────────────────────────────
     "creator.plan_activated":                        LOCKED,
@@ -583,6 +591,8 @@ CONTENT_CLASSIFICATION: dict[str, str] = {
     "collective.membership.payment_method_updated": "system",
     "collective.membership.voluntary_departure":   "system",
     "collective.membership.departure_billing_stopped": "system",
+    "collective.membership.join_approved_awaiting_payment": "system",
+    "collective.membership.purchase_undeliverable": "system",
     "creator.subscription.cancellation_scheduled": "system",
     "creator.subscription.cancelled":              "system",
     "creator.subscription.payment_failed":         "system",
@@ -670,6 +680,8 @@ ACCOUNT_LOCKED_EMAILS = [
     "collective.membership.payment_method_updated",
     "collective.membership.voluntary_departure",
     "collective.membership.departure_billing_stopped",
+    "collective.membership.join_approved_awaiting_payment",
+    "collective.membership.purchase_undeliverable",
 ]
 
 WELCOME = "account.welcome_after_signup"
@@ -751,14 +763,22 @@ class TestAccountCategoryIsUnlocked:
         }
 
     def test_every_lock_survives(self):
-        """Twenty-nine since the paid Collective membership family
-        joined: two receipts on ``purchases`` and five billing-state
-        notices on ``account`` — plus ``payment_method_updated``, a
+        """Thirty since the paid Collective membership family joined:
+        two receipts on ``purchases`` and five billing-state notices on
+        ``account`` — plus ``payment_method_updated``, a
         security-sensitive account change. The fifth state notice is
         ``renewal_resumed``, added in 5A.4b so a member who turns
-        renewal back on is told it worked. The count is written out so
-        a lock cannot be added or lost without this test being read."""
-        assert len(TRANSACTIONAL_EVENT_TYPES) == 29
+        renewal back on is told it worked. The thirtieth is 5A.4d's
+        ``join_approved_awaiting_payment``: the only one addressed to
+        somebody who is not a member and holds no agreement, locked
+        because it is the reply to their own request to join. The count
+        is written out so a lock cannot be added or lost without this
+        test being read.
+
+        The thirty-first is 5A.4f's ``purchase_undeliverable``, which
+        says a refund is **on its way** — distinct from
+        ``purchase.refunded``, which says it has landed."""
+        assert len(TRANSACTIONAL_EVENT_TYPES) == 31
         assert set(TRANSACTIONAL_EVENT_TYPES) == set(LOCKED_EVENTS)
 
     @pytest.mark.parametrize("event_type", ACCOUNT_LOCKED_EMAILS)

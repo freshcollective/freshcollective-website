@@ -170,12 +170,30 @@ class TestJoiningThroughTheRealEndpoint:
     def test_the_payment_check_runs_after_the_policy_check(self):
         """Order matters: the policy's 403 is about who may ask and the
         payment 402 is about what it costs. A Collective can require
-        both, and neither may shadow the other."""
+        both, and neither may shadow the other.
+
+        Asserted against the **refusals**, not against the first
+        mention of each helper. That proxy held while the pricing
+        question was asked once, and broke in 5A.4e when it began being
+        asked twice for two different reasons: once early, to let an
+        invited or approved person through the private-visibility gate
+        *because* no fee applies, and once here to refuse a join that
+        owes one. The first of those raises nothing and admits
+        somebody; reading it as "the payment check" inverted the test's
+        own meaning.
+
+        So the check is the distance between the two ``raise`` sites the
+        invariant is actually about.
+        """
         import inspect
         from app.spaces.routes import join_space
         src = inspect.getsource(join_space)
+        assert src.index("REASON_PURCHASE_REQUIRED") < src.index(
+            "REASON_MEMBERSHIP_PAYMENT_REQUIRED"
+        )
+        # And the policy helper is still what decides the earlier one.
         assert src.index("allows_free_join") < src.index(
-            "free_join_blocked_by_payment"
+            "REASON_PURCHASE_REQUIRED"
         )
 
     def test_nothing_here_rewrites_the_join_policy(self):

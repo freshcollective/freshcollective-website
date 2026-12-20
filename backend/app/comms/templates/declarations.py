@@ -960,6 +960,20 @@ _system(
     "States a billing and access state.",
 )
 _system(
+    "collective.membership.purchase_undeliverable.email_transactional",
+    "collective.membership.purchase_undeliverable",
+    "Collective membership could not be completed",
+    "Somebody whose membership purchase could not be delivered",
+    "States that the membership failed and a refund is on its way.",
+)
+_system(
+    "collective.membership.join_approved_awaiting_payment.email_transactional",
+    "collective.membership.join_approved_awaiting_payment",
+    "Collective join approved, payment outstanding",
+    "Somebody approved to join a paid collective who has not paid yet",
+    "States that the approval stands and that the fee is still due.",
+)
+_system(
     "collective.membership.voluntary_departure.email_transactional",
     "collective.membership.voluntary_departure",
     "Left a collective",

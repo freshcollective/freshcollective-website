@@ -19,6 +19,7 @@ Run with::
 from __future__ import annotations
 
 import uuid
+from unittest.mock import patch
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -376,6 +377,9 @@ class TestOneTimeIsNotASubscription:
             status=CollectiveMembershipStatus.pending.value,
             interval="one_time", amount_cents=19_900,
             stripe_subscription_id=None, current_period_end=None,
+            # Bought before any departure in these tests, which is the
+            # only ordering a real agreement can have.
+            created_at=NOW - timedelta(days=1),
         )
         h.handle_one_time_completed(
             _paid_one_time_session(row.id), db, event_id="evt_1",
@@ -575,6 +579,8 @@ class TestOneTimeIsNotASubscription:
         agreement = _agreement(
             db, space, member, interval="one_time",
             stripe_subscription_id=None, current_period_end=None,
+            # Before the departure, as any real agreement is.
+            created_at=NOW - timedelta(days=1),
         )
         # The member leaves.
         row.status = SpaceMembershipStatus.removed
@@ -783,7 +789,9 @@ class TestRefundsReachMembershipPayments:
         """
         from app.models.payment import PaymentTransactionType as T
         membership = _join(db, space, member)
-        agreement = _agreement(db, space, member)
+        agreement = _agreement(
+            db, space, member, created_at=NOW - timedelta(days=1),
+        )
         txn = _txn(
             db, space, member, ttype=T.member_collective_subscription,
         )
@@ -803,7 +811,9 @@ class TestRefundsReachMembershipPayments:
         not inside the refund itself."""
         from app.services import collective_membership_reconcile as reconcile
         membership = _join(db, space, member)
-        agreement = _agreement(db, space, member)
+        agreement = _agreement(
+            db, space, member, created_at=NOW - timedelta(days=1),
+        )
         membership.status = SpaceMembershipStatus.removed
         membership.removal_kind = "creator"
         membership.removed_at = NOW
@@ -908,6 +918,7 @@ class TestOneTimeMembershipSurvivesARepricing:
             status=CollectiveMembershipStatus.pending.value,
             interval="one_time", amount_cents=19_900,
             stripe_subscription_id=None, current_period_end=None,
+            created_at=NOW - timedelta(days=1),
         )
         h.handle_one_time_completed(
             _paid_one_time_session(row.id), db, event_id="evt_once",
@@ -1019,3 +1030,536 @@ class TestOneTimeMembershipSurvivesARepricing:
             PaymentTransaction.space_id == space.id,
             PaymentTransaction.payer_user_id == member.id,
         ).count() == 1
+
+
+# ---------------------------------------------------------------------------
+# §5A.4c — agreement-level isolation across a departure and a rejoin
+# ---------------------------------------------------------------------------
+
+
+def _run_departure_sweep(db):
+    """One sweep, with Stripe stubbed.
+
+    ``cancel_subscription_now`` calls Stripe before touching the row —
+    provider first, deliberately — and the suite blocks Stripe at the
+    SDK boundary, so every test that expects a cancellation has to stub
+    it. Returns the report.
+    """
+    from app.services import collective_membership_reconcile as reconcile
+    report = reconcile.ReconcileReport()
+    with patch("stripe.Subscription.delete"):
+        reconcile._sweep_billing_after_departure(
+            db, now=datetime.utcnow(), report=report,
+        )
+    return report
+
+
+class TestAnEndedAgreementCannotReachTheNextOne:
+    """The sequence production testing walked on 15 December, in order:
+    buy recurring, leave, the creator changes the arrangement, buy
+    again, then a delayed reconciliation event for the old agreement
+    arrives.
+
+    ``_sweep_billing_after_departure`` found live agreements by
+    ``(user, space, cancellable status)`` while the ``SpaceMembership``
+    was ``removed``, and assumed any it found must be the one the member
+    left. A paid rejoin inserts a ``pending`` agreement and only
+    activates it when the webhook lands, so during that window the
+    *only* live agreement is the new one — and the cleanup for the
+    membership the member left would cancel the subscription they had
+    just bought.
+
+    ``uq_collective_memberships_live`` keeps one live agreement per
+    member per Collective, so this is not two rows competing; it is one
+    row being mistaken for another. The visible half was a "payments
+    have stopped" notice arriving minutes after a new purchase, which is
+    how it was found.
+    """
+
+    def _departed(self, db, space, member, *, when):
+        row = _join(db, space, member)
+        row.status = SpaceMembershipStatus.removed
+        row.removal_kind = "voluntary"
+        row.removed_at = when
+        db.flush()
+        return row
+
+    def test_a_rejoin_pending_agreement_survives_the_sweep(
+        self, db, space, member,
+    ):
+        from app.services import collective_membership_reconcile as reconcile
+        left_at = NOW
+        self._departed(db, space, member, when=left_at)
+        # The agreement they left is already cancelled — that is what a
+        # successful departure does. The only live row is the rejoin.
+        _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.cancelled.value,
+            created_at=left_at - timedelta(minutes=30),
+        )
+        new = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.pending.value,
+            stripe_subscription_id="sub_the_new_one",
+            created_at=left_at + timedelta(minutes=12),
+        )
+
+        report = _run_departure_sweep(db)
+
+        db.refresh(new)
+        assert new.status == CollectiveMembershipStatus.pending.value, (
+            "the sweep cancelled the agreement the member just bought"
+        )
+        assert new.cancelled_at is None
+        assert report.billing_after_departure == 0
+
+    def test_it_holds_when_the_arrangement_changed_in_between(
+        self, db, space, member,
+    ):
+        """Step 3 of the sequence: the old agreement was monthly, the new
+        one is one-time, and the Collective now prices one-time."""
+        from app.services import collective_membership_reconcile as reconcile
+        left_at = NOW
+        self._departed(db, space, member, when=left_at)
+        _agreement(
+            db, space, member, interval="month",
+            status=CollectiveMembershipStatus.cancelled.value,
+            created_at=left_at - timedelta(days=40),
+        )
+        new = _agreement(
+            db, space, member, interval="one_time",
+            status=CollectiveMembershipStatus.pending.value,
+            stripe_subscription_id=None, current_period_end=None,
+            created_at=left_at + timedelta(minutes=12),
+        )
+        report = _run_departure_sweep(db)
+        db.refresh(new)
+        assert new.status == CollectiveMembershipStatus.pending.value
+
+    def test_a_scheduled_cancellation_is_still_swept_beside_a_rejoin(
+        self, db, space, member,
+    ):
+        """``cancel_scheduled`` is outside ``LIVE_STATUSES``, so the
+        index lets it sit beside a new ``pending`` row. The old one must
+        still be cleaned up and the new one must still survive — the
+        boundary is when the agreement was created, not how many there
+        are."""
+        from app.services import collective_membership_reconcile as reconcile
+        left_at = NOW
+        self._departed(db, space, member, when=left_at)
+        old = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.cancel_scheduled.value,
+            created_at=left_at - timedelta(minutes=30),
+        )
+        new = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.pending.value,
+            stripe_subscription_id="sub_the_new_one",
+            created_at=left_at + timedelta(minutes=12),
+        )
+        report = _run_departure_sweep(db)
+        db.refresh(old); db.refresh(new)
+        assert old.status == CollectiveMembershipStatus.cancelled.value
+        assert new.status == CollectiveMembershipStatus.pending.value
+
+    def test_the_sweep_still_stops_billing_that_outlived_a_departure(
+        self, db, space, member,
+    ):
+        """The guard must not disarm the sweep. Without a rejoin, a live
+        agreement behind a departure is exactly what it exists for."""
+        from app.services import collective_membership_reconcile as reconcile
+        left_at = NOW
+        self._departed(db, space, member, when=left_at)
+        old = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.active.value,
+            created_at=left_at - timedelta(minutes=5),
+        )
+        report = _run_departure_sweep(db)
+        db.refresh(old)
+        assert old.status == CollectiveMembershipStatus.cancelled.value
+        assert report.billing_after_departure == 1
+
+    def test_a_legacy_row_without_removed_at_is_not_stranded(
+        self, db, space, member,
+    ):
+        """``removed_at`` postdates migration 166. Letting those through
+        is deliberate: the alternative leaves a departed member being
+        billed, which is the worse of the two failures."""
+        from app.services import collective_membership_reconcile as reconcile
+        row = _join(db, space, member)
+        row.status = SpaceMembershipStatus.removed
+        row.removed_at = None
+        db.flush()
+        old = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.active.value,
+        )
+        report = _run_departure_sweep(db)
+        db.refresh(old)
+        assert old.status == CollectiveMembershipStatus.cancelled.value
+
+    def test_the_null_fallback_cannot_admit_a_newer_agreement(
+        self, db, space, member,
+    ):
+        """The question the brief asked directly.
+
+        With ``removed_at`` null the timestamp rail cannot apply, so the
+        status rail has to carry it alone: a rejoin's agreement is
+        ``pending``, and ``_SWEEPABLE_AFTER_DEPARTURE`` excludes that.
+        """
+        from app.services import collective_membership_reconcile as reconcile
+        row = _join(db, space, member)
+        row.status = SpaceMembershipStatus.removed
+        row.removal_kind = "voluntary"
+        row.removed_at = None          # legacy, pre-migration-166
+        db.flush()
+        new = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.pending.value,
+            stripe_subscription_id="sub_brand_new",
+        )
+        report = _run_departure_sweep(db)
+        db.refresh(new)
+        assert new.status == CollectiveMembershipStatus.pending.value
+        assert new.cancelled_at is None
+        assert report.billing_after_departure == 0
+        assert "pending" not in reconcile._SWEEPABLE_AFTER_DEPARTURE
+
+    def test_created_at_exactly_equal_to_removed_at(
+        self, db, space, member,
+    ):
+        """Boundary. An agreement stamped at the same instant as the
+        departure reads as pre-existing, which is right for a real
+        agreement — and the status rail still protects a rejoin, so the
+        tie cannot be exploited."""
+        from app.services import collective_membership_reconcile as reconcile
+        left_at = NOW
+        self._departed(db, space, member, when=left_at)
+        same = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.active.value,
+            created_at=left_at,
+        )
+        report = _run_departure_sweep(db)
+        db.refresh(same)
+        assert same.status == CollectiveMembershipStatus.cancelled.value
+        assert report.billing_after_departure == 1
+
+    def test_one_microsecond_after_the_departure_is_not_swept(
+        self, db, space, member,
+    ):
+        from app.services import collective_membership_reconcile as reconcile
+        left_at = NOW
+        self._departed(db, space, member, when=left_at)
+        after = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.active.value,
+            created_at=left_at + timedelta(microseconds=1),
+        )
+        _run_departure_sweep(db)
+        db.refresh(after)
+        assert after.status == CollectiveMembershipStatus.active.value
+
+    def test_rejoining_the_same_recurring_arrangement(
+        self, db, space, member,
+    ):
+        """Monthly out, monthly back in — the agreement ids differ and
+        that is all that distinguishes them."""
+        left_at = NOW
+        self._departed(db, space, member, when=left_at)
+        old = _agreement(
+            db, space, member, interval="month",
+            status=CollectiveMembershipStatus.cancelled.value,
+            created_at=left_at - timedelta(days=60),
+            stripe_subscription_id="sub_old",
+        )
+        new = _agreement(
+            db, space, member, interval="month",
+            status=CollectiveMembershipStatus.pending.value,
+            created_at=left_at + timedelta(minutes=1),
+            stripe_subscription_id="sub_new",
+        )
+        _run_departure_sweep(db)
+        db.refresh(old); db.refresh(new)
+        assert old.stripe_subscription_id == "sub_old"
+        assert new.stripe_subscription_id == "sub_new"
+        assert new.status == CollectiveMembershipStatus.pending.value
+
+    def test_the_database_refuses_an_active_agreement_beside_a_rejoin(
+        self, db, space, member,
+    ):
+        """The strongest rail, and it is not ours.
+
+        ``uq_collective_memberships_live`` is unique on
+        ``(user_id, space_id)`` over ``LIVE_STATUSES``
+        (pending/active/past_due), so an ``active`` agreement that
+        outlived a departure **cannot** coexist with a rejoin's
+        ``pending`` one. The worst overlap is refused by the database
+        before any sweep runs.
+        """
+        import sqlalchemy.exc
+        left_at = NOW
+        self._departed(db, space, member, when=left_at)
+        _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.active.value,
+            created_at=left_at - timedelta(minutes=5),
+            stripe_subscription_id="sub_stuck",
+        )
+        with pytest.raises(sqlalchemy.exc.IntegrityError):
+            _agreement(
+                db, space, member,
+                status=CollectiveMembershipStatus.pending.value,
+                created_at=left_at + timedelta(minutes=20),
+                stripe_subscription_id="sub_rejoined",
+            )
+
+    def test_a_genuinely_failed_cancellation_retried_after_a_rejoin(
+        self, db, space, member,
+    ):
+        """The case the brief singled out, in the only shape the index
+        permits: the stuck agreement is ``cancel_scheduled``, which sits
+        outside ``LIVE_STATUSES`` and so may coexist with a rejoin. The
+        retry must reach the old agreement and only the old one."""
+        left_at = NOW
+        membership = self._departed(db, space, member, when=left_at)
+        membership.payment_action_required = True
+        db.flush()
+        stuck = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.cancel_scheduled.value,
+            created_at=left_at - timedelta(minutes=5),
+            stripe_subscription_id="sub_stuck",
+        )
+        rejoined = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.pending.value,
+            created_at=left_at + timedelta(minutes=20),
+            stripe_subscription_id="sub_rejoined",
+        )
+        report = _run_departure_sweep(db)
+        db.refresh(stuck); db.refresh(rejoined)
+        assert stuck.status == CollectiveMembershipStatus.cancelled.value
+        assert stuck.stripe_subscription_id == "sub_stuck"
+        assert rejoined.status == CollectiveMembershipStatus.pending.value
+        assert rejoined.stripe_subscription_id == "sub_rejoined"
+        assert report.billing_after_departure == 1
+
+    def test_the_member_keeps_access_while_the_old_agreement_is_cleaned(
+        self, db, space, member,
+    ):
+        """Access itself must not be touched. The sweep cancels billing;
+        it has no business ending a membership."""
+        left_at = NOW
+        membership = self._departed(db, space, member, when=left_at)
+        _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.active.value,
+            created_at=left_at - timedelta(minutes=5),
+        )
+        _run_departure_sweep(db)
+        db.refresh(membership)
+        # Still removed because they left — not re-removed, not altered.
+        assert membership.status == SpaceMembershipStatus.removed
+        assert membership.removal_kind == "voluntary"
+
+
+
+
+class TestADelayedStripeEventFindsOnlyItsOwnAgreement:
+    """Step 5 of the brief's sequence, on the webhook side.
+
+    ``_find_by_metadata`` resolves three ways, most specific first:
+    ``collective_membership_id`` from metadata (the agreement id we put
+    there), then ``stripe_subscription_id``, then the Checkout Session
+    id. All three are **agreement-specific**, so a late cancellation
+    event for a previous subscription cannot reach a newer agreement —
+    there is no lookup path from one to the other.
+    """
+
+    def _deleted_event(self, sub_id):
+        return {
+            "id": sub_id, "object": "subscription",
+            "status": "canceled", "metadata": {},
+        }
+
+    def test_a_late_deletion_for_the_old_subscription_leaves_the_new_one(
+        self, db, space, member,
+    ):
+        from app.webhooks import collective_membership_handlers as h
+        row = _join(db, space, member)
+        row.status = SpaceMembershipStatus.removed
+        row.removed_at = NOW
+        db.flush()
+        old = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.cancel_scheduled.value,
+            created_at=NOW - timedelta(days=30),
+            stripe_subscription_id="sub_old",
+        )
+        new = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.pending.value,
+            created_at=NOW + timedelta(minutes=5),
+            stripe_subscription_id="sub_new",
+        )
+
+        h.handle_subscription_deleted(
+            self._deleted_event("sub_old"), db, event_id="evt_late_old",
+        )
+
+        db.refresh(old); db.refresh(new)
+        assert old.status == CollectiveMembershipStatus.ended.value
+        assert new.status == CollectiveMembershipStatus.pending.value, (
+            "a previous agreement's event reached the newer agreement"
+        )
+        assert new.stripe_subscription_id == "sub_new"
+
+    def test_it_does_not_revoke_the_newer_membership_access(
+        self, db, space, member,
+    ):
+        """An event about an ended agreement must not end a membership a
+        *newer* agreement is still paying for.
+
+        The member left, rejoined, and the rejoin fulfilled — so there
+        is an active agreement and active access. Then the delayed
+        deletion for the agreement they left arrives.
+        """
+        from app.webhooks import collective_membership_handlers as h
+        row = _join(db, space, member)          # active again after rejoin
+        db.flush()
+        old = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.cancel_scheduled.value,
+            created_at=NOW - timedelta(days=30),
+            stripe_subscription_id="sub_old",
+        )
+        current = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.active.value,
+            created_at=NOW + timedelta(minutes=5),
+            stripe_subscription_id="sub_current",
+        )
+
+        h.handle_subscription_deleted(
+            self._deleted_event("sub_old"), db, event_id="evt_late_access",
+        )
+
+        db.refresh(row); db.refresh(old); db.refresh(current)
+        assert old.status == CollectiveMembershipStatus.ended.value
+        assert current.status == CollectiveMembershipStatus.active.value, (
+            "a previous agreement's event overwrote the newer agreement"
+        )
+        assert row.status == SpaceMembershipStatus.active, (
+            "a previous agreement's cancellation revoked current access"
+        )
+
+    def test_access_is_still_paused_when_nothing_else_pays(
+        self, db, space, member,
+    ):
+        """The guard must not disarm the pause. With no other live
+        agreement, an ended one really has stopped paying for the
+        belonging, and pausing is the correct consequence."""
+        from app.webhooks import collective_membership_handlers as h
+        row = _join(db, space, member)
+        only = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.cancel_scheduled.value,
+            stripe_subscription_id="sub_only",
+        )
+        h.handle_subscription_deleted(
+            self._deleted_event("sub_only"), db, event_id="evt_only",
+        )
+        db.refresh(row); db.refresh(only)
+        assert only.status == CollectiveMembershipStatus.ended.value
+        assert row.status == SpaceMembershipStatus.paused
+
+    def test_an_unknown_subscription_changes_nothing(
+        self, db, space, member,
+    ):
+        from app.webhooks import collective_membership_handlers as h
+        row = _join(db, space, member)
+        current = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.active.value,
+            stripe_subscription_id="sub_current",
+        )
+        h.handle_subscription_deleted(
+            self._deleted_event("sub_nobody_has"), db, event_id="evt_unknown",
+        )
+        db.refresh(row); db.refresh(current)
+        assert current.status == CollectiveMembershipStatus.active.value
+        assert row.status == SpaceMembershipStatus.active
+
+    def test_the_agreement_id_is_preferred_over_the_subscription_id(
+        self, db, space, member,
+    ):
+        """Metadata wins, which is what makes the resolution exact even
+        if two rows ever shared a subscription id."""
+        from app.webhooks import collective_membership_handlers as h
+        _join(db, space, member)
+        target = _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.cancel_scheduled.value,
+            stripe_subscription_id="sub_shared",
+        )
+        found = h._find_by_metadata(
+            db,
+            {"id": "sub_shared", "object": "subscription",
+             "metadata": {"collective_membership_id": target.id}},
+        )
+        assert found is not None and found.id == target.id
+
+
+class TestTheBillingStoppedNoticeOnlyClosesAnOpenSentence:
+    """A member whose departure notice already said the cancellation was
+    done received, twelve minutes later, "the subscription cancellation
+    we were finalising is complete" — referring back to a state they
+    were never told they were in.
+
+    ``payment_action_required`` is set by ``end_membership`` exactly when
+    the Stripe cancellation failed, which is exactly when the departure
+    notice had to say it was unfinished. It is the durable record of
+    which sentence was said.
+    """
+
+    def _setup(self, db, space, member, *, action_required):
+        row = _join(db, space, member)
+        row.status = SpaceMembershipStatus.removed
+        row.removal_kind = "voluntary"
+        row.removed_at = NOW
+        row.payment_action_required = action_required
+        db.flush()
+        _agreement(
+            db, space, member,
+            status=CollectiveMembershipStatus.active.value,
+            created_at=NOW - timedelta(minutes=5),
+        )
+
+    def _emitted(self, db):
+        from app.comms.models import CommunicationEvent
+        return [
+            e.event_type for e in db.query(CommunicationEvent).all()
+            if "departure_billing_stopped" in e.event_type
+        ]
+
+    def test_silent_when_the_departure_already_confirmed_it(
+        self, db, space, member,
+    ):
+        from app.services import collective_membership_reconcile as reconcile
+        self._setup(db, space, member, action_required=False)
+        report = _run_departure_sweep(db)
+        assert self._emitted(db) == []
+
+    def test_still_sent_when_the_departure_said_it_was_unfinished(
+        self, db, space, member,
+    ):
+        from app.services import collective_membership_reconcile as reconcile
+        self._setup(db, space, member, action_required=True)
+        report = _run_departure_sweep(db)
+        assert len(self._emitted(db)) == 1, (
+            "a member told the cancellation was pending must still be told "
+            "when it completes"
+        )

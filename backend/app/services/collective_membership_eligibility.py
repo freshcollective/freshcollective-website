@@ -93,10 +93,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 
+from fastapi import HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models.platform import Space, SpaceMembershipStatus
+from app.models.platform import Space, SpaceMembership, SpaceMembershipStatus
 from app.models.user import User
 from app.services import collective_membership_access as access
 from app.services import membership_removal
@@ -168,6 +171,41 @@ AUTO_MANAGED = Refusal(
 #: shared helper that produces it — ``_membership_readmission_block``
 #: returns ``f"status_{status}"`` for anything that is neither active
 #: nor removed.
+#: The Collective restricts who may join and this person does not
+#: qualify. 403 rather than 402: paying is not the remedy, which is the
+#: whole point of the refusal — a fee and an invitation are separate
+#: conditions and neither satisfies the other.
+NOT_INVITED = Refusal(
+    status_code=403,
+    code="membership_join_not_permitted",
+    message=(
+        "This collective is private. Request access from its creator — "
+        "membership can be purchased once you're able to join."
+    ),
+)
+
+#: Community Care has paused or closed the Collective. Nobody is
+#: admitted, at any price.
+COLLECTIVE_UNAVAILABLE = Refusal(
+    status_code=403,
+    code="membership_collective_unavailable",
+    message=(
+        "This collective isn't accepting new members at the moment."
+    ),
+)
+
+#: The owning creator's plan caps members per Collective and it is
+#: full. Selling a membership into a full Collective would take money
+#: for access the plan does not permit.
+COLLECTIVE_FULL = Refusal(
+    status_code=409,
+    code="membership_collective_full",
+    message=(
+        "This collective has reached its member limit. Please contact "
+        "its creator."
+    ),
+)
+
 PAUSED_BLOCK: str = f"status_{SpaceMembershipStatus.paused.value}"
 
 
@@ -214,5 +252,255 @@ def refusal_for(
         db, user_id=user.id, space_id=space.id,
     ):
         return ALREADY_SUBSCRIBED
+
+    # Every condition the free door applies to *who may join at all*.
+    # Pricing says what belonging costs; this says who is allowed to
+    # belong, and paying has never been a way to answer the second
+    # question. See :func:`joining_eligibility_refusal`.
+    not_eligible = joining_eligibility_refusal(db, user=user, space=space)
+    if not_eligible is not None:
+        return not_eligible
+
+    return None
+
+
+def has_joining_eligibility(db: Session, *, user: User, space: Space) -> bool:
+    """May this person join this Collective at all, fee aside?
+
+    Three ways to qualify, and an invitation is deliberately one of
+    them. A private Collective admits by invitation or approval, and
+    the invitation is what establishes eligibility — so requiring a
+    *membership row* here would make a paid private Collective
+    unjoinable: the invitee could not accept for free (the fee applies)
+    and could not pay (no membership row yet). Recognising the pending
+    invitation is what keeps both doors passable in the right order.
+
+    ``SpaceInvitation`` rows are deleted on acceptance, so a row's
+    existence is exactly "invited and not yet in". Matched on email
+    because that is what the invitation names and what
+    :func:`accept_invite` checks.
+
+    **Reading an About page is not eligibility.** Visibility and joining
+    are separate axes — a ``link``-visible Collective can be read by any
+    signed-in visitor — so nothing here consults what the viewer can
+    see.
+    """
+    if space.is_public:
+        return True
+    if occupies_a_place(db, user=user, space=space):
+        return True
+    return was_admitted_but_has_not_paid(db, user=user, space=space)
+
+
+def occupies_a_place(db: Session, *, user: User, space: Space) -> bool:
+    """Does this person already hold a membership place here?
+
+    Any row that is not ``removed`` — ``active`` and ``paused`` both
+    count. A removed row does not: whether *that* person may come back
+    is ``may_rejoin``, already asked through
+    ``_membership_readmission_block``, and answering it twice here in
+    different words is how two doors start disagreeing.
+
+    Two callers want this one question. Eligibility asks it because an
+    existing member of a Collective that has started charging is
+    exactly who the paid door is for. The member cap asks it because
+    somebody who already has a place is not taking another, and
+    ``guard_member_allowance`` says so in its own docstring: *callers
+    must invoke this only for genuinely new active learners*.
+    """
+    row = (
+        db.query(SpaceMembership)
+        .filter(
+            SpaceMembership.space_id == space.id,
+            SpaceMembership.user_id == user.id,
+        )
+        .first()
+    )
+    if row is None:
+        return False
+    status_value = (
+        row.status.value if hasattr(row.status, "value") else str(row.status)
+    )
+    return status_value != SpaceMembershipStatus.removed.value
+
+
+def was_admitted_but_has_not_paid(
+    db: Session, *, user: User, space: Space,
+) -> bool:
+    """Admitted by the creator, and not yet a member because of the fee.
+
+    Two durable records, either of which is the creator saying "this
+    person may belong here":
+
+    * an **unspent ``SpaceInvitation``** for their email —
+      ``accepted_at IS NULL``. Acceptance used to delete the row, which
+      consumed the invitation and destroyed its record together;
+      migration 192 separated those, so the row survives as history and
+      the timestamp is what makes it spent.
+      On a paid Collective ``accept_invite`` deliberately leaves it
+      standing rather than consuming it — consuming it would delete
+      the very eligibility the buyer needs at checkout.
+    * an **approved and unadmitted ``SpaceAccessRequest``** —
+      ``admitted_at IS NULL``. ``status`` persists after approval, which
+      is what makes it durable; on a paid Collective the approval no
+      longer creates the membership, so this row is the only thing
+      carrying the decision until the fee is paid.
+
+    Both are spent at admission, never at checkout. An invitation or an
+    approval authorises **one** admission, so somebody who joins and
+    then leaves of their own accord needs fresh eligibility rather than
+    holding a standing right to return.
+
+    Neither is a waiver. An invitation grants eligibility to join, and
+    it has never granted free access to something priced — inferring a
+    comp from one would make every paid Collective free to anyone the
+    creator ever invited.
+    """
+    from app.models.platform import SpaceAccessRequest, SpaceInvitation
+
+    invited = (
+        db.query(SpaceInvitation.id)
+        .filter(
+            SpaceInvitation.space_id == space.id,
+            func.lower(SpaceInvitation.email) == (user.email or "").lower(),
+            # Spent on a previous admission. The row is kept as history;
+            # it is no longer a way in.
+            SpaceInvitation.accepted_at.is_(None),
+        )
+        .first()
+    )
+    if invited is not None:
+        return True
+
+    approved = (
+        db.query(SpaceAccessRequest.id)
+        .filter(
+            SpaceAccessRequest.space_id == space.id,
+            SpaceAccessRequest.user_id == user.id,
+            SpaceAccessRequest.status == "approved",
+            SpaceAccessRequest.admitted_at.is_(None),
+        )
+        .first()
+    )
+    return approved is not None
+
+
+def consume_eligibility(
+    db: Session, *, user: User, space: Space, now: datetime,
+) -> list[str]:
+    """Spend the invitation or approval that admitted this person.
+
+    Called at the moment of **admission** — a membership exists — and
+    never when a checkout opens or a payment begins. A person who
+    abandons a checkout keeps their eligibility and can come back to
+    it; a person who is admitted has used it.
+
+    Returns what was consumed, for the caller's log. Safe to call when
+    there is nothing to spend, and safe to call twice: a row already
+    carrying its timestamp is left exactly as it was, so a replayed
+    webhook cannot rewrite the history of when somebody joined.
+
+    Both records are marked, not just the one that happened to be used.
+    Somebody holding an invitation *and* an approval has been admitted
+    once, and leaving the other standing would be leaving the lifetime
+    pass this exists to remove.
+
+    The rows survive. ``accepted_at`` and ``admitted_at`` are what make
+    them spent, so the Collective keeps its record of who was invited,
+    who was approved and when each was acted on.
+    """
+    from app.models.platform import SpaceAccessRequest, SpaceInvitation
+
+    spent: list[str] = []
+
+    invitations = (
+        db.query(SpaceInvitation)
+        .filter(
+            SpaceInvitation.space_id == space.id,
+            func.lower(SpaceInvitation.email) == (user.email or "").lower(),
+            SpaceInvitation.accepted_at.is_(None),
+        )
+        .all()
+    )
+    for invitation in invitations:
+        invitation.accepted_at = now
+        spent.append(f"invitation:{invitation.id}")
+
+    requests = (
+        db.query(SpaceAccessRequest)
+        .filter(
+            SpaceAccessRequest.space_id == space.id,
+            SpaceAccessRequest.user_id == user.id,
+            SpaceAccessRequest.status == "approved",
+            SpaceAccessRequest.admitted_at.is_(None),
+        )
+        .all()
+    )
+    for request in requests:
+        request.admitted_at = now
+        spent.append(f"access_request:{request.id}")
+
+    if spent:
+        db.flush()
+        logger.info(
+            "eligibility consumed on admission user=%s space=%s %s",
+            user.id, space.id, ", ".join(spent),
+        )
+    return spent
+
+
+def joining_eligibility_refusal(
+    db: Session, *, user: User, space: Space,
+) -> Refusal | None:
+    """The free door's admission rules, asked on the paid door too.
+
+    The gap this closes: ``join_space`` refuses a private Collective, a
+    frozen one and a full one, and the membership checkout refused none
+    of the three. A signed-in stranger who could reach the About page of
+    a ``link``-visible paid Collective could buy their way in, and
+    nothing rechecked it at fulfilment. Production testing on
+    15 December surfaced it as a contradiction on the page — an
+    "Invitation required" label beside a working purchase button.
+
+    Deliberately **not** folded into ``join_policy``: that column says
+    whether membership comes with a purchase, which is a different
+    question and must keep its own answer.
+    """
+    from app.community_care.shared import is_space_closed, is_space_frozen
+    from app.creator.plan_guards import guard_member_allowance
+
+    if is_space_closed(space) or is_space_frozen(space):
+        return COLLECTIVE_UNAVAILABLE
+
+    if not has_joining_eligibility(db, user=user, space=space):
+        logger.info(
+            "membership checkout refused: no joining eligibility user=%s "
+            "space=%s", user.id, space.id,
+        )
+        return NOT_INVITED
+
+    # The owning creator's plan cap — and **only** for somebody who
+    # would be taking a new place. ``guard_member_allowance`` states the
+    # contract in its own docstring: *callers must invoke this only for
+    # genuinely new active learners, so an existing member is never
+    # locked out of their own Collective.* Calling it unconditionally
+    # would do exactly that — an active free member of a Collective that
+    # has reached its cap and then started charging could not pay to
+    # stay, which is the opposite of what a cap is for.
+    #
+    # ``count_space_members`` counts active learners, so a paused member
+    # is not currently occupying a counted place; they are still not
+    # capped here, because resuming a paused membership has never been
+    # capped elsewhere either and this is not the place to introduce a
+    # new policy.
+    if not occupies_a_place(db, user=user, space=space):
+        try:
+            guard_member_allowance(space, db)
+        except HTTPException:
+            logger.info(
+                "membership checkout refused: collective full user=%s "
+                "space=%s", user.id, space.id,
+            )
+            return COLLECTIVE_FULL
 
     return None

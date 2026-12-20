@@ -9,6 +9,7 @@ import { resolveMediaUrl } from '@/lib/api'
 import {
   connectRecoveryItems,
   connectRoutingItems,
+  membershipMoneyItems,
   type AttentionItem,
 } from '@/lib/adminAttention'
 
@@ -229,6 +230,13 @@ function NeedsAttentionSection({ data }: { data: MotherWorldOverview }) {
   // Money FC is owed back by a creator. Pushed before the routine items
   // because it is outstanding money, not a prompt.
   items.push(...connectRecoveryItems(data.connect_recovery_outstanding))
+  // Membership money that has not landed: a refund that did not
+  // complete, a card still being charged with nothing granted, or a
+  // payment that never became a membership. Beside the Connect
+  // recovery lines because it is the same kind of problem — money in
+  // the wrong place — and above the routine prompts for the same
+  // reason.
+  items.push(...membershipMoneyItems(data.membership_money_outstanding))
   // A creator has finished everything asked of them and is waiting on the
   // one decision only Fresh Collective can make. Listed after the failures
   // because nothing is broken here — see ``connectRoutingItems``.

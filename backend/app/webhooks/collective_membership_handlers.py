@@ -297,6 +297,7 @@ def owns_one_time_event(obj: dict[str, Any]) -> bool:
 @_commits
 def handle_one_time_completed(
     obj: dict[str, Any], db: Session, *, event_id: str,
+    event_created: int | None = None,
 ) -> None:
     """A one-off joining fee was paid — record it and admit them.
 
@@ -310,6 +311,15 @@ def handle_one_time_completed(
     Replay-safe: the ledger is keyed on the Session id, so a duplicate
     delivery records no second payment and grants no second
     membership.
+
+    ``event_created`` is when Stripe says the payment completed, and
+    it is threaded through for one reason: the Community Care guard
+    compares the **payment's own instant** against a restriction, and
+    without it a one-off purchase during a freeze was judged
+    "uncertain" — withheld *and* excluded from the automatic refund,
+    which is the worst of both. The Session's own ``created`` is the
+    wrong field: it is when the page was opened, up to 24 hours
+    earlier.
     """
     from app.services import collective_membership_lifecycle as _lifecycle
 
@@ -332,6 +342,7 @@ def handle_one_time_completed(
     session_id = obj.get("id")
     outcome = _lifecycle.activate_from_one_time_payment(
         db,
+        paid_at=_ts(event_created),
         subscription=row,
         session_id=str(session_id),
         amount_cents=int(obj.get("amount_total") or row.amount_cents),
@@ -404,13 +415,61 @@ def handle_invoice_payment_succeeded(
         CollectiveMembershipStatus.failed.value,
     ):
         # A superseded or operator-cancelled agreement must not come
-        # back to life because a late invoice arrived for it. Recorded
-        # loudly: money may have moved against something closed.
+        # back to life because a late invoice arrived for it. It also
+        # must not vanish: money moved, and an ERROR in the log is not
+        # a record of it — it scrolls past and nobody can query it.
+        #
+        # Stage 5A.4f: the payment is written to the ledger with
+        # ``fulfilment_status = blocked``, which is the state that
+        # exists for exactly this — "Stripe collected and FC could not
+        # fulfil". The agreement is **not** touched: it stays ended,
+        # which is the whole point of refusing to activate.
+        #
+        # Recording it has a consequence worth stating: the creator's
+        # earnings will include money that may well be refunded. That
+        # is true of every payment until it is refunded, and the
+        # alternative — a payment nobody can find — is worse.
+        from app.models.payment import (
+            PaymentFulfilmentStatus as _FulfilmentStatus,
+        )
+        from app.services.collective_membership_lifecycle import (
+            record_membership_payment as _record,
+        )
+
         logger.error(
             "collective membership: invoice %s arrived for %s agreement "
-            "sub=%s — not activating, needs reconciliation",
+            "sub=%s — not activating; recording the payment as "
+            "unfulfilled so it can be found and resolved",
             obj.get("id"), row.status, row.id,
         )
+        try:
+            _lines = (obj.get("lines") or {}).get("data") or []
+            _period = (_lines[0].get("period") or {}) if _lines else {}
+            _record(
+                db,
+                subscription=row,
+                invoice_id=obj.get("id") or "",
+                invoice_amount_cents=int(
+                    obj.get("amount_paid") or obj.get("total") or 0
+                ),
+                invoice_currency=(obj.get("currency") or "").upper(),
+                stripe_subscription_id=_subscription_id_from(obj),
+                charge_id=obj.get("charge"),
+                payment_intent_id=obj.get("payment_intent"),
+                period_start=_ts(_period.get("start")),
+                period_end=_ts(_period.get("end")),
+                now=datetime.utcnow(),
+                fulfilment_status=_FulfilmentStatus.blocked,
+            )
+        except Exception:
+            # Including ``AmountMismatch``. A figure that does not match
+            # the agreement must not enter the ledger, and the ERROR
+            # above has already named the invoice.
+            logger.exception(
+                "collective membership: could not record the orphaned "
+                "payment for invoice %s — it remains visible only in "
+                "this log", obj.get("id"),
+            )
         return True
 
     lines = (obj.get("lines") or {}).get("data") or []

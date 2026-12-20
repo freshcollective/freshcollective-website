@@ -481,3 +481,137 @@ def emit_membership_reactivated(
             f"cmem_reactivated:{sub.id}:{_iso(sub.current_period_start)}"
         ),
     )
+
+
+@_safe_emit
+def emit_join_approved_awaiting_payment(
+    db: Session, *, space: Space, user: User, occasion: str = "",
+) -> "CommunicationEvent | None":
+    """Their access request was approved; the fee is still outstanding.
+
+    The only message in this module with **no agreement behind it** —
+    there is nothing to buy from yet, which is exactly what it says. So
+    it builds its payload from the Collective and the person rather
+    than through ``_base_payload``, and it quotes the creator's
+    *current* advertised price because that is the only price there is.
+    Every other message here deliberately refuses to do that, and the
+    distinction is worth keeping clear: those describe an agreement the
+    member already holds, this one describes an offer they have not
+    accepted.
+
+    Where it sends them is the Collective's **joining surface**, not
+    ``/spaces/<slug>`` and not About. The members' area is not theirs
+    yet, and About does not render at all for a ``visibility='private'``
+    Collective — 404 to anybody without an active membership — so it
+    would be a dead end on exactly the Collectives most likely to be
+    approval-only. ``/join`` reads the eligibility-gated offer endpoint
+    and works for both visibilities.
+
+    Dedupe is per **approval**, not per person. ``occasion`` carries
+    what makes one approval different from the next — the request row
+    and the moment it was approved — so a retried click sends one
+    message while a genuine second approval sends another.
+
+    That distinction stopped being an edge case when 5A.4e made an
+    unused approval revocable: revoke, re-request, approve again is now
+    a workflow a creator can actually perform, and keyed on the pair
+    alone the second approval would have notified nobody. Callers that
+    pass no ``occasion`` keep the old once-per-person behaviour, which
+    is the safe default for anything that is not a fresh decision.
+    """
+    from app.comms import Source, emit as comms_emit
+    from app.services import membership_pricing_terms as terms
+
+    slug = space.slug or ""
+    payload = {
+        "first_name": ((getattr(user, "name", "") or "").split(" ") or [""])[0],
+        "collective_name": space.name or "",
+        "collective_url": (
+            public_app_url(f"/spaces/{slug}/join") if slug else ""
+        ),
+        "collective_timezone": (getattr(space, "timezone", None) or ""),
+        "membership_url": public_app_url("/settings/membership"),
+    }
+
+    # The offer, named as an offer, and priced by the same function
+    # checkout prices it with — so the figure in the message cannot
+    # drift from the figure on the button.
+    #
+    # ``resolve_any`` rather than ``resolve``: the latter knows only the
+    # two recurring arrangements and raises a 409 for ``paid_one_time``,
+    # which would have sent an approved one-time buyer a message with no
+    # price and no ``one_time`` key — describing the one arrangement it
+    # is least true of as though it recurred. ``resolve_any`` is the
+    # single entry point for all three, and is what the checkout uses.
+    #
+    # It still raises a 409 for a Collective whose pricing is
+    # incomplete. That must not silence the message: being told "you
+    # are approved, and membership here is paid" is the part this
+    # person needs, and a missing amount is the creator's
+    # configuration problem rather than a reason to leave an approved
+    # member hearing nothing. The templates already omit the money
+    # line when no terms are present.
+    try:
+        agreed = terms.resolve_any(space)
+    except Exception:
+        logger.info(
+            "join_approved_awaiting_payment: no resolvable terms for "
+            "space=%s — sending without a price", space.id,
+        )
+    else:
+        payload["amount_label"] = _money(agreed.amount_cents, agreed.currency)
+        payload["interval_label"] = _INTERVALS.get(agreed.interval, "")
+        payload["one_time"] = agreed.is_one_time
+    return comms_emit(
+        db,
+        event_type="collective.membership.join_approved_awaiting_payment",
+        source_type=Source.COLLECTIVE,
+        source_id=space.id,
+        actor_user_id=user.id,
+        subject_type="space",
+        subject_id=space.id,
+        context={"space_id": space.id},
+        payload=payload,
+        dedupe_key=(
+            f"cmem_join_approved:{space.id}:{user.id}:{occasion}"
+            if occasion else
+            f"cmem_join_approved:{space.id}:{user.id}"
+        ),
+    )
+
+
+@_safe_emit
+def emit_purchase_undeliverable(
+    db: Session, *, sub: CollectiveMembership, refund_amount_cents: int,
+    refund_operation_id: str,
+) -> "CommunicationEvent | None":
+    """Their money is coming back, because we could not deliver.
+
+    Sent when Stripe **accepts** the refund, which is not when the
+    member sees it — card refunds take days. So the wording is "on its
+    way", and ``purchase.refunded`` is the separate message that fires
+    from the refund webhook once Stripe has settled it. Two facts, two
+    messages; collapsing them would have this one promise something
+    the bank had not done.
+
+    Keyed on the refund operation, so one message per refund attempt. A
+    retry after a failed attempt is a new operation and a new message,
+    which is correct: the member was never told about the one that
+    failed.
+    """
+    from app.comms import Source, emit as comms_emit
+
+    payload = _base_payload(db, sub)
+    payload["refund_amount_label"] = _money(refund_amount_cents, sub.currency)
+    payload["refund_pending"] = True
+    return comms_emit(
+        db,
+        event_type="collective.membership.purchase_undeliverable",
+        source_type=Source.FRESH_COLLECTIVE,
+        actor_user_id=sub.user_id,
+        subject_type="collective_membership",
+        subject_id=sub.id,
+        context={"collective_membership_id": sub.id, "space_id": sub.space_id},
+        payload=payload,
+        dedupe_key=f"cmem_undeliverable:{refund_operation_id}",
+    )

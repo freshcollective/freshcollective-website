@@ -197,3 +197,50 @@ class MembershipReactivatedResolver:
             "Your collective membership is active again.",
             _COMMON + ("next_renewal_at",),
         )
+
+
+@resolver_for("collective.membership.join_approved_awaiting_payment")
+class JoinApprovedAwaitingPaymentResolver:
+    """The approved person, and only them.
+
+    The creator is not a recipient here either — they already know,
+    because they are the one who approved it, and People shows the
+    approval still waiting on payment.
+
+    ``one_time`` is in the context because the message has to say
+    whether the fee recurs; it is the same key the purchase receipt
+    uses, and absent from this tuple a template asking for it would
+    silently get ``None`` and describe a subscription.
+    """
+
+    event_type = "collective.membership.join_approved_awaiting_payment"
+
+    def resolve(
+        self, db: Session, event: CommunicationEvent,
+    ) -> list[ResolvedRecipient]:
+        return _member(
+            event,
+            "Your request to join a collective was approved.",
+            _COMMON + ("one_time",),
+        )
+
+
+@resolver_for("collective.membership.purchase_undeliverable")
+class PurchaseUndeliverableResolver:
+    """The buyer. Nobody else — the creator's ledger shows the refund.
+
+    ``refund_amount_label`` and ``refund_pending`` are in the context
+    because the message turns on both: what is coming back, and that it
+    has not arrived yet.
+    """
+
+    event_type = "collective.membership.purchase_undeliverable"
+
+    def resolve(
+        self, db: Session, event: CommunicationEvent,
+    ) -> list[ResolvedRecipient]:
+        return _member(
+            event,
+            "A membership you paid for could not be provided.",
+            _COMMON + ("refund_amount_label", "refund_pending"),
+        )

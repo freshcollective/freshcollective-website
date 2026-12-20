@@ -107,7 +107,34 @@ export default function InviteAcceptClient({
         setState('accepted')
       } else {
         const body = await res.json().catch(() => ({}))
-        setError(typeof body.detail === 'string' ? body.detail : 'Could not accept invite.')
+        const detail = body?.detail
+
+        // 402 — the invitation is good and membership here is paid, so
+        // the last step is checkout rather than an error. The
+        // invitation is deliberately *not* consumed by that refusal, so
+        // it is still what makes this person eligible to buy on a
+        // Collective that would otherwise refuse a stranger.
+        //
+        // The destination is the joining surface, not About. About does
+        // not render for a ``visibility='private'`` Collective — 404 to
+        // anybody without an active membership — so sending an invited
+        // member there left them at a dead end on exactly the
+        // Collectives most likely to be invitation-only. ``/join``
+        // reads the eligibility-gated offer endpoint and works for both
+        // visibilities, and links on to About itself where that page is
+        // readable.
+        if (res.status === 402 && detail?.space_slug) {
+          router.push(`/spaces/${detail.space_slug}/join`)
+          return
+        }
+
+        setError(
+          typeof detail === 'string'
+            ? detail
+            : (typeof detail?.message === 'string'
+                ? detail.message
+                : 'Could not accept invite.'),
+        )
         setState('error')
       }
     } catch {

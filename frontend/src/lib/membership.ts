@@ -198,6 +198,17 @@ export function subscribeRefusalMessage(code: string | null): string | null {
     case 'membership_not_available_to_you':
       return 'Membership of this collective cannot be purchased right now. '
         + 'Please contact the collective’s creator.'
+    // Joining eligibility, which paying does not satisfy. Said as a
+    // next step rather than a dead end: the way in is an invitation or
+    // an approval, and the fee still applies once they have one.
+    case 'membership_join_not_permitted':
+      return 'This collective is private. Request access from its creator — '
+        + 'membership can be purchased once you’re able to join.'
+    case 'membership_collective_unavailable':
+      return 'This collective isn’t accepting new members at the moment.'
+    case 'membership_collective_full':
+      return 'This collective has reached its member limit. Please contact '
+        + 'its creator.'
     default:
       return 'Membership isn’t available to you right now.'
   }
@@ -278,15 +289,38 @@ export type PaidJoinAction =
   | { kind: 'subscribe'; label: string }
   | { kind: 'unavailable'; message: string }
 
+/** The label for joining a free Collective. One spelling, one place. */
+export const JOIN_LABEL = 'Join Collective'
+
+/**
+ * "Subscribe" or "Join Collective", decided by the arrangement.
+ *
+ * ``Subscribe`` is reserved for a recurring commitment, because that
+ * is what the word means to the person reading it. A one-time
+ * membership is a purchase, not a subscription — it creates no Stripe
+ * subscription, has no renewal to cancel and no period to run out — so
+ * offering it as "Subscribe — A$7.99 once" promised a relationship the
+ * product does not have, and contradicted itself in four words.
+ *
+ * Creator billing keeps ``Subscription`` throughout: those genuinely
+ * are recurring, and this function is not reached from them.
+ */
+export function joinVerb(pricingType: string | null | undefined): string {
+  return pricingType === 'paid_monthly' || pricingType === 'paid_annual'
+    ? 'Subscribe'
+    : JOIN_LABEL
+}
+
 export function paidJoinAction(state: MembershipState | null): PaidJoinAction {
   if (state?.actions.can_subscribe === true) {
     // The price belongs on the button. ``offerPhrase`` reads the
     // Collective's own offer, so monthly, annual and one-time each say
     // what they are — and nothing here knows an amount.
     const phrase = offerPhrase(state)
+    const verb = joinVerb(state.offer.pricing_type)
     return {
       kind: 'subscribe',
-      label: phrase ? `Subscribe — ${phrase}` : 'Subscribe',
+      label: phrase ? `${verb} — ${phrase}` : verb,
     }
   }
   return {

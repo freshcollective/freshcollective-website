@@ -340,6 +340,28 @@ class AdminPlatformOverview(BaseModel):
     #: Creator shares a refund could not claw back. Clears itself once
     #: recovery completes or the outstanding amount reaches zero.
     connect_recovery_outstanding: list[ConnectRecoveryOutstandingOut] = []
+    #: Membership money nobody has resolved — a refund that did not
+    #: complete, billing still running at Stripe with no membership
+    #: behind it, or a payment that never became one. Derived on read,
+    #: so an entry disappears the moment it is fixed.
+    membership_money_outstanding: list[MembershipMoneyOut] = []
+
+
+class MembershipMoneyOut(BaseModel):
+    """One piece of membership money needing a person.
+
+    Deliberately carries the ids rather than a prose summary: an
+    operator's next step is to look the agreement or the payer up, and
+    a line that cannot be followed is a line that gets ignored.
+    """
+
+    kind: str                       # 'refund' | 'billing' | 'unfulfilled'
+    agreement_id: str | None = None
+    user_id: str | None = None
+    space_id: str | None = None
+    amount_cents: int = 0
+    currency: str = ""
+    detail: str = ""
 
 
 class AdminCollectiveRow(BaseModel):

@@ -40,6 +40,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text as sa_text,
     true as sa_true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -2344,6 +2345,22 @@ class SpaceInvitation(Base):
     )
     # sent_at=None → draft; sent_at set → invite link has been explicitly sent
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
+    #: Spent. An invitation authorises **one** admission, so this is set
+    #: the moment the person is actually admitted — not when they open a
+    #: checkout and not when a payment starts.
+    #:
+    #: Replaces deletion, which consumed the invitation and destroyed
+    #: the record of it in one stroke. The row now survives as history
+    #: and the timestamp is what makes it spent, so somebody who leaves
+    #: a restricted Collective of their own accord needs fresh
+    #: eligibility to come back rather than holding a lifetime pass.
+    #:
+    #: Uniqueness moved with it: ``(space_id, email)`` is unique only
+    #: among rows where this is NULL, so one live invitation per email
+    #: is preserved and spent ones accumulate behind it. Migration 192.
+    accepted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=False), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), server_default=func.now(), nullable=False
     )
@@ -2351,7 +2368,12 @@ class SpaceInvitation(Base):
     space: Mapped[Space] = relationship("Space")
 
     __table_args__ = (
-        UniqueConstraint("space_id", "email", name="space_invitations_space_email_unique"),
+        Index(
+            "uq_space_invitations_live_email",
+            "space_id", "email",
+            unique=True,
+            postgresql_where=sa_text("accepted_at IS NULL"),
+        ),
         Index("ix_space_invitations_space_id", "space_id"),
     )
 
@@ -2380,6 +2402,23 @@ class SpaceAccessRequest(Base):
     )
     # pending | approved | declined
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    #: Spent. Set when the approval is actually acted on — the person
+    #: becomes a member — rather than when it is granted.
+    #:
+    #: ``status`` keeps the decision and this keeps its use, because the
+    #: two are different facts and one column was answering both badly:
+    #: an approved row stayed approved forever, so one approval granted
+    #: a standing right to rejoin however many times the person left.
+    #:
+    #: Approval and admission coincide on a Collective that charges
+    #: nothing. They separate on one that does, where the fee stands
+    #: between them — which is the whole reason this column exists
+    #: rather than a status value. Migration 192 backfills every
+    #: historical ``approved`` row, because in the deployed code that
+    #: status was unreachable without an admission.
+    admitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=False), nullable=True
+    )
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), server_default=func.now(), nullable=False

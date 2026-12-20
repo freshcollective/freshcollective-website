@@ -13,7 +13,8 @@ import { isPaidPricingType } from '@/lib/pricing'
 import JoiningDoors from './JoiningDoors'
 import SubscribeButton from '@/components/membership/SubscribeButton'
 import {
-  formatDay, offerPhrase, owesConversion, paidJoinAction,
+  formatDay, JOIN_LABEL, joinVerb, offerPhrase, owesConversion,
+  paidJoinAction,
 } from '@/lib/membership'
 import type { CollectivePaletteMeta } from '@/lib/collectivePalette'
 import type {
@@ -104,6 +105,17 @@ export default function SpaceAboutCTA({
         credentials: 'include',
       })
       if (res.ok) {
+        // An approval the viewer already holds is not a pending
+        // request, and showing "Request pending" would tell somebody
+        // who may pay right now to sit and wait. Only reachable from a
+        // stale page — the purchase button takes this branch's place
+        // once the server says ``can_subscribe`` — so the honest answer
+        // is to refetch and let the CTA re-decide.
+        const body = await res.json().catch(() => ({}))
+        if (body?.already_approved === true) {
+          router.refresh()
+          return
+        }
         setState('requested')
       } else {
         const body = await res.json().catch(() => ({}))
@@ -123,6 +135,50 @@ export default function SpaceAboutCTA({
       'linear-gradient(135deg, var(--fc-accent, #38A09E) 0%, var(--fc-accent-strong, #55B8B6) 100%)',
   }
   const ghostBtn = 'block w-full rounded-xl border border-slate-200 px-4 py-2 text-center text-[13px] font-medium text-black transition-colors hover:bg-slate-50'
+
+  /**
+   * The private Collective's own door: ask to be let in, or wait.
+   *
+   * One renderer because there are now two ways to arrive at it — a
+   * free private Collective, and a paid one whose purchase was refused
+   * for want of an invitation or approval. Two copies would be two
+   * places for the wording to drift, and the paid caller needs the
+   * extra line explaining that approval is not the end of it.
+   *
+   * ``note`` is the refusal's own message, shown above the button so
+   * the visitor knows the fee still applies once they are approved.
+   * Null for the free door, which has nothing extra to say.
+   */
+  function privateRequestDoor(note: string | null) {
+    if (hasPendingRequest || state === 'requested') {
+      return (
+        <div className="flex flex-col gap-2">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-center text-[13px] font-medium text-slate-500">
+            Request pending
+          </div>
+          {note && (
+            <p className="text-center text-[12px] text-slate-500">{note}</p>
+          )}
+        </div>
+      )
+    }
+    return (
+      <div className="flex flex-col gap-2">
+        {note && (
+          <p className="text-center text-[12px] text-slate-500">{note}</p>
+        )}
+        <button
+          onClick={handleRequestAccess}
+          disabled={state === 'loading'}
+          className={tealBtn + ' disabled:opacity-60'}
+          style={tealStyle}
+        >
+          {state === 'loading' ? 'Sending…' : 'Request access'}
+        </button>
+        {error && <p className="text-center text-[12px] text-red-500">{error}</p>}
+      </div>
+    )
+  }
 
   // Auto-managed collectives (e.g. World Builders) — non-members see a
   // soft restricted state. No self-service join and no request-access:
@@ -185,14 +241,20 @@ export default function SpaceAboutCTA({
                     deadline, membershipState?.space?.timezone,
                   )}.`
                 : 'This collective now needs a paid membership.'}
-              {' '}Subscribe to keep access to members-only experiences.
+              {' '}{joinVerb(membershipState?.offer?.pricing_type) === 'Subscribe'
+                ? 'Subscribe to keep access to members-only experiences.'
+                : 'Rejoin to keep access to members-only experiences.'}
             </p>
             <SubscribeButton
               slug={slug}
               label={
+                // Same rule as the join button below: the verb follows
+                // the arrangement, so a one-time membership is never
+                // offered as a subscription.
                 offerPhrase(membershipState!)
-                  ? `Subscribe — ${offerPhrase(membershipState!)}`
-                  : 'Subscribe'
+                  ? `${joinVerb(membershipState?.offer?.pricing_type)}`
+                    + ` — ${offerPhrase(membershipState!)}`
+                  : joinVerb(membershipState?.offer?.pricing_type)
               }
               className={tealBtn}
               style={tealStyle}
@@ -245,7 +307,7 @@ export default function SpaceAboutCTA({
           className={tealBtn}
           style={tealStyle}
         >
-          {isPublic ? 'Join collective' : 'Request access'}
+          {isPublic ? JOIN_LABEL : 'Request access'}
         </Link>
       </div>
     )
@@ -326,6 +388,27 @@ export default function SpaceAboutCTA({
         />
       )
     }
+    // Refused for want of an invitation or an approval — so offer the
+    // door that fixes it.
+    //
+    // Stage 5A.4d. The refusal message already said "request access
+    // from its creator", and on a private paid Collective there was no
+    // way to do it: this branch sits above the private request-access
+    // flow below and returned a message box instead of reaching it. A
+    // visitor was told what to do and given nothing to do it with.
+    //
+    // The fee is not waived by asking — the same message that follows
+    // the request says so, and the purchase button only appears once
+    // the server's ``can_subscribe`` turns true. What changes is that
+    // the first step exists.
+    if (
+      membershipState?.actions.subscribe_refusal
+        === 'membership_join_not_permitted'
+      && !isPublic
+      && isLoggedIn
+    ) {
+      return privateRequestDoor(action.message)
+    }
     // Not actionable, and deliberately not a free-join button: this
     // Collective charges for membership whether or not it can be
     // bought this minute.
@@ -364,7 +447,7 @@ export default function SpaceAboutCTA({
           className={tealBtn + ' disabled:opacity-60'}
           style={tealStyle}
         >
-          {state === 'loading' ? 'Joining…' : 'Join collective'}
+          {state === 'loading' ? 'Joining…' : JOIN_LABEL}
         </button>
         {error && <p className="text-center text-[12px] text-red-500">{error}</p>}
       </div>
@@ -372,25 +455,5 @@ export default function SpaceAboutCTA({
   }
 
   // Private collective — request access flow
-  if (hasPendingRequest || state === 'requested') {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-center text-[13px] font-medium text-slate-500">
-        Request pending
-      </div>
-    )
-  }
-
-  return (
-    <div className="flex flex-col gap-2">
-      <button
-        onClick={handleRequestAccess}
-        disabled={state === 'loading'}
-        className={tealBtn + ' disabled:opacity-60'}
-        style={tealStyle}
-      >
-        {state === 'loading' ? 'Sending…' : 'Request access'}
-      </button>
-      {error && <p className="text-center text-[12px] text-red-500">{error}</p>}
-    </div>
-  )
+  return privateRequestDoor(null)
 }

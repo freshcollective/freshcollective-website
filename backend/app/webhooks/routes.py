@@ -145,6 +145,16 @@ async def stripe_webhook(
             # Session paid.
             _cmem_handlers.handle_one_time_completed(
                 event_object, db, event_id=event["id"],
+                # When Stripe says the payment happened. A one-off has
+                # no invoice to carry ``status_transitions.paid_at``,
+                # and the Session's own ``created`` is when the page
+                # was *opened* — up to 24h earlier. The event's
+                # timestamp is the completion instant, which is what
+                # the Community Care guard has to compare against a
+                # restriction. Subscript, not ``.get()``: ``event`` is
+                # a StripeObject and ``created`` is a required
+                # top-level field on every Stripe event.
+                event_created=int(event["created"]),
             )
         elif _cmem_handlers.owns_event(event_object):
             _cmem_handlers.handle_checkout_completed(

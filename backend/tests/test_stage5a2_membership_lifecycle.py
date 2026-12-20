@@ -802,7 +802,15 @@ class TestReconciliation:
             "grace_expired": 0, "period_elapsed": 0,
             "billing_after_departure": 0,
             "billing_after_departure_failed": 0,
-            "transitions_paused": 0, "bookings_released": 0, "errors": [],
+            "transitions_paused": 0, "bookings_released": 0,
+            # Stage 5A.4e added the paid-but-pending sweep. Written out
+            # in full rather than loosened to a subset: the point of
+            # this test is that a quiet platform produces a report of
+            # zeros, and a new counter appearing non-zero here would be
+            # a sweep doing something on an empty database.
+            "recovery_recovered": 0, "recovery_closed_dead": 0,
+            "recovery_needs_attention": 0, "recovery_unreadable": 0,
+            "errors": [],
         }
 
 

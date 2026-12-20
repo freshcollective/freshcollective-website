@@ -2541,8 +2541,9 @@ function AddPersonModal({ spaceSlug, existingMemberEmails, existingInviteEmails,
 // Access request row
 // ---------------------------------------------------------------------------
 
-function AccessRequestRow({ request, spaceSlug, isLast, onResolved, spaceTimezone }: {
+function AccessRequestRow({ request, spaceSlug, isLast, onResolved, onAwaitingPayment, spaceTimezone }: {
   request: AccessRequest; spaceSlug: string; isLast: boolean; onResolved: (id: string) => void
+  onAwaitingPayment: (id: string) => void
   spaceTimezone: string
 }) {
   const [approving, setApproving] = useState(false)
@@ -2556,13 +2557,60 @@ function AccessRequestRow({ request, spaceSlug, isLast, onResolved, spaceTimezon
     try {
       const res = await fetch(apiUrl(`/api/creator/spaces/${spaceSlug}/access-requests/${request.id}/${action}`),
         { method: 'POST', credentials: 'include' })
-      if (res.ok) onResolved(request.id)
+      if (res.ok) {
+        // On a paid Collective an approval admits nobody yet, so the
+        // row must stay — as "awaiting payment" rather than vanishing.
+        // Removing it was right while approval created the membership;
+        // now it would hide somebody the creator has just admitted and
+        // who is neither here nor in Members.
+        const body = await res.json().catch(() => ({}))
+        if (action === 'approve' && body?.awaiting_payment === true) {
+          onAwaitingPayment(request.id)
+        } else {
+          onResolved(request.id)
+        }
+      }
       else {
         const body = await res.json().catch(() => ({}))
         setError(typeof body.detail === 'string' ? body.detail : `Could not ${action} request.`)
       }
     } catch { setError('Something went wrong.') }
     finally { setter(false) }
+  }
+
+  // Approved on a paid Collective, and the fee is still outstanding.
+  //
+  // Approve has already happened, so the only action left is to take
+  // the approval back — which 5A.4e made possible while it is unused.
+  // Deliberately labelled "Revoke" rather than "Decline": declining
+  // answers a request, revoking withdraws an answer already given, and
+  // the creator is doing the second. The endpoint is the same one,
+  // which is why there is no new workflow behind this button.
+  if (request.awaiting_admission || request.awaiting_payment) {
+    return (
+      <li className={`flex items-center gap-3 px-5 py-4 ${!isLast ? 'border-b border-border' : ''}`}>
+        <Avatar name={request.user_display_name} />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[14px] font-medium text-navy-900">{request.user_display_name}</p>
+          <p className="mt-0.5 truncate text-[12px] text-black">{request.user_email}</p>
+          <p className="mt-0.5 text-[11px] text-black">
+            {request.awaiting_payment
+              ? 'Approved — awaiting payment. They can join once they’ve paid for membership.'
+              : 'Approved — they haven’t joined yet.'}
+          </p>
+          {error && <p className="mt-0.5 text-[11px] text-red-500">{error}</p>}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[12px] font-medium text-slate-500">
+            {request.awaiting_payment ? 'Awaiting payment' : 'Not joined yet'}
+          </span>
+          <button onClick={() => act('decline')} disabled={declining}
+            className="rounded-lg border border-slate-200 px-3 py-1.5 text-[12px] font-medium text-black hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-40">
+            {declining ? 'Revoking…' : 'Revoke'}
+          </button>
+        </div>
+      </li>
+    )
   }
 
   return (
@@ -3576,7 +3624,11 @@ export default function PeopleClient({ members: initialMembers, invitations, acc
             <ul>
               {accessRequests.map((req, i) => (
                 <AccessRequestRow key={req.id} request={req} spaceSlug={spaceSlug} spaceTimezone={spaceTimezone} isLast={i === accessRequests.length - 1}
-                  onResolved={(id) => setAccessRequests((prev) => prev.filter((r) => r.id !== id))} />
+                  onResolved={(id) => setAccessRequests((prev) => prev.filter((r) => r.id !== id))}
+                  onAwaitingPayment={(id) => setAccessRequests((prev) => prev.map((r) =>
+                    r.id === id
+                      ? { ...r, status: 'approved' as const, awaiting_admission: true, awaiting_payment: true }
+                      : r))} />
               ))}
             </ul>
           )}

@@ -52,6 +52,10 @@ _FAILED      = "collective.membership.payment_failed"
 _SCHEDULED   = "collective.membership.cancellation_scheduled"
 _ENDED       = "collective.membership.ended"
 _REACTIVATED = "collective.membership.reactivated"
+_JOIN_APPROVED = (
+    "collective.membership.join_approved_awaiting_payment"
+)
+_UNDELIVERABLE = "collective.membership.purchase_undeliverable"
 
 #: These are account and receipt messages, not preference-gated mail.
 _SHOW_PREFS = False
@@ -712,7 +716,25 @@ def _departure_billing_line(ctx: dict) -> str:
     unreachable. Telling them payments have stopped when we have not
     managed to stop them is the one sentence this message must not
     contain.
+
+    A one-time membership has no subscription, so neither branch below
+    applies to it: there is nothing to cancel and nothing to finalise.
+    What it needs said is that the money does not come back on its own.
+    ``one_time`` comes from the **agreement** (``is_one_time(sub)`` in
+    ``collective_membership_emit._base_payload``), not the Collective's
+    current pricing, so a creator who has since switched to monthly does
+    not change what a departing one-time member is told.
     """
+    if ctx.get("one_time"):
+        amount = (ctx.get("amount_label") or "").strip()
+        priced = f" of {amount}" if amount else ""
+        # The opening already says the membership has ended, so this
+        # paragraph only has to carry the part a one-time member cannot
+        # infer: the money does not come back on its own.
+        return (
+            "Leaving does not automatically refund your one-time "
+            f"membership payment{priced}."
+        )
     if ctx.get("billing_cancelled"):
         return (
             "Your membership subscription has been cancelled, so no "
@@ -746,7 +768,11 @@ class MembershipVoluntaryDepartureEmail:
         )
         back = (
             f"You're welcome to rejoin {name} later, subject to its "
-            "membership requirements."
+            "membership requirements"
+            + (
+                ", including any membership fee that applies at the time."
+                if ctx.get("one_time") else "."
+            )
         )
         return _payload(
             db, subject=subject, heading=heading,
@@ -770,6 +796,13 @@ class MembershipVoluntaryDepartureInApp:
             to="", subject=f"You've left {_collective(ctx)}",
             body_html="",
             body_text=(
+                # A one-time membership says nothing about subscriptions,
+                # because it has none. Shorter on purpose: an in-app line
+                # is read at a glance, and the refund detail belongs in
+                # the email where there is room to be exact.
+                "Your membership has ended. Anything you bought "
+                "separately is still yours."
+                if ctx.get("one_time") else
                 "Your membership has ended. "
                 + ("Your subscription is cancelled and no further payments "
                    "will be taken."
@@ -837,6 +870,171 @@ class MembershipDepartureBillingStoppedInApp:
             metadata={
                 "notification_type":
                     "collective_membership_departure_billing_stopped",
+                "url": ctx.get("membership_url") or "",
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
+# Approved to join, fee outstanding
+# ---------------------------------------------------------------------------
+#
+# The one message in this family addressed to somebody who is **not** a
+# member and holds no agreement. Everything else here describes money
+# that has moved; this describes money that has not, and says what the
+# person has to do about it.
+#
+# Two things it must never do. It must not congratulate them on joining
+# — they have not joined, and a welcome would be the "complimentary
+# membership" the design explicitly refuses. And it must not imply the
+# approval expires, because nothing expires it: the approved row is
+# durable and the message would be inventing a deadline to create
+# urgency.
+
+
+def _fee_sentence(ctx: dict) -> str:
+    """How the fee reads, or an empty string when none resolved.
+
+    ``one_time`` decides the tense: a joining fee is paid once and a
+    subscription continues, and the 15 December production testing
+    found that reusing recurring wording for a one-off was the single
+    most repeated defect in this family. Terms may be absent entirely
+    when the creator's pricing is incomplete, in which case the
+    message still has its point to make and simply makes it without a
+    number.
+    """
+    terms = _terms(ctx)
+    if not terms:
+        return ""
+    if ctx.get("one_time"):
+        return (
+            f"Membership of this collective is {terms}, paid once — there "
+            "is no renewal."
+        )
+    return f"Membership of this collective is {terms}."
+
+
+@template_for(_JOIN_APPROVED, CHANNEL_EMAIL_TRANSACTIONAL)
+class JoinApprovedAwaitingPaymentEmail:
+    key = f"{_JOIN_APPROVED}.email_transactional"
+    version = "v1"
+
+    def render(
+        self, db: Session, event: CommunicationEvent,
+        recipient: ResolvedRecipient,
+    ) -> RenderedPayload:
+        ctx = recipient.template_context
+        name = _collective(ctx)
+        subject = f"You're approved to join {name}"
+        opening = (
+            f"{name} has approved your request to join. The last step is "
+            "payment."
+        )
+        fee = _fee_sentence(ctx)
+        closing = (
+            "Your approval stays open until you complete it, so you can "
+            "come back to this whenever suits you."
+        )
+        return _payload(
+            db, subject=subject, greeting=_greeting(ctx.get("first_name")),
+            opening=opening,
+            paragraphs=[opening, fee, closing],
+            action=("Complete your membership",
+                    ctx.get("collective_url") or ""),
+            signoff="",
+            notification_type="collective_membership_join_approved",
+        )
+
+
+@template_for(_JOIN_APPROVED, CHANNEL_IN_APP)
+class JoinApprovedAwaitingPaymentInApp:
+    key = f"{_JOIN_APPROVED}.in_app"
+    version = "v1"
+
+    def render(self, db, event, recipient) -> RenderedPayload:
+        ctx = recipient.template_context
+        return RenderedPayload(
+            to="", subject=f"You're approved to join {_collective(ctx)}",
+            body_html="",
+            body_text="Complete your membership to finish joining.",
+            metadata={
+                "notification_type": "collective_membership_join_approved",
+                # Tapping it goes to the About page, where the purchase
+                # button is. Built by the emitter through
+                # ``public_app_url``; nothing is assembled here.
+                "url": ctx.get("collective_url") or "",
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
+# Bought, and we could not deliver it
+# ---------------------------------------------------------------------------
+#
+# The careful part is the tense. This message is sent when the refund
+# has been **accepted by Stripe**, which is not the same as the money
+# being back — card refunds take days. Saying "we have refunded you"
+# here would be a promise the bank has not kept yet, and the member
+# would check their statement and find nothing.
+#
+# So this one says it is on its way, and ``purchase.refunded`` — which
+# fires from the refund webhook, when Stripe has actually settled it —
+# is the one that says it has arrived. Two messages, because they are
+# two different facts.
+
+
+@template_for(_UNDELIVERABLE, CHANNEL_EMAIL_TRANSACTIONAL)
+class MembershipUndeliverableEmail:
+    key = f"{_UNDELIVERABLE}.email_transactional"
+    version = "v1"
+
+    def render(
+        self, db: Session, event: CommunicationEvent,
+        recipient: ResolvedRecipient,
+    ) -> RenderedPayload:
+        ctx = recipient.template_context
+        name = _collective(ctx)
+        amount = ctx.get("refund_amount_label") or ""
+        subject = f"Your {name} membership couldn't be completed"
+        opening = (
+            f"We weren't able to complete your membership of {name}, so "
+            "we're returning your payment in full."
+        )
+        money = (
+            f"A refund of {amount} is on its way to the card you paid "
+            "with. Refunds usually take a few business days to appear, "
+            "and we'll confirm when it lands."
+            if amount else
+            "A full refund is on its way to the card you paid with. "
+            "Refunds usually take a few business days to appear, and "
+            "we'll confirm when it lands."
+        )
+        stopped = (
+            "Nothing further will be charged."
+        )
+        return _payload(
+            db, subject=subject, greeting=_greeting(ctx.get("first_name")),
+            opening=opening, paragraphs=[opening, money, stopped],
+            action=None,
+            signoff="If anything about this doesn't look right, please "
+                    "get in touch.",
+            notification_type="collective_membership_undeliverable",
+        )
+
+
+@template_for(_UNDELIVERABLE, CHANNEL_IN_APP)
+class MembershipUndeliverableInApp:
+    key = f"{_UNDELIVERABLE}.in_app"
+    version = "v1"
+
+    def render(self, db, event, recipient) -> RenderedPayload:
+        ctx = recipient.template_context
+        return RenderedPayload(
+            to="", subject=f"{_collective(ctx)} membership not completed",
+            body_html="",
+            body_text="Your payment is being refunded.",
+            metadata={
+                "notification_type": "collective_membership_undeliverable",
                 "url": ctx.get("membership_url") or "",
             },
         )

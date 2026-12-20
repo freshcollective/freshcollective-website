@@ -200,6 +200,20 @@ export const getSpace = cache(async (slug: string) => {
   return res.json()
 })
 
+/**
+ * The joining offer for somebody holding an invitation or an approval.
+ *
+ * Null for everybody else, because the endpoint answers 404 to anyone
+ * without eligibility — the same answer a slug that does not exist
+ * gets, so a private Collective is never confirmed to exist by a
+ * refusal. The page treats null as "nothing to show here".
+ */
+export const getJoiningOffer = cache(async (slug: string) => {
+  const res = await fetchWithSession(`/api/spaces/${slug}/joining-offer`)
+  if (!res.ok) return null
+  return res.json()
+})
+
 export const getSpacePathways = cache(async (slug: string) => {
   const res = await fetchWithSession(`/api/spaces/${slug}/pathways`)
   if (!res.ok) return []
@@ -626,6 +640,24 @@ export interface ConnectRoutingReadyCreator {
 /** Money Fresh Collective is owed back by a creator, because a refund's
  *  Connect reversal could not complete. Mirrors the backend
  *  ``ConnectRecoveryOutstandingOut``. */
+/**
+ * Membership money nobody has resolved — mirrors the server's
+ * ``MembershipMoneyOut``.
+ *
+ * Derived on read, so an entry disappears when the refund completes,
+ * the billing stops, or the membership finally lands. There is no
+ * resolve step and nothing to clear.
+ */
+export interface MembershipMoneyOutstanding {
+  kind: 'refund' | 'billing' | 'unfulfilled'
+  agreement_id: string | null
+  user_id: string | null
+  space_id: string | null
+  amount_cents: number
+  currency: string
+  detail: string
+}
+
 export interface ConnectRecoveryOutstanding {
   creator_user_id: string
   creator_name: string
@@ -672,6 +704,7 @@ export interface MotherWorldOverview {
   /** Optional so an overview served by an older backend still parses. */
   connect_routing_ready?: ConnectRoutingReadyCreator[]
   connect_recovery_outstanding?: ConnectRecoveryOutstanding[]
+  membership_money_outstanding?: MembershipMoneyOutstanding[]
 }
 
 export const getMotherWorldOverview = cache(async (): Promise<MotherWorldOverview | null> => {

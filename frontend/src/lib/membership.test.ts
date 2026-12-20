@@ -20,9 +20,9 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
 import {
-  formatDay, formatMoment, formatMoney, formatRecurring, offerPhrase,
-  owesConversion, paidJoinAction, recognisesMembership,
-  subscribeRefusalMessage,
+  formatDay, formatMoment, formatMoney, formatRecurring, JOIN_LABEL,
+  joinVerb, offerPhrase, owesConversion, paidJoinAction,
+  recognisesMembership, subscribeRefusalMessage,
 } from './membership.ts'
 import type { MembershipState } from '../types/platform.ts'
 
@@ -254,6 +254,42 @@ describe('subscribeRefusalMessage', () => {
   test('no refusal is no message', () => {
     assert.equal(subscribeRefusalMessage(null), null)
   })
+
+  test('joining eligibility is explained as a next step, not a dead end', () => {
+    // The refusal a private paid Collective now returns. Paying is not
+    // the remedy — that is the whole point — so the message has to name
+    // what is, and say the fee still applies afterwards.
+    const m = subscribeRefusalMessage('membership_join_not_permitted') ?? ''
+    assert.match(m, /private/)
+    assert.match(m, /Request access/)
+    assert.match(m, /once you’re able to join/)
+  })
+
+  test('a frozen or full Collective says so plainly', () => {
+    assert.match(
+      subscribeRefusalMessage('membership_collective_unavailable') ?? '',
+      /isn’t accepting new members/,
+    )
+    assert.match(
+      subscribeRefusalMessage('membership_collective_full') ?? '',
+      /member limit/,
+    )
+  })
+
+  test('every backend refusal code has a sentence', () => {
+    // An unmapped code falls through to a neutral line, which is safe
+    // but tells the member nothing. These are the codes
+    // ``collective_membership_eligibility`` can actually return.
+    for (const code of [
+      'membership_billing_unavailable', 'membership_not_paid',
+      'already_subscribed', 'membership_own_collective',
+      'membership_auto_managed', 'membership_payment_verifying',
+      'membership_not_available_to_you', 'membership_join_not_permitted',
+      'membership_collective_unavailable', 'membership_collective_full',
+    ]) {
+      assert.ok(subscribeRefusalMessage(code), `${code} has no message`)
+    }
+  })
 })
 
 
@@ -301,11 +337,49 @@ describe('paidJoinAction — what the button says', () => {
     const a = paidJoinAction(paid({}, {
       pricing_type: 'paid_one_time', amount_cents: 799,
     }))
-    assert.equal(a.kind === 'subscribe' && a.label, 'Subscribe — A$7.99 once')
+    // "Subscribe — A$7.99 once" is what production showed on 15 Dec,
+    // and it contradicts itself in four words: Subscribe promises a
+    // recurring relationship, once denies it. A one-time membership
+    // creates no Stripe subscription, has no renewal and no period, so
+    // the verb has to be Join.
+    assert.equal(
+      a.kind === 'subscribe' && a.label, 'Join Collective — A$7.99 once',
+    )
+  })
+
+  test('Subscribe is reserved for the two recurring arrangements', () => {
+    // The whole convention in one table. Free is not here because it
+    // never reaches paidJoinAction — it gets JOIN_LABEL directly.
+    const cases: Array<[string, number, string]> = [
+      ['paid_monthly', 599, 'Subscribe — A$5.99/month'],
+      ['paid_annual', 999, 'Subscribe — A$9.99/year'],
+      ['paid_one_time', 799, 'Join Collective — A$7.99 once'],
+    ]
+    for (const [pricing_type, amount_cents, expected] of cases) {
+      const a = paidJoinAction(paid({}, { pricing_type, amount_cents }))
+      assert.equal(a.kind === 'subscribe' && a.label, expected, pricing_type)
+    }
+  })
+
+  test('joinVerb says Subscribe only for a recurring commitment', () => {
+    assert.equal(joinVerb('paid_monthly'), 'Subscribe')
+    assert.equal(joinVerb('paid_annual'), 'Subscribe')
+    assert.equal(joinVerb('paid_one_time'), 'Join Collective')
+    assert.equal(joinVerb('free'), 'Join Collective')
+    // An unknown or absent arrangement must not claim a subscription.
+    assert.equal(joinVerb(undefined), 'Join Collective')
+    assert.equal(joinVerb('something_new'), 'Join Collective')
+  })
+
+  test('the free label has one spelling', () => {
+    // Three surfaces render it; a second spelling is how they drift.
+    assert.equal(JOIN_LABEL, 'Join Collective')
   })
 
   test('an offer with no amount still offers a usable button', () => {
     const a = paidJoinAction(paid({}, { amount_cents: null, is_paid: false }))
+    // Still a verb, still arrangement-appropriate: the default pricing
+    // type in this fixture is monthly.
     assert.equal(a.kind === 'subscribe' && a.label, 'Subscribe')
   })
 
