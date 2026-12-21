@@ -2335,6 +2335,17 @@ def join_space(
             # promised.
             guard_member_allowance(space, db)
             membership_grant.reactivate(db, existing, now=datetime.utcnow())
+            # Readmission is an admission, so any eligibility behind it
+            # is spent — the same call the other three doors make.
+            #
+            # This branch committed and returned without it, so a
+            # returning member kept a standing invitation or approval:
+            # exactly the lifetime pass consumption exists to remove,
+            # and the reason a successful readmission could leave
+            # ``admitted_at`` NULL on an approved request.
+            _cmem_eligibility.consume_eligibility(
+                db, user=current_user, space=space, now=datetime.utcnow(),
+            )
             db.commit()
             # No second welcome: the Collective's welcome is a
             # first-arrival moment, and ``_emit_collective_welcome``

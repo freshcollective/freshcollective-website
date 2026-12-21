@@ -18,10 +18,12 @@ from datetime import datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import text
 
 from app.creator.routes import add_or_invite_member
 from app.creator.schemas import AddMemberRequest
 from app.models.platform import (
+    SpaceAccessRequest,
     SpaceInvitation,
     SpaceMembership,
     SpaceMembershipStatus,
@@ -1384,3 +1386,250 @@ class TestCommunityCareClosesBothCreatorDoors:
         assert exc.value.status_code == 403
         assert "temporarily paused" in exc.value.detail
         assert _membership(db, space, person) is None
+
+
+class TestReadmissionSpendsTheEligibilityBehindIt:
+    """Why a successful free readmission left ``admitted_at`` NULL.
+
+    Four doors reactivate a membership. Three of them spend the
+    invitation or approval that authorised the admission;
+    ``join_space``'s rejoin branch committed and returned without
+    doing so, so a returning member kept a standing approval — the
+    lifetime pass consumption exists to remove, and the established
+    rule it breaks is that a former member needs fresh eligibility.
+
+    Nothing to do with the paid flag: the branch takes no notice of
+    pricing, and the gap is on the free path.
+    """
+
+    def _joined_then_left_voluntarily(self, db, space, person):
+        from app.spaces.routes import join_space
+        space.is_public = True
+        db.flush()
+        join_space(
+            space.slug, db=db, current_user=person, background_tasks=None,
+        )
+        membership_removal.end_membership(
+            db,
+            membership=_membership(db, space, person),
+            space=space,
+            actor_user_id=person.id,
+            now=datetime.utcnow(),
+            decision=membership_removal.RemovalDecision(
+                kind=membership_removal.REMOVAL_VOLUNTARY,
+            ),
+            revoke_purchased_access=False,
+            cancel_passes=False,
+            cancel_future_bookings=False,
+            note="left",
+        )
+        db.flush()
+
+    def test_rejoining_spends_an_approved_request(
+        self, db, make_space, make_user,
+    ):
+        """THE DEFECT. Membership comes back and the approval must not
+        survive it."""
+        from app.spaces.routes import join_space
+
+        space, person = make_space(), make_user()
+        self._joined_then_left_voluntarily(db, space, person)
+        req = _request_row(db, space, person, status="approved")
+
+        out = join_space(
+            space.slug, db=db, current_user=person, background_tasks=None,
+        )
+
+        assert out.get("rejoined") is True
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+        db.refresh(req)
+        assert req.admitted_at is not None, (
+            "readmitted, and the approval is still standing"
+        )
+
+    def test_rejoining_spends_a_live_invitation_too(
+        self, db, make_space, make_user,
+    ):
+        """``consume_eligibility`` marks both records, so an
+        invitation held alongside is spent by the same admission."""
+        from app.spaces.routes import join_space
+
+        space, person = make_space(), make_user()
+        self._joined_then_left_voluntarily(db, space, person)
+        _invite(db, space, person.email)
+
+        join_space(
+            space.slug, db=db, current_user=person, background_tasks=None,
+        )
+
+        assert (
+            db.query(SpaceInvitation)
+            .filter(
+                SpaceInvitation.space_id == space.id,
+                SpaceInvitation.accepted_at.is_(None),
+            )
+            .count()
+        ) == 0
+
+    def test_a_first_join_with_no_eligibility_is_unaffected(
+        self, db, make_space, make_user,
+    ):
+        """An open Collective admits anybody and there is nothing to
+        spend. Guards against the fix assuming eligibility exists."""
+        from app.spaces.routes import join_space
+
+        space, person = make_space(), make_user()
+        space.is_public = True
+        db.flush()
+
+        out = join_space(
+            space.slug, db=db, current_user=person, background_tasks=None,
+        )
+        assert out["joined"] is True
+
+
+class TestTheProductionApprovalSequence:
+    """Jenson's sequence on Moonlit Circle, step for step, under
+    production's session semantics.
+
+    Historical removed membership → the stale approval revoked → a
+    fresh request → approved in Creator Studio, with the paid flag
+    false. In production that produced an active membership and an
+    approved request still carrying ``admitted_at = NULL``.
+
+    ``autoflush`` is the reason. ``app.core.database.SessionLocal`` is
+    built with ``autoflush=False``; the suite's sessionmaker does not
+    pass it and so defaults to True. ``approve_access_request`` sets
+    ``req.status = "approved"`` and then has ``consume_eligibility``
+    read the row back by that status — which only works if something
+    flushes in between. The suite flushed; production did not.
+
+    So these tests switch autoflush off. Without that they pass
+    against the defect, which is exactly what happened.
+    """
+
+    @pytest.fixture
+    def production_session(self, db):
+        """The session behaves as ``SessionLocal`` does in production."""
+        previous = db.autoflush
+        db.autoflush = False
+        yield db
+        db.autoflush = previous
+
+    def _historical_removal(self, db, space, person):
+        _invite(db, space, person.email)
+        accept_invite(
+            _invitation(db, space).token,
+            db=db, current_user=person, background_tasks=None,
+        )
+        membership_removal.end_membership(
+            db,
+            membership=_membership(db, space, person),
+            space=space,
+            actor_user_id=space.creator_id,
+            now=datetime.utcnow(),
+            decision=membership_removal.RemovalDecision(
+                kind=membership_removal.REMOVAL_BY_CREATOR,
+            ),
+            revoke_purchased_access=False,
+            cancel_passes=False,
+            cancel_future_bookings=False,
+            note="removed",
+        )
+        db.flush()
+        row = _membership(db, space, person)
+        row.removal_kind = None
+        row.removed_at = None
+        db.flush()
+
+    def _the_whole_sequence(self, db, space, person):
+        """Stale approval revoked, fresh request lodged, then
+        approved — the three Creator Studio actions in order."""
+        from app.creator.routes import decline_access_request
+        from app.spaces.routes import request_access
+
+        stale = _request_row(db, space, person, status="approved")
+        decline_access_request(
+            space.slug, stale.id,
+            db=db, current_user=_owner(db, space),
+        )
+        space.is_public = False
+        db.flush()
+        request_access(space.slug, db=db, current_user=person)
+        fresh = (
+            db.query(SpaceAccessRequest)
+            .filter(
+                SpaceAccessRequest.space_id == space.id,
+                SpaceAccessRequest.user_id == person.id,
+            )
+            .one()
+        )
+        assert fresh.status == "pending", fresh.status
+        _approve(db, space, fresh.id)
+        return fresh
+
+    def test_membership_becomes_active(
+        self, production_session, make_space, make_user,
+    ):
+        db = production_session
+        space, person = make_space(), make_user()
+        self._historical_removal(db, space, person)
+
+        self._the_whole_sequence(db, space, person)
+
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_admitted_at_is_populated(
+        self, production_session, make_space, make_user,
+    ):
+        """THE PRODUCTION DEFECT. Fails without the flush."""
+        db = production_session
+        space, person = make_space(), make_user()
+        self._historical_removal(db, space, person)
+
+        fresh = self._the_whole_sequence(db, space, person)
+
+        assert fresh.status == "approved"
+        assert fresh.admitted_at is not None, (
+            "approved and admitted, yet the approval is still standing"
+        )
+
+    def test_it_is_populated_in_the_committed_row(
+        self, production_session, make_space, make_user,
+    ):
+        """Read back from the database rather than the identity map,
+        so a value that only exists in memory cannot pass."""
+        db = production_session
+        space, person = make_space(), make_user()
+        self._historical_removal(db, space, person)
+        fresh = self._the_whole_sequence(db, space, person)
+
+        db.expire_all()
+        row = db.execute(
+            text(
+                "SELECT status, admitted_at FROM space_access_requests "
+                "WHERE id = :i"
+            ),
+            {"i": fresh.id},
+        ).first()
+        assert row.status == "approved"
+        assert row.admitted_at is not None
+
+    def test_the_paid_flag_is_not_involved(
+        self, production_session, make_space, make_user,
+    ):
+        """It is false here, as in production. The defect was never
+        about pricing — it was about when the row reached the
+        database."""
+        from app.core.config import settings
+        assert settings.paid_collective_membership_enabled is False
+
+        db = production_session
+        space, person = make_space(), make_user()
+        self._historical_removal(db, space, person)
+        fresh = self._the_whole_sequence(db, space, person)
+        assert fresh.admitted_at is not None

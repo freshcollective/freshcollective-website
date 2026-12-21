@@ -4010,6 +4010,24 @@ def approve_access_request(
     req.status = "approved"
     from datetime import datetime as _dt
     req.updated_at = _dt.utcnow()
+    # Flushed before ``consume_eligibility`` reads it back, and this
+    # line is the whole correction.
+    #
+    # Consumption was deliberately placed after this assignment,
+    # because it looks for an *approved* request and the row is still
+    # ``pending`` above. What that reasoning assumed was autoflush:
+    # ``SessionLocal`` is built with ``autoflush=False``, so the
+    # pending status change never reached the database before the
+    # SELECT, the filter matched nothing, and ``admitted_at`` was left
+    # NULL on a request that had just admitted somebody. The commit
+    # afterwards then wrote ``approved`` — hence a live membership and
+    # an unspent approval.
+    #
+    # It passed every test because the suite's sessionmaker does not
+    # pass ``autoflush=False`` and therefore defaults to True, which
+    # flushed the change on the suite's behalf. The regression test
+    # for this turns autoflush off so it reads production's semantics.
+    db.flush()
 
     # Spend the eligibility now the request reads ``approved``, and
     # only where somebody was actually admitted. On a paid Collective
