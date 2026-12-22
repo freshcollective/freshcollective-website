@@ -14,6 +14,7 @@ travel with it.
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timedelta
 
 import pytest
@@ -27,6 +28,7 @@ from app.models.platform import (
     SpaceInvitation,
     SpaceMembership,
     SpaceMembershipStatus,
+    SpaceRole,
 )
 from app.models.user import User
 from app.services import membership_removal
@@ -1633,3 +1635,254 @@ class TestTheProductionApprovalSequence:
         self._historical_removal(db, space, person)
         fresh = self._the_whole_sequence(db, space, person)
         assert fresh.admitted_at is not None
+
+
+class TestTheFeeGovernsAdmissionNotRowCreation:
+    """Sophie was admitted to a A$5.99/month Collective for nothing.
+
+    She had been a paid member, left voluntarily on 15 December, and
+    accepted an invitation issued while the Collective was still free.
+    The flag was on and the pricing was current; neither mattered,
+    because no pricing function was reached on her path.
+
+    The 402 sat inside ``if not existing:``, which assumed only a
+    brand-new member could be admitted here. A returning member has a
+    ``removed`` row, so they took the reactivation branch instead and
+    arrived at membership without the fee being considered at all.
+
+    The check now precedes both branches — the shape ``join_space``
+    has always had and ``approve_access_request`` was corrected to.
+    Nothing about the invitation's own history is consulted: an
+    invitation issued before a price change is not a waiver, and there
+    is no grandfathering here.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _enable_billing(self, monkeypatch):
+        from app.core.config import settings
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", True,
+        )
+
+    def _was_a_member_then_left(self, db, space, person, *, kind=None):
+        """Her exact history: a member while the Collective was free,
+        gone by her own choice."""
+        db.add(SpaceMembership(
+            id=f"sm_{uuid.uuid4().hex[:10]}", space_id=space.id,
+            user_id=person.id, role=SpaceRole.learner,
+            status=SpaceMembershipStatus.active, source="purchase",
+        ))
+        db.flush()
+        membership_removal.end_membership(
+            db, membership=_membership(db, space, person), space=space,
+            actor_user_id=person.id,
+            now=datetime(2026, 12, 15, 10, 0),
+            decision=membership_removal.RemovalDecision(
+                kind=kind or membership_removal.REMOVAL_VOLUNTARY,
+            ),
+            revoke_purchased_access=False, cancel_passes=False,
+            cancel_future_bookings=False, note="left",
+        )
+        db.flush()
+
+    def _invitation_predating_the_price_change(
+        self, db, space, person, *, role=SpaceRole.learner,
+    ):
+        """Issued while the Collective was free, then the price is set
+        — the ordering that makes this Sophie's case rather than an
+        ordinary paid invitation."""
+        token = str(uuid.uuid4())
+        db.add(SpaceInvitation(
+            id=f"inv_{uuid.uuid4().hex[:10]}", space_id=space.id,
+            email=person.email.lower(), name="Sophie", role=role,
+            invited_by_id=space.creator_id, token=token,
+            sent_at=datetime(2026, 12, 10, 9, 0),
+        ))
+        db.flush()
+        space.pricing_type = "paid_monthly"
+        space.pricing_amount_cents = 599
+        db.flush()
+        return token
+
+    def test_a_returning_member_is_sent_to_checkout(
+        self, db, make_space, make_user,
+    ):
+        """THE REGRESSION, step for step."""
+        space, sophie = make_space(), make_user()
+        self._was_a_member_then_left(db, space, sophie)
+        token = self._invitation_predating_the_price_change(
+            db, space, sophie,
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                token, db=db, current_user=sophie, background_tasks=None,
+            )
+
+        assert exc.value.status_code == 402
+        assert exc.value.detail["code"] == "membership_payment_required"
+        assert _membership(db, space, sophie).status == (
+            SpaceMembershipStatus.removed
+        ), "readmitted to a paid Collective without paying"
+
+    def test_the_invitation_survives_the_refusal(
+        self, db, make_space, make_user,
+    ):
+        """It is the eligibility she needs at checkout, so refusing
+        must not spend it."""
+        space, sophie = make_space(), make_user()
+        self._was_a_member_then_left(db, space, sophie)
+        token = self._invitation_predating_the_price_change(
+            db, space, sophie,
+        )
+        with pytest.raises(HTTPException):
+            accept_invite(
+                token, db=db, current_user=sophie, background_tasks=None,
+            )
+
+        row = (
+            db.query(SpaceInvitation)
+            .filter(SpaceInvitation.token == token)
+            .one()
+        )
+        assert row.accepted_at is None
+
+    def test_she_can_still_be_readmitted_once_the_fee_is_paid(
+        self, db, make_space, make_user,
+    ):
+        """The refusal is a door, not a wall — checkout must accept
+        her, or the journey dead-ends."""
+        from app.services.checkout_orchestration import (
+            _membership_readmission_block,
+        )
+        space, sophie = make_space(), make_user()
+        self._was_a_member_then_left(db, space, sophie)
+        self._invitation_predating_the_price_change(db, space, sophie)
+
+        assert _membership_readmission_block(
+            db, user=sophie, space=space,
+        ) is None
+
+    def test_a_brand_new_member_is_still_sent_to_checkout(
+        self, db, make_space, make_user,
+    ):
+        """The case that always worked, so the hoist cannot have
+        broken it."""
+        space, person = make_space(), make_user()
+        token = self._invitation_predating_the_price_change(
+            db, space, person,
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                token, db=db, current_user=person, background_tasks=None,
+            )
+        assert exc.value.status_code == 402
+        assert _membership(db, space, person) is None
+
+    def test_a_free_collective_still_readmits_immediately(
+        self, db, make_space, make_user,
+    ):
+        """No fee, no refusal. The hoist must not make every
+        readmission conditional."""
+        space, person = make_space(), make_user()
+        self._was_a_member_then_left(db, space, person)
+        token = str(uuid.uuid4())
+        db.add(SpaceInvitation(
+            id=f"inv_{uuid.uuid4().hex[:10]}", space_id=space.id,
+            email=person.email.lower(), name="n", role=SpaceRole.learner,
+            invited_by_id=space.creator_id, token=token, sent_at=datetime.utcnow(),
+        ))
+        db.flush()
+
+        accept_invite(
+            token, db=db, current_user=person, background_tasks=None,
+        )
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_a_caretaker_role_is_still_exempt(
+        self, db, make_space, make_user,
+    ):
+        """A returning moderator is not a paying member."""
+        space, person = make_space(), make_user()
+        self._was_a_member_then_left(db, space, person)
+        token = self._invitation_predating_the_price_change(
+            db, space, person, role=SpaceRole.moderator,
+        )
+
+        accept_invite(
+            token, db=db, current_user=person, background_tasks=None,
+        )
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_an_active_member_is_unaffected(
+        self, db, make_space, make_user,
+    ):
+        """Already in, so the fee gate must not catch them — they are
+        not being admitted to anything."""
+        space, person = make_space(), make_user()
+        _invite(db, space, person.email)
+        accept_invite(
+            _invitation(db, space).token,
+            db=db, current_user=person, background_tasks=None,
+        )
+        space.pricing_type = "paid_monthly"
+        db.flush()
+
+        token = str(uuid.uuid4())
+        db.add(SpaceInvitation(
+            id=f"inv_{uuid.uuid4().hex[:10]}", space_id=space.id,
+            email=person.email.lower(), name="n", role=SpaceRole.learner,
+            invited_by_id=space.creator_id, token=token, sent_at=datetime.utcnow(),
+        ))
+        db.flush()
+
+        accept_invite(
+            token, db=db, current_user=person, background_tasks=None,
+        )
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_a_block_is_reported_as_a_block_not_as_a_fee(
+        self, db, make_space, make_user,
+    ):
+        """Ordering: a blocked person must not be sent to pay for
+        something they cannot have."""
+        space, person = make_space(), make_user()
+        self._was_a_member_then_left(
+            db, space, person, kind=membership_removal.REMOVAL_BY_ADMIN,
+        )
+        token = self._invitation_predating_the_price_change(
+            db, space, person,
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                token, db=db, current_user=person, background_tasks=None,
+            )
+        assert exc.value.status_code == 409
+
+    def test_a_freeze_still_refuses_before_the_fee(
+        self, db, make_space, make_user,
+    ):
+        """Community Care keeps precedence over the fee."""
+        space, person = make_space(), make_user()
+        self._was_a_member_then_left(db, space, person)
+        token = self._invitation_predating_the_price_change(
+            db, space, person,
+        )
+        space.frozen_at = datetime.utcnow()
+        space.frozen_until = None
+        db.flush()
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                token, db=db, current_user=person, background_tasks=None,
+            )
+        assert exc.value.status_code == 403
+        assert "temporarily paused" in exc.value.detail

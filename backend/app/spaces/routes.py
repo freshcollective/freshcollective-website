@@ -2639,6 +2639,86 @@ def accept_invite(
         .first()
     )
     _welcome = None
+    role_value = (
+        invite.role.value if hasattr(invite.role, "value")
+        else str(invite.role)
+    )
+
+    # The fee governs **admission**, not row-creation.
+    #
+    # This check used to sit inside the ``if not existing`` branch
+    # below, on the assumption that only a brand-new member could be
+    # admitted here. A returning member has a ``removed`` row, so they
+    # took the reactivation branch instead and reached membership
+    # without the fee ever being considered — the pricing functions are
+    # not called anywhere on that path. Sophie was admitted to a
+    # A$5.99/month Collective for nothing that way.
+    #
+    # Hoisted, so both doors through this endpoint — reactivating a
+    # returning member and creating a new one — answer to the same
+    # rule. It is the shape ``join_space`` has always had, where the
+    # refusal is unconditional and precedes the membership branch, and
+    # the one ``approve_access_request`` was corrected to on 22 Dec.
+    #
+    # Deliberately placed **after** the Community Care guard above and
+    # **before** the rejoining checks below, so a frozen Collective
+    # still refuses first, and a blocked person is still told they are
+    # blocked rather than being sent to pay for something they cannot
+    # have.
+    #
+    # Unchanged by the move: learners only — a creator or moderator is
+    # a caretaker, not a paying member; the invitation is **not**
+    # consumed, because it is the eligibility the buyer needs at
+    # checkout; and an existing *active* member never reaches it,
+    # because they are already in.
+    _already_in = existing is not None and (
+        existing.status.value if hasattr(existing.status, "value")
+        else str(existing.status)
+    ) != SpaceMembershipStatus.removed.value
+    _returning = existing is not None and not _already_in
+
+    # Whether they may come back at all is asked **before** the fee.
+    #
+    # ``may_rejoin_by_creator_decision``, not ``may_rejoin``: a
+    # creator's invitation carries the readmission authority the
+    # direct creator re-add used to carry, including for a historical
+    # removal nobody can reconstruct. A block still refuses, and so do
+    # admin and auto_role removals.
+    #
+    # Order matters, and the first draft of this fix got it wrong:
+    # with the fee first, somebody barred from the Collective was sent
+    # to checkout for a membership they could never hold.
+    if _returning and not membership_grant.may_rejoin_by_creator_decision(
+        existing
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Your membership of this collective is not active. "
+                "Please contact the collective's creator."
+            ),
+        )
+
+    if (
+        not _already_in
+        and role_value == SpaceRole.learner.value
+        and _membership_pricing.free_join_blocked_by_payment(
+            space.pricing_type
+        )
+    ):
+        db.commit()       # keep the invitation; nothing else changed
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={
+                "code": "membership_payment_required",
+                "message": (
+                    "You're invited to this collective. Membership "
+                    "here is paid, so the last step is checkout."
+                ),
+                "space_slug": space.slug,
+            },
+        )
+
     if existing is not None:
         # A third membership door, and it had the same bug ``join_space``
         # did: the lookup above has no status filter, so a ``removed``
@@ -2656,68 +2736,22 @@ def accept_invite(
             if hasattr(existing.status, "value") else str(existing.status)
         )
         if existing_status == SpaceMembershipStatus.removed.value:
-            # ``may_rejoin_by_creator_decision``, not ``may_rejoin``:
-            # a creator's invitation carries the readmission authority
-            # that the direct creator re-add used to carry, including
-            # for a historical removal nobody can reconstruct. A block
-            # still refuses, and so do admin and auto_role removals.
-            if not membership_grant.may_rejoin_by_creator_decision(existing):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=(
-                        "Your membership of this collective is not active. "
-                        "Please contact the collective's creator."
-                    ),
-                )
-            role_value = (
-                invite.role.value if hasattr(invite.role, "value")
-                else str(invite.role)
-            )
+            # Both gates above have already passed: they may come back,
+            # and either no fee applies or they are a caretaker.
             if role_value == SpaceRole.learner.value:
                 guard_member_allowance(space, db)
             membership_grant.reactivate(db, existing, now=datetime.utcnow())
             existing.role = role_value
     if not existing:
-        role_value = invite.role.value if hasattr(invite.role, "value") else str(invite.role)
-
-        # Stage 5A.4c — an invitation grants eligibility to join, not a
-        # complimentary membership.
+        # The fee was settled above, for this branch and the
+        # reactivation one alike.
         #
-        # On a paid Collective the invitee still owes the fee, so this
-        # door stops here: no membership row, no welcome, and — the part
-        # that matters — **the invitation is not consumed**. It is the
-        # durable record of the creator's decision, and
-        # ``collective_membership_eligibility.was_admitted_but_has_not_paid``
-        # reads it to let this person reach checkout on a Collective
-        # that would otherwise refuse a stranger. Deleting it here would
-        # delete the very eligibility the buyer is about to need.
+        # An invitation grants eligibility to join, never a
+        # complimentary membership: on a paid Collective the 402 above
+        # has already stopped a learner here, leaving the invitation
+        # unspent so ``was_admitted_but_has_not_paid`` can read it at
+        # checkout.
         #
-        # Learners only. A creator or moderator being invited is a
-        # caretaker, not a paying member, and their admission is
-        # unchanged.
-        #
-        # ``free_join_blocked_by_payment`` is false while
-        # ``paid_collective_membership_enabled`` is off, so a free
-        # Collective — and every Collective today — is untouched.
-        if (
-            role_value == SpaceRole.learner.value
-            and _membership_pricing.free_join_blocked_by_payment(
-                space.pricing_type
-            )
-        ):
-            db.commit()       # keep the invitation; nothing else changed
-            raise HTTPException(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail={
-                    "code": "membership_payment_required",
-                    "message": (
-                        "You're invited to this collective. Membership "
-                        "here is paid, so the last step is checkout."
-                    ),
-                    "space_slug": space.slug,
-                },
-            )
-
         # An invitation does not exempt the Collective from its plan's
         # member allowance — otherwise the cap could be bypassed simply
         # by inviting past it. Caretaker roles (creator / moderator) are
