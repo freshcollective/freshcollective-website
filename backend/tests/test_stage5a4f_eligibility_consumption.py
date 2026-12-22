@@ -395,3 +395,186 @@ class TestTheCreatorKeepsSeeingThemWhenTheFeeStops:
         assert client.get(
             f"/api/creator/spaces/{private_space.slug}/access-requests",
         ).json() == []
+
+
+# ---------------------------------------------------------------------------
+# Paid fulfilment — the half consumption coverage was missing
+# ---------------------------------------------------------------------------
+
+
+class TestPaidFulfilmentSpendsTheEligibility:
+    """Consumption on the paid path, through both doors.
+
+    Everything above tests the *free* doors, where admission and
+    consumption happen in the same request. On a paid Collective they
+    are separated by Stripe: acceptance or approval 402s, the person
+    pays, and the eligibility is spent later by
+    ``collective_membership_lifecycle`` at activation — guarded on the
+    membership having actually been created, reactivated or unpaused.
+
+    Nothing asserted that last step for either door. It matters
+    because it is what stops a paid member keeping a standing
+    invitation after buying their way in, and because the consumption
+    reads rows back inside a transaction that has just written a
+    membership.
+
+    These run with ``autoflush`` off, which is how ``SessionLocal``
+    behaves in production — the suite's own sessionmaker defaults it
+    on, and that difference has already hidden one defect of exactly
+    this shape.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _enable_billing(self, monkeypatch):
+        from app.core.config import settings
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", True,
+        )
+
+    @pytest.fixture
+    def production_session(self, db):
+        previous = db.autoflush
+        db.autoflush = False
+        yield db
+        db.autoflush = previous
+
+    @pytest.fixture
+    def paid_space(self, db, private_space):
+        private_space.pricing_type = "paid_monthly"
+        db.flush()
+        return private_space
+
+    def _agreement(self, db, space, user):
+        from app.models.collective_membership import CollectiveMembership
+        row = CollectiveMembership(
+            id=_uid("cm"), user_id=user.id, space_id=space.id,
+            status="pending", interval="month", interval_count=1,
+            amount_cents=599, currency="AUD",
+            platform_fee_basis_points=800, stripe_mode="test",
+        )
+        db.add(row)
+        db.flush()
+        return row
+
+    def _activate(self, db, agreement, *, invoice_id):
+        from app.services import collective_membership_lifecycle as lifecycle
+        return lifecycle.activate_from_first_invoice(
+            db, subscription=agreement, invoice_id=invoice_id,
+            invoice_amount_cents=599, invoice_currency="AUD",
+            stripe_subscription_id="sub_cov", charge_id=None,
+            payment_intent_id=None, period_start=None, period_end=None,
+            now=NOW, paid_at=NOW,
+        )
+
+    def test_paying_after_an_invitation_spends_the_invitation(
+        self, production_session, paid_space, visitor,
+    ):
+        db = production_session
+        db.add(SpaceInvitation(
+            id=_uid("inv"), space_id=paid_space.id,
+            email=visitor.email.lower(), name=visitor.name or visitor.email,
+            role=SpaceRole.learner, invited_by_id=paid_space.creator_id,
+            token=_uid("tok"), sent_at=NOW,
+        ))
+        db.flush()
+
+        outcome = self._activate(
+            db, self._agreement(db, paid_space, visitor),
+            invoice_id="in_cov_invite",
+        )
+        assert outcome.membership in ("created", "reactivated", "unpaused"), (
+            f"precondition: admission must succeed, got {outcome.membership}"
+        )
+
+        row = (
+            db.query(SpaceInvitation)
+            .filter(SpaceInvitation.space_id == paid_space.id)
+            .one()
+        )
+        assert row.accepted_at is not None, (
+            "paid their way in and kept a standing invitation"
+        )
+
+    def test_paying_after_an_approval_spends_the_approval(
+        self, production_session, paid_space, visitor,
+    ):
+        db = production_session
+        req = SpaceAccessRequest(
+            id=_uid("ar"), space_id=paid_space.id, user_id=visitor.id,
+            status="approved", admitted_at=None,
+        )
+        db.add(req)
+        db.flush()
+
+        outcome = self._activate(
+            db, self._agreement(db, paid_space, visitor),
+            invoice_id="in_cov_approve",
+        )
+        assert outcome.membership in ("created", "reactivated", "unpaused"), (
+            f"precondition: admission must succeed, got {outcome.membership}"
+        )
+
+        db.refresh(req)
+        assert req.admitted_at is not None, (
+            "paid their way in and kept a standing approval"
+        )
+
+    def test_holding_both_spends_both(
+        self, production_session, paid_space, visitor,
+    ):
+        """One admission, so neither record may be left standing."""
+        db = production_session
+        db.add(SpaceInvitation(
+            id=_uid("inv"), space_id=paid_space.id,
+            email=visitor.email.lower(), name="both",
+            role=SpaceRole.learner, invited_by_id=paid_space.creator_id,
+            token=_uid("tok"), sent_at=NOW,
+        ))
+        req = SpaceAccessRequest(
+            id=_uid("ar"), space_id=paid_space.id, user_id=visitor.id,
+            status="approved", admitted_at=None,
+        )
+        db.add(req)
+        db.flush()
+
+        self._activate(
+            db, self._agreement(db, paid_space, visitor),
+            invoice_id="in_cov_both",
+        )
+
+        inv = (
+            db.query(SpaceInvitation)
+            .filter(SpaceInvitation.space_id == paid_space.id)
+            .one()
+        )
+        db.refresh(req)
+        assert inv.accepted_at is not None
+        assert req.admitted_at is not None
+
+    def test_a_withheld_admission_spends_nothing(
+        self, production_session, paid_space, visitor,
+    ):
+        """A payment recorded while admission was refused — a
+        Community Care freeze — must leave the eligibility intact, so
+        the person can still be admitted once it lifts."""
+        db = production_session
+        paid_space.frozen_at = NOW
+        paid_space.frozen_until = None
+        db.flush()
+        req = SpaceAccessRequest(
+            id=_uid("ar"), space_id=paid_space.id, user_id=visitor.id,
+            status="approved", admitted_at=None,
+        )
+        db.add(req)
+        db.flush()
+
+        outcome = self._activate(
+            db, self._agreement(db, paid_space, visitor),
+            invoice_id="in_cov_frozen",
+        )
+        assert outcome.membership not in ("created", "reactivated", "unpaused")
+
+        db.refresh(req)
+        assert req.admitted_at is None, (
+            "eligibility spent on an admission that never happened"
+        )
