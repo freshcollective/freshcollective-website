@@ -337,9 +337,32 @@ def open_membership_checkout(
                 success_url=success_url, cancel_url=cancel_url,
             )
     except Exception:
-        # The agreement is left ``pending`` with no Session. It grants
-        # nothing, blocks nothing a retry needs — the retry supersedes
-        # it — and leaves a row an operator can see.
+        # Nothing of ours survives this.
+        #
+        # The comment here used to say the agreement was "left
+        # ``pending`` with no Session … a row an operator can see".
+        # It is not: ``db.flush()`` above only writes within the
+        # transaction, the caller's ``db.commit()`` sits *after* the
+        # block this raises out of, and ``get_db`` closes the session
+        # in a ``finally``, which rolls back. So the row is gone, and
+        # an operator looking for it on the strength of that sentence
+        # would find nothing. Verified on 26 December, when a
+        # ``url_invalid`` from Stripe made it matter.
+        #
+        # That is the right outcome and nothing here needs changing: a
+        # retry starts clean, with no agreement to supersede and no
+        # "payment is being confirmed" refusal to work around.
+        #
+        # What does survive is on Stripe's side, because Stripe is
+        # outside this transaction. Depending on how far the sequence
+        # got — Customer, Product, Price, Session — some of those
+        # objects exist with no row referring to them. The Customer is
+        # keyed on the user and is reused rather than duplicated; the
+        # Product and Price are keyed on this throwaway ``row.id``, so
+        # each failed attempt leaves a fresh orphaned pair. They are
+        # inert: nothing is subscribed to them and they bill nobody.
+        # They are identifiable by a ``metadata.collective_membership_id``
+        # matching no row in ``collective_memberships``.
         logger.exception(
             "collective membership: Stripe failed opening checkout "
             "sub=%s user=%s space=%s", row.id, member.id, space.id,

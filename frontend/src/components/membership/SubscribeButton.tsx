@@ -15,6 +15,7 @@
 
 import { useState } from 'react'
 import { apiUrl } from '@/lib/api'
+import { membershipCheckoutUrls } from '@/lib/membershipCheckoutUrls'
 import { subscribeRefusalMessage } from '@/lib/membership'
 
 interface Props {
@@ -22,7 +23,12 @@ interface Props {
   label: string
   className?: string
   style?: React.CSSProperties
-  /** Where Stripe returns to. Defaults to the shared return page. */
+  /**
+   * Where an **abandoned** checkout returns to. Defaults to the
+   * shared membership return page. A completed checkout always goes
+   * through that page regardless, because it is the only one that
+   * waits for activation — see ``membershipCheckoutUrls``.
+   */
   returnTo?: string
 }
 
@@ -36,8 +42,9 @@ export default function SubscribeButton({
     setBusy(true)
     setError(null)
     try {
-      const origin = window.location.origin
-      const back = returnTo ?? `${origin}/checkout/membership?collective=${slug}`
+      const { successUrl, cancelUrl } = membershipCheckoutUrls(
+        window.location.origin, slug, returnTo,
+      )
       const res = await fetch(
         apiUrl(`/api/spaces/${slug}/membership/checkout`),
         {
@@ -49,8 +56,8 @@ export default function SubscribeButton({
             // those from the Collective and freezes them onto the
             // agreement; a price in this body would be a price a
             // client chose.
-            success_url: `${back}&checkout=complete`,
-            cancel_url: `${back}&checkout=cancelled`,
+            success_url: successUrl,
+            cancel_url: cancelUrl,
           }),
         },
       )
