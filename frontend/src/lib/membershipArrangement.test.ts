@@ -276,6 +276,32 @@ describe('what the creator is told', () => {
     assert.match(blurb, /membership and everything the option grants/)
   })
 
+  test('free describes the price, and never promises admission', () => {
+    // Stage 5A close-out. "Anyone can join your Collective without
+    // paying" answered two questions and got the second one wrong:
+    // a private Collective charging nothing still admits only by
+    // invitation or an approved access request. Free is a statement
+    // about money.
+    const blurb = arrangementBlurb('free')
+    assert.match(blurb, /costs nothing/i)
+    assert.match(blurb, /invitation/i)
+    assert.ok(
+      !/anyone can join/i.test(blurb),
+      'the free blurb promises unrestricted admission again',
+    )
+  })
+
+  test('no arrangement conflates price with who may join', () => {
+    // The same mistake is available to every line here, so it is
+    // asked of all of them rather than of the one that made it.
+    for (const { value } of ARRANGEMENT_OPTIONS) {
+      assert.ok(
+        !/anyone can join/i.test(arrangementBlurb(value)),
+        `${value}: promises admission the join settings may refuse`,
+      )
+    }
+  })
+
   test('the retired arrangement points at the ones that exist', () => {
     const blurb = arrangementBlurb('coming_soon')
     assert.match(blurb, /no longer offered/)

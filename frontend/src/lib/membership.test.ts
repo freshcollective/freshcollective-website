@@ -20,9 +20,10 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
 import {
-  formatDay, formatMoment, formatMoney, formatRecurring, JOIN_LABEL,
-  joinVerb, offerPhrase, owesConversion, paidJoinAction,
-  recognisesMembership, subscribeRefusalMessage,
+  formatDay, formatMoment, formatMoney, formatRecurring, isFormerMember,
+  JOIN_LABEL, joinVerb, membershipPriceLine, offerPhrase, owesConversion,
+  paidJoinAction, recognisesMembership, REJOIN_LABEL, rejoinLabel,
+  subscribeRefusalMessage,
 } from './membership.ts'
 import type { MembershipState } from '../types/platform.ts'
 
@@ -594,6 +595,220 @@ describe('the two helpers answer the same question differently', () => {
     assert.equal(
       formatMoment(CROSSES_MIDNIGHT, MELBOURNE),
       '21 December 2026 at 1:00 am',
+    )
+  })
+})
+
+// ---------------------------------------------------------------------
+// Stage 5A close-out — rejoining quotes today's price, never yesterday's
+// ---------------------------------------------------------------------
+
+/** An agreement, shaped like the API's. */
+function agreement(over: Record<string, unknown> = {}) {
+  return {
+    id: 'a1', status: 'ended', amount_cents: 400, currency: 'AUD',
+    interval: 'month', interval_count: 1, is_one_time: false,
+    current_period_end: null, cancel_at_period_end: false,
+    renews_at: null, access_until: null, grace_expires_at: null,
+    started_at: null, ended_at: '2026-12-15T00:00:00',
+    ...over,
+  }
+}
+
+/** A former member of a Collective now charging A$5.99/month. */
+function returning(over: Partial<MembershipState> = {}): MembershipState {
+  return state({
+    is_member: false,
+    membership_status: 'removed',
+    offer: {
+      pricing_type: 'paid_monthly', amount_cents: 599, currency: 'AUD',
+      is_paid: true, subscribable: true,
+    },
+    subscription: agreement() as MembershipState['subscription'],
+    ...over,
+  })
+}
+
+describe('rejoinLabel', () => {
+  test('monthly membership names the price and the frequency', () => {
+    assert.equal(rejoinLabel(returning()), 'Rejoin for A$5.99/month')
+  })
+
+  test('annual membership says year, not month', () => {
+    assert.equal(
+      rejoinLabel(returning({
+        offer: {
+          pricing_type: 'paid_annual', amount_cents: 5999, currency: 'AUD',
+          is_paid: true, subscribable: true,
+        },
+      })),
+      'Rejoin for A$59.99/year',
+    )
+  })
+
+  test('a one-off joining fee is never offered as a subscription', () => {
+    // "once" rather than a cadence, from the shared formatter — the
+    // whole point of the one-time arrangement is that nothing renews.
+    assert.equal(
+      rejoinLabel(returning({
+        offer: {
+          pricing_type: 'paid_one_time', amount_cents: 4900, currency: 'AUD',
+          is_paid: true, subscribable: true,
+        },
+      })),
+      'Rejoin for A$49 once',
+    )
+  })
+
+  test('the price quoted is the current one, not the old agreement', () => {
+    // The defect this exists to stop: the member paid A$4/month, the
+    // Collective now charges A$5.99, and the button must say A$5.99.
+    const label = rejoinLabel(returning({
+      subscription: agreement({ amount_cents: 400 }) as MembershipState['subscription'],
+    }))
+    assert.equal(label, 'Rejoin for A$5.99/month')
+    assert.ok(!label.includes('4'), 'the old rate leaked into the label')
+  })
+
+  test('a Collective that is free today names no price', () => {
+    // Free rejoining stays free. "Rejoin for A$0" would be worse than
+    // saying nothing about money at all.
+    assert.equal(
+      rejoinLabel(returning({
+        offer: {
+          pricing_type: 'free', amount_cents: null, currency: 'AUD',
+          is_paid: false, subscribable: false,
+        },
+      })),
+      REJOIN_LABEL,
+    )
+  })
+
+  test('a currency other than AUD is still said out loud', () => {
+    assert.equal(
+      rejoinLabel(returning({
+        offer: {
+          pricing_type: 'paid_monthly', amount_cents: 999, currency: 'USD',
+          is_paid: true, subscribable: true,
+        },
+      })),
+      'Rejoin for US$9.99/month',
+    )
+  })
+})
+
+describe('membershipPriceLine', () => {
+  test('a live agreement shows what that member actually pays', () => {
+    // A founding rate is real while it is running, and showing the
+    // Collective's current price to somebody on an older one would be
+    // the same defect pointing the other way.
+    assert.equal(
+      membershipPriceLine(returning({
+        is_member: true, membership_status: 'active',
+        subscription: agreement({
+          status: 'active', amount_cents: 400,
+        }) as MembershipState['subscription'],
+      })),
+      'A$4/month',
+    )
+  })
+
+  test('an ended agreement shows the current offer instead', () => {
+    assert.equal(membershipPriceLine(returning()), 'A$5.99/month')
+  })
+
+  test('a cancelled agreement is over too', () => {
+    assert.equal(
+      membershipPriceLine(returning({
+        subscription: agreement({
+          status: 'cancelled', amount_cents: 400,
+        }) as MembershipState['subscription'],
+      })),
+      'A$5.99/month',
+    )
+  })
+
+  test('a renewal already cancelled is still live until it runs out', () => {
+    assert.equal(
+      membershipPriceLine(returning({
+        subscription: agreement({
+          status: 'cancel_scheduled', amount_cents: 400,
+        }) as MembershipState['subscription'],
+      })),
+      'A$4/month',
+    )
+  })
+
+  test('no agreement and no price means no line', () => {
+    assert.equal(
+      membershipPriceLine(state({
+        subscription: null,
+        offer: {
+          pricing_type: 'free', amount_cents: null, currency: 'AUD',
+          is_paid: false, subscribable: false,
+        },
+      })),
+      null,
+    )
+  })
+})
+
+describe('paidJoinAction offers rejoining to somebody who has left', () => {
+  test('a former member is asked to rejoin, at the current price', () => {
+    const action = paidJoinAction(returning())
+    assert.equal(action.kind, 'subscribe')
+    assert.equal(
+      action.kind === 'subscribe' ? action.label : '',
+      'Rejoin for A$5.99/month',
+    )
+  })
+
+  test('a first-time joiner is not told they are rejoining', () => {
+    const action = paidJoinAction(state({
+      is_member: false, membership_status: null,
+      offer: {
+        pricing_type: 'paid_monthly', amount_cents: 599, currency: 'AUD',
+        is_paid: true, subscribable: true,
+      },
+    }))
+    assert.equal(
+      action.kind === 'subscribe' ? action.label : '',
+      'Subscribe — A$5.99/month',
+    )
+  })
+
+  test('a paused member is not rejoining — they never left', () => {
+    assert.equal(isFormerMember(state({
+      is_member: false, membership_status: 'paused',
+    })), false)
+  })
+
+  test('no button at all when the person may not come back', () => {
+    // rejoin_blocked, a ban, an admin removal and an auto-role
+    // restriction all arrive here as can_subscribe=false plus a
+    // refusal code. The label must never be the thing that decides.
+    const action = paidJoinAction(returning({
+      actions: {
+        ...state().actions,
+        can_subscribe: false,
+        subscribe_refusal: 'membership_not_available_to_you',
+      },
+    }))
+    assert.equal(action.kind, 'unavailable')
+  })
+
+  test('a private Collective still asks for an invitation first', () => {
+    const action = paidJoinAction(returning({
+      actions: {
+        ...state().actions,
+        can_subscribe: false,
+        subscribe_refusal: 'membership_join_not_permitted',
+      },
+    }))
+    assert.equal(action.kind, 'unavailable')
+    assert.ok(
+      action.kind === 'unavailable'
+        && action.message.includes('Request access'),
     )
   })
 })

@@ -895,26 +895,249 @@ class TestAPaymentAgainstAnEndedAgreement:
         assert any(i.agreement_id == row.id for i in items)
 
 
-def _txn(db, space, user, *, invoice, subscription_id=None):
+def _txn(
+    db, space, user, *, invoice, subscription_id=None,
+    gross=2_900, status=None, ttype=None, fulfilment=None,
+):
+    """One payment row.
+
+    ``invoice`` doubles as the Checkout Session id on the one-off
+    path, which is not this helper being loose: it is what
+    ``activate_from_one_time_payment`` actually writes, because a
+    one-off membership has no invoice and the Session is what makes a
+    duplicate webhook harmless.
+    """
     from app.models.payment import (
         PaymentProvider, PaymentTransaction, PaymentTransactionStatus,
         PaymentTransactionType,
     )
+    fee = round(gross * 0.08)
     row = PaymentTransaction(
         id=f"txn_{uuid.uuid4().hex[:10]}",
-        transaction_type=PaymentTransactionType.member_collective_subscription,
-        status=PaymentTransactionStatus.succeeded,
+        transaction_type=(
+            ttype or PaymentTransactionType.member_collective_subscription
+        ),
+        status=status or PaymentTransactionStatus.succeeded,
         payment_provider=PaymentProvider.stripe,
         payer_user_id=user.id, space_id=space.id, currency="AUD",
-        gross_amount_cents=2_900, platform_fee_basis_points=800,
-        platform_fee_cents=232, net_platform_amount_cents=232,
-        net_creator_amount_cents=2_668,
+        gross_amount_cents=gross, platform_fee_basis_points=800,
+        platform_fee_cents=fee, net_platform_amount_cents=fee,
+        net_creator_amount_cents=gross - fee,
         provider_invoice_id=invoice,
         provider_subscription_id=subscription_id,
         refunded_amount_cents=0,
+        **({"fulfilment_status": fulfilment} if fulfilment else {}),
     )
     db.add(row); db.flush()
     return row
+
+
+class TestPaidButUnfulfilledNamesTheRightPayment:
+    """The 26 December false alert, and the alerts that must survive it.
+
+    Mother World reported *"$7.99 paid, and not a member"* against an
+    abandoned checkout. Nothing had gone wrong: the agreement was an
+    abandoned checkout with no payment of its own, and the $7.99 was a
+    fulfilled purchase from eleven days earlier. The join matched on
+    person and Collective, so any pending agreement paired with any
+    payment that person had ever made there.
+
+    Reconciliation confirmed all five membership payments fulfilled.
+    The ledger was right and the alert was wrong, which is the
+    distinction every test here keeps.
+    """
+
+    def _items(self, db):
+        from app.services import collective_membership_watch as watch
+        return watch.outstanding_membership_money(db)
+
+    def _unfulfilled_for(self, db, agreement_id):
+        return [
+            i for i in self._items(db)
+            if i.kind == "unfulfilled" and i.agreement_id == agreement_id
+        ]
+
+    # ── the false positive ────────────────────────────────────────
+
+    def test_an_abandoned_checkout_beside_an_old_payment_is_silent(
+        self, db, paid_space, buyer,
+    ):
+        """Sophie's case exactly, in the order it happened."""
+        # 15 December: a one-off purchase, paid and fulfilled. She
+        # later left, so the agreement is over — which is what frees
+        # the one-live-agreement index to let 26 December exist.
+        settled = _agreement(db, paid_space, buyer, status="ended",
+                             stripe_checkout_session_id="cs_december_15")
+        _txn(db, paid_space, buyer, invoice="cs_december_15", gross=799)
+
+        # 26 December: a checkout opened and walked away from. Its own
+        # Session, and no payment against it.
+        abandoned = _agreement(db, paid_space, buyer,
+                               stripe_checkout_session_id="cs_december_26")
+
+        assert self._unfulfilled_for(db, abandoned.id) == [], (
+            "an abandoned checkout was paired with an earlier, "
+            "fulfilled payment"
+        )
+        assert settled.id  # the settled agreement is untouched
+
+    def test_no_amount_from_another_agreement_can_be_reported(
+        self, db, paid_space, buyer,
+    ):
+        """The figure, not just the row.
+
+        The old join returned whichever payment it happened to find, so
+        the alert quoted an amount belonging to something else. Here
+        the earlier payment is a conspicuous A$79.99 and the pending
+        agreement's own is A$5.99.
+        """
+        _agreement(db, paid_space, buyer, status="ended",
+                   stripe_checkout_session_id="cs_old")
+        _txn(db, paid_space, buyer, invoice="cs_old", gross=7_999)
+
+        pending = _agreement(db, paid_space, buyer,
+                             stripe_subscription_id="sub_live")
+        _txn(db, paid_space, buyer, invoice="in_live",
+             subscription_id="sub_live", gross=599)
+
+        items = self._unfulfilled_for(db, pending.id)
+        assert len(items) == 1
+        assert items[0].amount_cents == 599, (
+            "the alert quoted another agreement's amount"
+        )
+
+    def test_a_payment_in_the_same_collective_by_the_same_person_is_not_a_link(
+        self, db, paid_space, buyer,
+    ):
+        """A Pathway purchase is not membership money.
+
+        Belt and braces over the identity join — no Pathway purchase
+        carries a membership's Session or subscription id — and worth
+        pinning, because "same person, same Collective" is precisely
+        the reasoning that produced the defect.
+        """
+        from app.models.payment import PaymentTransactionType
+        pending = _agreement(db, paid_space, buyer,
+                             stripe_checkout_session_id="cs_pending")
+        _txn(db, paid_space, buyer, invoice="cs_pending", gross=4_900,
+             ttype=PaymentTransactionType.member_pathway_purchase)
+
+        assert self._unfulfilled_for(db, pending.id) == []
+
+    def test_two_agreements_without_stripe_objects_do_not_pair_up(
+        self, db, paid_space, buyer, make_user,
+    ):
+        """NULL is not a join key.
+
+        Both sides are required non-NULL explicitly rather than relying
+        on ``NULL = NULL`` never matching — it is too load-bearing to
+        leave to SQL trivia.
+        """
+        a = _agreement(db, paid_space, buyer)
+        b = _agreement(db, paid_space, make_user())
+        _txn(db, paid_space, buyer, invoice=None, subscription_id=None)
+
+        assert self._unfulfilled_for(db, a.id) == []
+        assert self._unfulfilled_for(db, b.id) == []
+
+    # ── the alerts that must still fire ───────────────────────────
+
+    def test_a_recurring_payment_with_no_membership_still_alerts(
+        self, db, paid_space, buyer,
+    ):
+        pending = _agreement(db, paid_space, buyer,
+                             stripe_subscription_id="sub_genuine")
+        _txn(db, paid_space, buyer, invoice="in_genuine_1",
+             subscription_id="sub_genuine", gross=599)
+
+        items = self._unfulfilled_for(db, pending.id)
+        assert len(items) == 1
+        assert items[0].detail == "paid, and not a member"
+        assert items[0].amount_cents == 599
+
+    def test_a_one_off_payment_with_no_membership_still_alerts(
+        self, db, paid_space, buyer,
+    ):
+        """The arrangement with no subscription to join on.
+
+        ``activate_from_one_time_payment`` records the Checkout Session
+        as the invoice id, and the agreement has carried that same
+        Session since checkout opened. Without this branch the whole
+        one-off arrangement would be invisible to the watch — a worse
+        failure than the one being fixed.
+        """
+        from app.models.payment import PaymentTransactionType
+        pending = _agreement(db, paid_space, buyer,
+                             stripe_checkout_session_id="cs_one_off")
+        _txn(db, paid_space, buyer, invoice="cs_one_off", gross=799,
+             ttype=PaymentTransactionType.member_collective_purchase)
+
+        items = self._unfulfilled_for(db, pending.id)
+        assert len(items) == 1
+        assert items[0].amount_cents == 799
+
+    def test_a_blocked_fulfilment_is_reported_once_not_twice(
+        self, db, paid_space, buyer,
+    ):
+        """Community Care's withheld admission, as one problem.
+
+        It matches ``unfulfilled_payments`` (the payment says blocked)
+        and ``paid_but_unfulfilled`` (the agreement is pending), and
+        saying it twice would read as two.
+        """
+        from app.models.payment import PaymentFulfilmentStatus
+        pending = _agreement(db, paid_space, buyer,
+                             stripe_subscription_id="sub_blocked")
+        _txn(db, paid_space, buyer, invoice="in_blocked",
+             subscription_id="sub_blocked", gross=599,
+             fulfilment=PaymentFulfilmentStatus.blocked)
+
+        unfulfilled = [
+            i for i in self._items(db) if i.kind == "unfulfilled"
+        ]
+        assert len(unfulfilled) == 1, unfulfilled
+        assert unfulfilled[0].agreement_id == pending.id, (
+            "the row naming the agreement is the more useful one"
+        )
+
+    # ── nothing was taken, so nothing is owed ─────────────────────
+
+    def test_an_unpaid_transaction_against_this_agreement_is_silent(
+        self, db, paid_space, make_user,
+    ):
+        """A payment that never succeeded is not a payment.
+
+        An abandoned checkout can leave a non-succeeded row behind
+        carrying the right identifiers, and reporting that as "paid"
+        is the same lie by a different route.
+        """
+        from app.models.payment import PaymentTransactionStatus
+        for state in (
+            PaymentTransactionStatus.pending,
+            PaymentTransactionStatus.failed,
+        ):
+            # A fresh member each time: one live agreement per person
+            # per Collective is a database constraint.
+            member = make_user()
+            pending = _agreement(db, paid_space, member,
+                                 stripe_subscription_id=f"sub_{state.value}")
+            _txn(db, paid_space, member, invoice=f"in_{state.value}",
+                 subscription_id=f"sub_{state.value}", status=state)
+            assert self._unfulfilled_for(db, pending.id) == [], state
+
+    def test_an_agreement_that_became_a_membership_is_not_reported(
+        self, db, paid_space, buyer,
+    ):
+        """The item clears itself. Derived on read, never stored."""
+        row = _agreement(db, paid_space, buyer,
+                         stripe_subscription_id="sub_resolves")
+        _txn(db, paid_space, buyer, invoice="in_resolves",
+             subscription_id="sub_resolves")
+        assert len(self._unfulfilled_for(db, row.id)) == 1
+
+        row.status = CollectiveMembershipStatus.active.value
+        db.flush()
+        assert self._unfulfilled_for(db, row.id) == []
 
 
 class TestRealStripeObjectsNotJustMocks:

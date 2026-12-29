@@ -149,6 +149,26 @@ describe('the Creator Studio control', () => {
     assert.match(pricing(), /setArrangement\(e\.target\.value as MembershipArrangement\)/)
   })
 
+  test('visibility describes discovery and the way in, not price', () => {
+    // Stage 5A close-out. "Invite only" was wrong twice over: a
+    // private Collective also admits by an approved access request,
+    // and what membership costs belongs to the Pricing tab. The two
+    // options are asserted as a pair because fixing one and leaving
+    // the other would simply move the contradiction.
+    const src = pricing()
+    assert.match(src, /label: 'Private'/)
+    assert.match(src, /requesting access and being approved/)
+    assert.ok(
+      !/desc: 'Invite only\.'/.test(src),
+      'the Private option claims invitations are the only way in again',
+    )
+    assert.ok(
+      !/desc: 'Anyone can find and join\.'/.test(src),
+      'the Public option promises free admission again',
+    )
+    assert.match(src, /subject to any membership fee/)
+  })
+
   test('both admission models are offered as arrangements', () => {
     const src = table()
     assert.match(src, /value: 'free',/)

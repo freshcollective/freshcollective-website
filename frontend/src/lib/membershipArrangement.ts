@@ -203,7 +203,16 @@ export function arrangementBlurb(a: MembershipArrangement): string {
         + ' purchase.'
     case 'free':
     default:
-      return 'Anyone can join your Collective without paying.'
-        + separately
+      // Free is a statement about **price**, not about admission. The
+      // previous wording — "Anyone can join your Collective without
+      // paying" — read as both, and was wrong about the second for
+      // every private Collective: those still admit by invitation or
+      // by an approved access request. Who may join is the Visibility
+      // and access tab's question, and this sentence now says so
+      // rather than quietly answering it.
+      return 'Membership costs nothing. Who can join is still decided'
+        + ' by your Visibility and access settings — openly on a public'
+        + ' Collective, by invitation or an approved access request on'
+        + ' a private one.' + separately
   }
 }

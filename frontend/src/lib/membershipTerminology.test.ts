@@ -53,11 +53,35 @@ describe('no surface hard-codes the membership verb', () => {
     )
   })
 
-  it('an ended membership is offered Rejoin Collective', () => {
-    // Regardless of what the previous arrangement was, and regardless
-    // of what the Collective charges now — the arrangement the member
-    // returns to is decided at checkout, not by this label.
-    assert.match(read(SETTINGS), /'Rejoin Collective'/)
+  it('an ended membership is offered Rejoin at the current price', () => {
+    // The label used to be the literal 'Rejoin Collective' on the
+    // reasoning that the price is "decided at checkout, not by this
+    // label". The price is indeed decided there; what a member is
+    // *told* before pressing it is this surface's job, and a bare
+    // Rejoin sent them to Stripe to find out what it now costs.
+    //
+    // Asked of the surface, not of the wording: ``rejoinLabel`` reads
+    // the Collective's current offer and is unit-tested in
+    // ``membership.test.ts``. A hard-coded label here is the drift
+    // this file exists to catch.
+    const src = code(SETTINGS)
+    assert.match(src, /rejoinLabel\(/)
+    assert.ok(
+      !/label=\{?\s*['"]Rejoin/.test(src),
+      'Account Settings hard-codes a Rejoin label again',
+    )
+  })
+
+  it('a returning member is never quoted their old price', () => {
+    // The card printed the ended agreement's own amount directly
+    // above the Rejoin button, which charges today's. One decision,
+    // two numbers.
+    const src = code(SETTINGS)
+    assert.match(src, /membershipPriceLine\(/)
+    assert.ok(
+      !/formatRecurring\(\s*sub\./.test(src),
+      'the settings card reads the old agreement amount again',
+    )
   })
 
   it('the free join button uses the one shared label', () => {

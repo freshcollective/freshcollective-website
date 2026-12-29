@@ -26,8 +26,8 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { apiUrl } from '@/lib/api'
 import {
-  formatDay, formatMoment, formatRecurring, joinVerb,
-  offerPhrase,
+  formatDay, formatMoment, joinVerb,
+  membershipPriceLine, rejoinLabel,
 } from '@/lib/membership'
 import SubscribeButton from '@/components/membership/SubscribeButton'
 import type { MembershipState } from '@/types/platform'
@@ -124,9 +124,12 @@ export default function MembershipSubscriptions({
       {rows.map((row) => {
         const { space, subscription: sub, actions, transition } = row
         const working = busy === space.slug
-        const price = sub
-          ? formatRecurring(sub.amount_cents, sub.currency, sub.interval, sub.interval_count)
-          : offerPhrase(row)
+        // Their agreement's price while it is live; the Collective's
+        // current price once it has ended. An ended agreement used to
+        // go on quoting its own amount here, directly above a Rejoin
+        // button that would charge today's — two numbers for one
+        // decision, with the wrong one larger.
+        const price = membershipPriceLine(row)
 
         return (
           <div key={space.id} className={CARD} style={CARD_SHADOW}>
@@ -303,11 +306,14 @@ export default function MembershipSubscriptions({
               {actions.can_subscribe && (!sub || sub.status !== 'pending') && (
                 <SubscribeButton
                   slug={space.slug}
-                  // "Rejoin Collective" regardless of the previous
-                  // arrangement and of what the Collective charges now:
-                  // the member is coming back, and what they come back
-                  // to is decided at checkout, not by this label.
-                  label={sub ? 'Rejoin Collective' : joinVerb(
+                  // Coming back costs what the Collective charges
+                  // today, so the button says so: "Rejoin for
+                  // A$5.99/month". The previous arrangement is never
+                  // quoted — ``rejoinLabel`` reads the current offer —
+                  // and a Collective that is free today falls back to
+                  // the bare verb rather than naming a price it does
+                  // not charge.
+                  label={sub ? rejoinLabel(row) : joinVerb(
                     row.offer?.pricing_type,
                   )}
                   className={PRIMARY}

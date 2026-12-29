@@ -921,8 +921,23 @@ export default function CollectiveSettingsForm({ space, tab = 'details', paidOff
             <p className="mb-2.5 text-[14px] font-semibold text-navy-900">Access</p>
             <div className="grid gap-2 sm:grid-cols-2">
               {([
-                { value: false, label: 'Private', desc: 'Invite only.' },
-                { value: true, label: 'Public', desc: 'Anyone can find and join.' },
+                // These two describe **discoverability and the way in**,
+                // not price. "Invite only" was wrong on both counts: a
+                // private Collective also admits through an access
+                // request the creator approves, and what membership
+                // costs is the Pricing tab's answer, not this one.
+                {
+                  value: false,
+                  label: 'Private',
+                  desc: 'Not listed. People join by invitation, or by '
+                    + 'requesting access and being approved.',
+                },
+                {
+                  value: true,
+                  label: 'Public',
+                  desc: 'Listed and discoverable. Anyone can find it and '
+                    + 'join, subject to any membership fee.',
+                },
               ] as const).map((opt) => (
                 <label
                   key={String(opt.value)}

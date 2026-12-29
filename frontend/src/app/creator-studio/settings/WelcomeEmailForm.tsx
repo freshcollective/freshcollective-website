@@ -184,7 +184,9 @@ export default function WelcomeEmailForm({ slug }: { slug: string }) {
       <h2 className="text-[17px] font-semibold text-navy-900">Welcome Email</h2>
       <p className="mt-1 max-w-2xl text-[13.5px] leading-relaxed text-navy-600">
         Sent once, the first time somebody becomes a member of{' '}
-        {detail.collective_name} — however they arrived. Existing members
+        {detail.collective_name} — however they arrived. New members
+        receive it as an email and as a welcome notification in Fresh
+        Collective; the words below are used for both. Existing members
         are never sent it again, and somebody rejoining does not receive a
         second one.
       </p>
@@ -198,10 +200,11 @@ export default function WelcomeEmailForm({ slug }: { slug: string }) {
           className="mt-0.5 h-4 w-4 rounded border-teal-300"
         />
         <span className="text-[13.5px] text-navy-700">
-          Send a welcome email to new members
+          Welcome new members
           <span className="mt-0.5 block text-[12.5px] text-navy-500">
-            Turning this off stops future welcomes. It never sends a
-            backlog to people who joined while it was off.
+            Turning this off stops future welcomes — both the email and
+            the notification. It never sends a backlog to people who
+            joined while it was off.
           </span>
         </span>
       </label>

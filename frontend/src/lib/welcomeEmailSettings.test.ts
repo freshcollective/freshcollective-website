@@ -257,3 +257,27 @@ describe('the member can switch Collective welcome emails off', () => {
     assert.match(src, /if \(!present\) return null/)
   })
 })
+
+describe('the form says what a welcome actually is', () => {
+
+  test('it names both channels, not just the email', () => {
+    // Stage 5A close-out. One event, two templates: a new member gets
+    // the email and a welcome notification in the bell. The form said
+    // "email" only, so a creator editing these words did not know
+    // where else they appear.
+    const src = read(FORM)
+    assert.match(src, /as an email and as a welcome notification/)
+  })
+
+  test('the switch admits it governs both', () => {
+    // ``welcome_email_enabled`` gates the *event*, so turning it off
+    // silences the notification too. "Send a welcome email" described
+    // half of what the checkbox does.
+    const src = read(FORM)
+    assert.match(src, /both the email and\s*\n?\s*the notification/)
+    assert.ok(
+      !/Send a welcome email to new members/.test(src),
+      'the switch claims to govern the email alone again',
+    )
+  })
+})

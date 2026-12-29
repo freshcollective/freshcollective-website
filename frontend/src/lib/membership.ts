@@ -172,6 +172,67 @@ export function offerPhrase(state: MembershipState): string | null {
 }
 
 /**
+ * Is this agreement still running, or is it over?
+ *
+ * The distinction decides whose price a surface may quote. While an
+ * agreement is live the member pays **its** amount, and that is the
+ * honest figure to show them. Once it has ended, that amount is
+ * history: coming back is a new agreement at whatever the Collective
+ * charges today, which is the rule the 26 December production
+ * walkthrough established and the one a stale price would quietly
+ * break.
+ */
+export function agreementIsLive(
+  status: string | null | undefined,
+): boolean {
+  return status === 'pending' || status === 'active'
+    || status === 'past_due' || status === 'cancel_scheduled'
+}
+
+/**
+ * The price to show beside a Collective in the member's own list.
+ *
+ * Their agreement's amount while it is live; the Collective's current
+ * offer once it is over. Null when neither applies — a free
+ * Collective has no price to show, and showing "A$0" instead of
+ * nothing would invent one.
+ */
+export function membershipPriceLine(state: MembershipState): string | null {
+  const sub = state.subscription
+  if (sub && agreementIsLive(sub.status)) {
+    return formatRecurring(
+      sub.amount_cents, sub.currency, sub.interval, sub.interval_count,
+    )
+  }
+  return offerPhrase(state)
+}
+
+/**
+ * What the button says to somebody coming back.
+ *
+ * "Rejoin Collective" alone sent a returning member to Stripe to find
+ * out what it now costs. The previous reasoning was that the price is
+ * "decided at checkout, not by this label" — true of where the amount
+ * is *authoritative*, and the wrong conclusion about what to tell
+ * somebody before they press it.
+ *
+ * The figure is always the Collective's **current** offer. A former
+ * member's own agreement is not consulted, because it is exactly the
+ * number that must not reappear: a A$4 founding rate from a year ago
+ * is not what rejoining costs.
+ *
+ * Returns the bare verb when membership is free today — there is no
+ * price to name, and "Rejoin for A$0" would be a worse answer than
+ * "Rejoin Collective". Free rejoining stays free.
+ */
+export const REJOIN_LABEL = 'Rejoin Collective'
+
+export function rejoinLabel(state: MembershipState): string {
+  const phrase = offerPhrase(state)
+  return phrase ? `Rejoin for ${phrase}` : REJOIN_LABEL
+}
+
+/**
  * Why a member cannot subscribe, said in words rather than a code.
  *
  * Only the refusals a member can actually encounter and do something
@@ -311,11 +372,30 @@ export function joinVerb(pricingType: string | null | undefined): string {
     : JOIN_LABEL
 }
 
+/**
+ * Has this person been a member of this Collective and left?
+ *
+ * ``removed`` is the one terminal value ``SpaceMembershipStatus``
+ * has, and it covers every way out — leaving, being removed, an
+ * auto-role lapsing. ``paused`` is deliberately not included: a
+ * paused member is still a member and is not rejoining anything.
+ */
+export function isFormerMember(state: MembershipState | null): boolean {
+  return state?.membership_status === 'removed' && !state.is_member
+}
+
 export function paidJoinAction(state: MembershipState | null): PaidJoinAction {
   if (state?.actions.can_subscribe === true) {
     // The price belongs on the button. ``offerPhrase`` reads the
     // Collective's own offer, so monthly, annual and one-time each say
     // what they are — and nothing here knows an amount.
+    //
+    // Somebody who has been here before gets "Rejoin for …" instead:
+    // the action is different and so is the word for it, but the price
+    // is the same current one, never the rate they used to pay.
+    if (isFormerMember(state)) {
+      return { kind: 'subscribe', label: rejoinLabel(state) }
+    }
     const phrase = offerPhrase(state)
     const verb = joinVerb(state.offer.pricing_type)
     return {
