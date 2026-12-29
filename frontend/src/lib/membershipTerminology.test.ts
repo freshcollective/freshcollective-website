@@ -94,6 +94,35 @@ describe('no surface hard-codes the membership verb', () => {
   })
 })
 
+describe('no surface offers an action billing cannot honour', () => {
+  it('the unfinished-checkout card obeys can_continue_checkout', () => {
+    // Authenticated verification of a8d8932 found "Not finished",
+    // A$5.99/month and a Continue checkout button that could only
+    // answer "Paid membership isn't available yet". The server decides;
+    // the card must not render the action on its own reasoning.
+    const src = code(SETTINGS)
+    assert.match(src, /actions\.can_continue_checkout\s*&&/)
+  })
+
+  it('and explains itself when the action is withheld', () => {
+    // A withheld button with no sentence tells somebody the hold-up
+    // is theirs. The explanation is conditioned on the same server
+    // answer, so the two cannot disagree.
+    const src = code(SETTINGS)
+    assert.match(src, /!actions\.can_continue_checkout/)
+    assert.match(src, /membership_billing_unavailable/)
+    assert.match(src, /temporarily unavailable/)
+  })
+
+  it('the join door surfaces the reason it was given', () => {
+    // A structured refusal read as a bare string became "Could not
+    // join. Please try again." — unhelpful, and wrong: trying again
+    // is exactly what will not work.
+    const src = code(ABOUT)
+    assert.match(src, /detail\?\.message/)
+  })
+})
+
 describe('creator billing keeps its own vocabulary', () => {
   it('nothing in the shared helper touches creator subscriptions', () => {
     // The brief was explicit: do not globally replace legitimate uses

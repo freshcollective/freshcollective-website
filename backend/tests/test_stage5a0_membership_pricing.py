@@ -88,8 +88,50 @@ class TestTheJoinGateIsInertUntilBillingExists:
     def test_the_flag_is_off_by_default(self):
         assert settings.paid_collective_membership_enabled is False
 
-    def test_with_billing_off_a_paid_collective_does_not_block(self):
-        assert mp.free_join_blocked_by_payment("paid_monthly") is False
+    def test_with_billing_off_a_paid_collective_still_blocks(self):
+        """Reversed deliberately, and this test is the record of why.
+
+        It used to assert ``is False`` — paid pricing alone did not
+        refuse a free join until billing was switched on. That made the
+        billing flag the thing that decided whether a fee was real, so
+        turning it off after launch removed the fee rather than the
+        door, through all four admission routes at once.
+
+        A fee is owed because the creator priced it. Whether anyone can
+        currently pay is a separate question with its own predicate.
+        """
+        assert mp.free_join_blocked_by_payment("paid_monthly") is True
+
+    def test_a_free_collective_never_blocks_either_way(self, monkeypatch):
+        assert mp.free_join_blocked_by_payment("free") is False
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", True,
+        )
+        assert mp.free_join_blocked_by_payment("free") is False
+
+    def test_payment_unavailable_is_the_flag_question(self, monkeypatch):
+        """The flag's whole remaining job at the admission doors."""
+        assert mp.membership_payment_unavailable("paid_monthly") is True
+        assert mp.membership_payment_unavailable("free") is False
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", True,
+        )
+        assert mp.membership_payment_unavailable("paid_monthly") is False
+        assert mp.membership_payment_unavailable("free") is False
+
+    def test_the_two_codes_are_distinct(self):
+        """A client may route to checkout on one and must not on the
+        other, so they cannot be the same string."""
+        assert (
+            mp.REASON_MEMBERSHIP_PAYMENT_REQUIRED
+            != mp.REASON_MEMBERSHIP_PAYMENT_UNAVAILABLE
+        )
+        detail = mp.payment_unavailable_detail()
+        assert detail["code"] == mp.REASON_MEMBERSHIP_PAYMENT_UNAVAILABLE
+        # The three things the person needs to be told.
+        assert "Nothing has been charged" in detail["message"]
+        assert "still valid" in detail["message"]
+        assert "temporarily" in detail["message"]
 
     def test_with_billing_on_a_paid_collective_blocks(self, monkeypatch):
         monkeypatch.setattr(settings, "paid_collective_membership_enabled", True)
@@ -115,25 +157,36 @@ class TestJoiningThroughTheRealEndpoint:
         db.flush()
         _press_join(db, space, make_user())
 
-    def test_a_paid_collective_still_joins_while_billing_is_off(
+    def test_a_paid_collective_refuses_free_joining_while_billing_is_off(
         self, db, make_user, make_space,
     ):
-        """Today's behaviour, preserved on purpose: blocking here before
-        a checkout exists would make a paid Collective unjoinable by any
-        route, which is worse than the gap it closes."""
+        """The correction, at the door rather than at the predicate.
+
+        This test asserted the opposite until 30 December 2026: a paid
+        Collective admitted people for nothing whenever billing was
+        off, on the reasoning that refusing with no checkout in
+        existence would make it unjoinable by any route. Unjoinable is
+        the recoverable failure. Free is not — and a rollback is
+        exactly when it would have happened.
+        """
         space = make_space()
         space.pricing_type = "paid_monthly"
         space.pricing_amount_cents = 2_900
         db.flush()
         user = make_user()
-        _press_join(db, space, user)
-        row = (
-            db.query(SpaceMembership)
-            .filter(SpaceMembership.space_id == space.id,
-                    SpaceMembership.user_id == user.id)
-            .one()
+
+        with pytest.raises(HTTPException) as exc:
+            _press_join(db, space, user)
+
+        assert exc.value.status_code == 503
+        assert exc.value.detail["code"] == (
+            mp.REASON_MEMBERSHIP_PAYMENT_UNAVAILABLE
         )
-        assert row.status is SpaceMembershipStatus.active
+        # Nothing was created, so nothing has to be undone.
+        assert db.query(SpaceMembership).filter(
+            SpaceMembership.space_id == space.id,
+            SpaceMembership.user_id == user.id,
+        ).count() == 0
 
     def test_a_paid_collective_refuses_free_joining_once_billing_is_on(
         self, db, make_user, make_space, monkeypatch,

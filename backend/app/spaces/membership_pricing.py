@@ -37,14 +37,36 @@ Studio's Pricing tab offers the arrangements rather than the columns,
 so the contradictory pair is unreachable from the form as well as
 refused by the API. See ``frontend/src/lib/membershipArrangement.ts``.
 
-Why enforcement is behind the billing flag
-------------------------------------------
-Refusing a free join is only honest once there is something to pay. One
-flag — ``paid_collective_membership_enabled`` — governs **both** the
-refusal here and the checkout that Stage 5A.1 adds, so the two cannot
-diverge: the gate can never be live without a way to pay, and the
-checkout can never be live while the free door is still open. With the
-flag off, every Collective joins exactly as it does today.
+Why the fee no longer depends on the billing flag
+-------------------------------------------------
+It used to. :func:`free_join_blocked_by_payment` was *paid pricing*
+**and** ``paid_collective_membership_enabled``, so one flag governed
+both this refusal and the checkout — the gate could never be live
+without a way to pay, and with the flag off every Collective joined
+exactly as it had before.
+
+That was right while nothing was paid yet. It is wrong the moment a
+Collective is genuinely configured as paid, because switching the flag
+off then removes **the fee, not the door**: the checkout goes away by
+the same flag, and what is left is a paid Collective admitting people
+for nothing, through every admission route at once. A rollback is
+precisely when that would happen, and precisely when nobody is
+watching for it.
+
+So the question splits in two, and this module answers both:
+
+* :func:`free_join_blocked_by_payment` — *is a fee owed?* The
+  Collective's own pricing, and nothing else. No deployment switch
+  makes an owed fee stop being owed.
+* :func:`membership_payment_unavailable` — *can it be paid right
+  now?* Which is where the flag belongs, and the only thing it
+  decides.
+
+Turning billing off therefore makes a paid Collective temporarily
+**unjoinable by anyone who owes the fee** — recoverable, honest and
+visible — rather than temporarily free. Free Collectives are
+unaffected either way, and so is every agreement that already exists:
+nothing that services one reads this flag at all.
 """
 
 from __future__ import annotations
@@ -70,6 +92,13 @@ PAID_MEMBERSHIP_PRICING_TYPES: Final[frozenset[str]] = frozenset({
 #: parsing prose, matching ``join_policy.REASON_PURCHASE_REQUIRED``'s
 #: convention.
 REASON_MEMBERSHIP_PAYMENT_REQUIRED: Final = "join_membership_payment_required"
+
+#: Returned when a fee is owed and this deployment cannot collect it.
+#: A *different* code from the one above on purpose: the first means
+#: "pay, and you are in", and a client may reasonably route to checkout
+#: on it. This one means there is no checkout to route to, and the only
+#: honest instruction is to come back later.
+REASON_MEMBERSHIP_PAYMENT_UNAVAILABLE: Final = "membership_payment_unavailable"
 
 
 def is_paid_membership(pricing_type: object) -> bool:
@@ -117,15 +146,64 @@ def billing_enabled() -> bool:
 
 
 def free_join_blocked_by_payment(pricing_type: object) -> bool:
-    """Should free self-service joining be refused on payment grounds?
+    """Is a membership fee owed here, so that free joining is refused?
 
-    True only when membership is paid **and** billing is live. Both
-    halves matter: the first is the creator's choice, the second is
-    whether this deployment can honour it. Answering True while no
-    checkout exists would make a paid Collective unjoinable by any
-    route, which is worse than the gap it closes.
+    The Collective's own pricing, and nothing else.
+
+    This used to read ``is_paid_membership(...) and billing_enabled()``,
+    on the reasoning that answering True with no checkout in existence
+    would make a paid Collective unjoinable by any route — worse, then,
+    than the gap it closed. That reasoning held only while no
+    Collective was really paid.
+
+    Once one is, the conjunction inverts the safety: turning the flag
+    off takes the fee away rather than the door, through all four
+    admission routes simultaneously, while the checkout disappears by
+    the same switch. Unjoinable is the *recoverable* failure; free is
+    not. So the flag no longer appears here — see
+    :func:`membership_payment_unavailable`, which is where it went, and
+    the module docstring for the whole argument.
     """
-    return is_paid_membership(pricing_type) and billing_enabled()
+    return is_paid_membership(pricing_type)
+
+
+def membership_payment_unavailable(pricing_type: object) -> bool:
+    """A fee is owed here and there is no way to pay it right now.
+
+    True when the Collective charges for membership and billing is
+    switched off for this deployment. The person is not being refused
+    for anything they did: the platform cannot take their money, so it
+    will not take their place either.
+
+    Every admission door asks this *after*
+    :func:`free_join_blocked_by_payment` and refuses differently on it —
+    "choose a membership" is the wrong thing to say when there is no
+    membership to choose. What it must never do is admit them.
+    """
+    return is_paid_membership(pricing_type) and not billing_enabled()
+
+
+def payment_unavailable_detail() -> dict[str, str]:
+    """The refusal body every admission door shares.
+
+    One wording, in one place, because four doors saying four things
+    about the same outage is how they drift. Deliberately mentions no
+    single door — it is raised by direct joining, invitation
+    acceptance and the private joining surface alike, so it has to be
+    true at all of them.
+
+    Says the three things the person needs: no money moved, nothing
+    they hold was spent, and this is temporary.
+    """
+    return {
+        "code": REASON_MEMBERSHIP_PAYMENT_UNAVAILABLE,
+        "message": (
+            "Membership of this collective is paid, and membership "
+            "payments are temporarily unavailable. Nothing has been "
+            "charged, and any invitation or access request you hold is "
+            "still valid. Please try again shortly."
+        ),
+    }
 
 
 def membership_fee_is_unsellable(

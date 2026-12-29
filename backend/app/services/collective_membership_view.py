@@ -271,9 +271,22 @@ def membership_state(
             # member has paid and is waiting on us, and offering them
             # "Continue checkout" would be offering a second charge —
             # the 19 November incident.
+            #
+            # And only while there is a checkout to continue. With
+            # membership payments switched off the endpoint refuses
+            # with ``membership_billing_unavailable``, so the button
+            # was a door that could only answer no — the same fault
+            # ``can_subscribe`` already refuses to commit, applied to
+            # the other action on the same card. The agreement and the
+            # eligibility behind it are untouched: this hides an
+            # action, it does not end anything, and the button returns
+            # of its own accord when billing does.
             "can_continue_checkout": (
                 status == CollectiveMembershipStatus.pending.value
                 and not awaiting_payment_verification(subscription)
+                and not membership_pricing.membership_payment_unavailable(
+                    space.pricing_type,
+                )
             ),
         },
     }

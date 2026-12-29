@@ -225,6 +225,27 @@ export default function MembershipSubscriptions({
                   You started joining {space.name} but the payment wasn’t
                   finished, so there’s no membership yet and nothing has
                   been charged.
+                  {/* And when they cannot pick it up, say why.
+                      "Not finished" beside a Continue button that
+                      answers "Paid membership isn't available yet"
+                      tells somebody the hold-up is theirs when it is
+                      ours. The sentence is conditioned on the server's
+                      own answer — the action disappears and the
+                      explanation appears together, from one fact. */}
+                  {!actions.can_continue_checkout
+                    && actions.subscribe_refusal
+                      === 'membership_billing_unavailable' && (
+                    <>
+                      {' '}
+                      <strong className="font-semibold text-navy-900">
+                        Membership payments are temporarily unavailable,
+                        so you can’t finish right now.
+                      </strong>{' '}
+                      Nothing you’ve done is lost — your place in the
+                      queue and any invitation stay as they are, and
+                      you’ll be able to finish shortly.
+                    </>
+                  )}
                 </p>
               )}
 

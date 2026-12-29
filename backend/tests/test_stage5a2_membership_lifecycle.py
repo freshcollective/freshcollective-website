@@ -624,6 +624,20 @@ class TestReturningMembers:
 
 
 class TestFreeToPaidTransitions:
+    """The sweep with billing live, which is the only state it runs in.
+
+    Billing is switched on for the whole class because pausing somebody
+    for not holding an agreement is only defensible when they could
+    have bought one. The flag-off case is a different question and has
+    a class of its own below.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _billing_on(self, monkeypatch):
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", True,
+        )
+
     def test_a_future_date_pauses_nobody_yet(self, db, world):
         world["space"].paid_membership_effective_at = NOW + timedelta(days=60)
         db.flush()
@@ -707,6 +721,88 @@ class TestFreeToPaidTransitions:
         first = reconcile.reconcile_collective_memberships(db, now=NOW)
         second = reconcile.reconcile_collective_memberships(db, now=NOW)
         assert (first.transitions_paused, second.transitions_paused) == (1, 0)
+
+
+class TestNobodyIsPausedForAPurchaseTheyCannotMake:
+    """The transition sweep while membership payments are unavailable.
+
+    The sweep guarded only on ``transition_supported``, which reads no
+    flag — so with billing switched off it went on pausing members who
+    held no agreement, while the checkout answered
+    ``membership_billing_unavailable``. Access taken for not buying a
+    thing the platform had turned off.
+
+    Billing is **off** throughout (the suite default), which is the
+    whole point of the class.
+    """
+
+    def test_an_arrived_date_pauses_nobody(self, db, world):
+        world["space"].paid_membership_effective_at = NOW - timedelta(hours=1)
+        db.flush()
+        sm = _membership(db, world, source="joined")
+        report = reconcile.reconcile_collective_memberships(db, now=NOW)
+        assert report.transitions_paused == 0
+        db.refresh(sm)
+        assert sm.status is SpaceMembershipStatus.active
+
+    def test_the_date_is_not_spent_by_being_skipped(self, db, world):
+        """Skipped, not consumed: the sweep pauses on a later tick.
+
+        A skip that cleared the date would quietly cancel the
+        creator's transition, and nobody would ever be asked to
+        subscribe.
+        """
+        world["space"].paid_membership_effective_at = NOW - timedelta(hours=1)
+        db.flush()
+        sm = _membership(db, world, source="joined")
+        reconcile.reconcile_collective_memberships(db, now=NOW)
+        db.refresh(world["space"])
+        assert world["space"].paid_membership_effective_at is not None
+
+        # Billing returns; the same date now does its job.
+        from app.core.config import settings as _s
+        import unittest.mock as _m
+        with _m.patch.object(
+            _s, "paid_collective_membership_enabled", True,
+        ):
+            report = reconcile.reconcile_collective_memberships(db, now=NOW)
+        assert report.transitions_paused == 1
+        db.refresh(sm)
+        assert sm.status is SpaceMembershipStatus.paused
+
+    def test_a_member_who_already_paid_is_untouched(self, db, world):
+        """An agreement is serviced whatever the flag says."""
+        world["space"].paid_membership_effective_at = NOW - timedelta(hours=1)
+        db.flush()
+        sm = _membership(db, world)
+        _sub(db, world, status=CollectiveMembershipStatus.active.value)
+        reconcile.reconcile_collective_memberships(db, now=NOW)
+        db.refresh(sm)
+        assert sm.status is SpaceMembershipStatus.active
+
+    def test_the_other_sweeps_still_run(self, db, world):
+        """Narrowness, asserted rather than asserted-about.
+
+        Only the transition sweep is skipped. The paid-period expiry
+        sweep shares the same reconciler pass and services an agreement
+        that already exists, so switching billing off must not stop it.
+        """
+        sm = _membership(db, world)
+        _sub(
+            db, world,
+            status=CollectiveMembershipStatus.cancel_scheduled.value,
+            current_period_end=NOW - timedelta(hours=1),
+        )
+        # Ending a paid period cancels at Stripe, which the suite's
+        # guard refuses by default — patched, as the sibling
+        # reconciliation tests do.
+        with patch("stripe.Subscription.delete"):
+            report = reconcile.reconcile_collective_memberships(db, now=NOW)
+        assert report.period_elapsed == 1, (
+            "an unrelated sweep was switched off with the transition one"
+        )
+        db.refresh(sm)
+        assert sm.status is SpaceMembershipStatus.paused
 
 
 # ---------------------------------------------------------------------------

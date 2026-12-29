@@ -1886,3 +1886,236 @@ class TestTheFeeGovernsAdmissionNotRowCreation:
             )
         assert exc.value.status_code == 403
         assert "temporarily paused" in exc.value.detail
+
+
+# ===========================================================================
+# Switching billing off must not open the free door — 30 December 2026
+# ===========================================================================
+
+
+class TestBillingOffClosesTheDoorRatherThanTheFee:
+    """The rollback-safety correction, at every admission route.
+
+    ``free_join_blocked_by_payment`` was *paid pricing* **and**
+    ``paid_collective_membership_enabled``, so switching that flag off
+    after launch removed the fee rather than the door: a paid
+    Collective admitted people for nothing through direct joining,
+    invitation acceptance and access-request approval simultaneously,
+    while the checkout disappeared by the same switch. Unjoinable is
+    the recoverable failure; free is not.
+
+    Billing is **off** throughout — the suite default, and the state a
+    rollback produces.
+
+    Each test asserts the same three things the requirement names: an
+    accurate refusal, the person's eligibility preserved unspent, and
+    no membership created.
+    """
+
+    @pytest.fixture
+    def paid_space(self, db, make_space):
+        space = make_space()
+        space.pricing_type = "paid_monthly"
+        space.pricing_amount_cents = 599
+        db.flush()
+        return space
+
+    # ── Invitation acceptance ─────────────────────────────────────
+
+    def test_accepting_an_invitation_refuses_and_explains(
+        self, db, paid_space, make_user,
+    ):
+        person = make_user()
+        _invite(db, paid_space, person.email)
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                _invitation(db, paid_space).token,
+                db=db, current_user=person, background_tasks=None,
+            )
+
+        assert exc.value.status_code == 503
+        assert exc.value.detail["code"] == "membership_payment_unavailable"
+        # Not "choose a membership" — there is none to choose.
+        assert "temporarily unavailable" in exc.value.detail["message"]
+        assert _membership(db, paid_space, person) is None
+
+    def test_the_invitation_survives_the_outage(
+        self, db, paid_space, make_user,
+    ):
+        """Unspent, so it still makes them eligible to buy when
+        billing returns."""
+        person = make_user()
+        _invite(db, paid_space, person.email)
+
+        with pytest.raises(HTTPException):
+            accept_invite(
+                _invitation(db, paid_space).token,
+                db=db, current_user=person, background_tasks=None,
+            )
+
+        assert _invitation(db, paid_space).accepted_at is None
+
+    def test_a_caretaker_invitation_is_still_unaffected(
+        self, db, paid_space, make_user,
+    ):
+        """A moderator owes no membership fee, so no outage reaches
+        them. The same exemption the flag-on case has."""
+        person = make_user()
+        _invite(db, paid_space, person.email, role="moderator")
+        accept_invite(
+            _invitation(db, paid_space).token,
+            db=db, current_user=person, background_tasks=None,
+        )
+        assert _membership(db, paid_space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    def test_a_free_collective_is_untouched(
+        self, db, make_space, make_user,
+    ):
+        """The whole point of refusing on pricing rather than on the
+        flag: nothing changes for a Collective that charges nothing."""
+        space = make_space()
+        space.pricing_type = "free"
+        db.flush()
+        person = make_user()
+        _invite(db, space, person.email)
+        accept_invite(
+            _invitation(db, space).token,
+            db=db, current_user=person, background_tasks=None,
+        )
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    # ── Access-request approval ───────────────────────────────────
+
+    def test_approval_records_eligibility_and_admits_nobody(
+        self, db, paid_space, make_user,
+    ):
+        person = make_user()
+        req = _request_row(db, paid_space, person)
+        out = _approve(db, paid_space, req.id)
+
+        assert out["awaiting_payment"] is True
+        assert _membership(db, paid_space, person) is None
+
+    def test_the_approval_is_not_spent_by_the_outage(
+        self, db, paid_space, make_user,
+    ):
+        """``admitted_at`` stays NULL, which is what the creator's
+        'awaiting payment' list and the checkout's eligibility lookup
+        both read."""
+        person = make_user()
+        req = _request_row(db, paid_space, person)
+        _approve(db, paid_space, req.id)
+        db.refresh(req)
+        assert req.status == "approved"
+        assert req.admitted_at is None
+
+    def test_approval_on_a_free_collective_still_admits(
+        self, db, make_space, make_user,
+    ):
+        space = make_space()
+        space.pricing_type = "free"
+        db.flush()
+        person = make_user()
+        req = _request_row(db, space, person)
+        _approve(db, space, req.id)
+        assert _membership(db, space, person).status == (
+            SpaceMembershipStatus.active
+        )
+
+    # ── Rejoining, by both creator-led routes ─────────────────────
+
+    def _former_member(self, db, space, person, **kw):
+        """Somebody who joined while this Collective was free, and left.
+
+        The history that actually produces a removed row on a paid
+        Collective: the door itself now refuses a paid admission, so
+        the setup cannot use it. Pricing is restored afterwards, which
+        is the state a rejoin attempt meets.
+        """
+        paid = space.pricing_type
+        space.pricing_type = "free"
+        db.flush()
+        row = _joined_then_removed(db, space, person, **kw)
+        space.pricing_type = paid
+        db.flush()
+        return row
+
+    def test_rejoining_by_invitation_refuses_rather_than_readmits(
+        self, db, paid_space, make_user,
+    ):
+        person = make_user()
+        self._former_member(db, paid_space, person, kind="voluntary")
+        _invite(db, paid_space, person.email)
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                _invitation(db, paid_space).token,
+                db=db, current_user=person, background_tasks=None,
+            )
+
+        assert exc.value.status_code == 503
+        assert _membership(db, paid_space, person).status == (
+            SpaceMembershipStatus.removed
+        ), "a removed member was reactivated for nothing"
+
+    def test_rejoining_by_approval_readmits_nobody(
+        self, db, paid_space, make_user,
+    ):
+        person = make_user()
+        self._former_member(db, paid_space, person, kind="voluntary")
+        req = _request_row(db, paid_space, person)
+        out = _approve(db, paid_space, req.id)
+
+        assert out["awaiting_payment"] is True
+        assert _membership(db, paid_space, person).status == (
+            SpaceMembershipStatus.removed
+        )
+
+    def test_a_block_is_still_the_answer_it_always_was(
+        self, db, paid_space, make_user,
+    ):
+        """Somebody barred is told they are barred, not told to come
+        back when payments return.
+
+        It is refused even earlier than the fee question — the creator
+        cannot issue the invitation at all — so the outage never enters
+        into it. Every refusal except the fee is unconditional, and the
+        billing flag moves none of them.
+        """
+        person = make_user()
+        self._former_member(db, paid_space, person,
+                            kind="creator", blocked=True)
+
+        with pytest.raises(HTTPException) as exc:
+            _invite(db, paid_space, person.email)
+
+        assert exc.value.status_code == 409
+        assert "blocked from rejoining" in str(exc.value.detail)
+
+    def test_community_care_still_refuses_before_the_fee(
+        self, db, paid_space, make_user,
+    ):
+        """A frozen Collective takes no new members through any door,
+        and says so — the outage must not relabel a moderation
+        refusal as a billing one."""
+        person = make_user()
+        _invite(db, paid_space, person.email)
+        paid_space.frozen_at = datetime.utcnow()
+        db.flush()
+
+        with pytest.raises(HTTPException) as exc:
+            accept_invite(
+                _invitation(db, paid_space).token,
+                db=db, current_user=person, background_tasks=None,
+            )
+
+        assert exc.value.status_code != 503, (
+            "a Community Care freeze was reported as a payments outage"
+        )
+        assert _membership(db, paid_space, person) is None
+        assert _invitation(db, paid_space).accepted_at is None

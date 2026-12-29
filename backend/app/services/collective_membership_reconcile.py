@@ -329,6 +329,36 @@ def _sweep_paid_transitions(
                 space.slug, space.pricing_type,
             )
             continue
+        # The same objection, arriving by the other road: the pricing
+        # type offers a subscription, and this deployment cannot sell
+        # it. Pausing here would take somebody's access for not having
+        # bought a thing the platform has switched off — the checkout
+        # answers ``membership_billing_unavailable``, so there is no
+        # door for them to go through and nothing they could have done
+        # differently.
+        #
+        # Deliberately a *skip*, not a pause that is later reversed:
+        # unpausing is not a clean inverse. It would emit, it would
+        # churn access, and it would do so to people who were never
+        # at fault. The date does not expire while it waits — the
+        # sweep finds the Collective again on the next tick after
+        # billing returns, and pauses exactly whoever still holds no
+        # agreement then.
+        #
+        # Nothing else in this reconciler is affected. Grace expiry,
+        # paid-period expiry and the stop-billing-for-a-departed-member
+        # retry all run regardless, because each of those services an
+        # agreement that already exists.
+        if membership_pricing.membership_payment_unavailable(
+            space.pricing_type
+        ):
+            logger.info(
+                "membership reconcile: skipping transition for space=%s — "
+                "membership payments are unavailable, so nobody is paused "
+                "for not having bought one",
+                space.slug,
+            )
+            continue
         space_id, space_slug = space.id, space.slug
         # The same predicate Creator Studio counts when it warns a
         # creator what their date will do — see

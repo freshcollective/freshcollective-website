@@ -88,7 +88,20 @@ export default function SpaceAboutCTA({
         router.push(collectivePath(slug))
       } else {
         const body = await res.json().catch(() => ({}))
-        setError(typeof body.detail === 'string' ? body.detail : 'Could not join. Please try again.')
+        // The join door answers with a structured detail for anything
+        // it can explain — a fee that is owed, or a fee that cannot be
+        // paid right now — and only a bare string for the rest.
+        // Reading the string alone turned every explained refusal into
+        // "Could not join. Please try again.", which is both unhelpful
+        // and wrong: trying again is exactly what will not work.
+        const detail = body?.detail
+        setError(
+          typeof detail === 'string'
+            ? detail
+            : (typeof detail?.message === 'string'
+                ? detail.message
+                : 'Could not join. Please try again.'),
+        )
         setState('error')
       }
     } catch {

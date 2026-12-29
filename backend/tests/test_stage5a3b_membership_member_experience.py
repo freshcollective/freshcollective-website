@@ -902,3 +902,103 @@ class TestTheFlagAsymmetry:
             json={"success_url": "https://ok/s", "cancel_url": "https://ok/c"},
         )
         assert res.status_code == 200, res.text
+
+    # ── The unfinished checkout, found in authenticated verification
+    #    of a8d8932 on 30 December 2026 ────────────────────────────
+
+    def test_an_unfinished_checkout_offers_no_action_it_cannot_honour(
+        self, client, db, paid_space, member, monkeypatch,
+    ):
+        """"Not finished", A$5.99/month, and a Continue button that
+        answers "Paid membership isn't available yet".
+
+        The refusal at the endpoint was already correct; the card was
+        not, and a button whose only possible answer is no is the one
+        fault ``can_subscribe`` already refuses to commit. Asked of the
+        read model, because the read model is what the card obeys.
+        """
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", False,
+        )
+        _agreement(
+            db, paid_space, member,
+            CollectiveMembershipStatus.pending.value,
+            stripe_checkout_session_id="cs_abandoned",
+        )
+        _as_member(member)
+        body = client.get(
+            f"/api/spaces/{paid_space.slug}/membership/state",
+        ).json()
+
+        assert body["actions"]["can_continue_checkout"] is False
+        # And the reason travels with it, so the card can say why
+        # rather than leaving "Not finished" to imply the member
+        # stopped short.
+        assert body["actions"]["subscribe_refusal"] == (
+            "membership_billing_unavailable"
+        )
+
+    def test_the_unfinished_agreement_itself_is_left_alone(
+        self, client, db, paid_space, member, monkeypatch,
+    ):
+        """Hiding an action is not ending an agreement.
+
+        The row stays ``pending`` and keeps its Session, which is what
+        the member picks up when billing returns — and what the
+        paid-but-unfulfilled watch joins on.
+        """
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", False,
+        )
+        row = _agreement(
+            db, paid_space, member,
+            CollectiveMembershipStatus.pending.value,
+            stripe_checkout_session_id="cs_abandoned_2",
+        )
+        _as_member(member)
+        client.get(f"/api/spaces/{paid_space.slug}/membership/state")
+        db.refresh(row)
+        assert row.status == CollectiveMembershipStatus.pending.value
+        assert row.stripe_checkout_session_id == "cs_abandoned_2"
+        assert row.ended_at is None and row.cancelled_at is None
+
+    def test_the_button_returns_when_billing_does(
+        self, client, db, paid_space, member, monkeypatch,
+    ):
+        """The same unfinished agreement, with billing live."""
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", True,
+        )
+        _agreement(
+            db, paid_space, member,
+            CollectiveMembershipStatus.pending.value,
+            stripe_checkout_session_id="cs_resumable",
+        )
+        _as_member(member)
+        body = client.get(
+            f"/api/spaces/{paid_space.slug}/membership/state",
+        ).json()
+        assert body["actions"]["can_continue_checkout"] is True
+
+    def test_a_paid_pending_agreement_is_not_offered_a_second_charge(
+        self, client, db, paid_space, member, monkeypatch,
+    ):
+        """The 19 November rule, still in force under the new guard.
+
+        A pending agreement that already carries a Stripe subscription
+        has been charged; billing being on or off changes nothing about
+        that, and neither must the new condition.
+        """
+        monkeypatch.setattr(
+            settings, "paid_collective_membership_enabled", True,
+        )
+        _agreement(
+            db, paid_space, member,
+            CollectiveMembershipStatus.pending.value,
+            stripe_subscription_id="sub_already_paid",
+        )
+        _as_member(member)
+        body = client.get(
+            f"/api/spaces/{paid_space.slug}/membership/state",
+        ).json()
+        assert body["actions"]["can_continue_checkout"] is False

@@ -2283,13 +2283,22 @@ def join_space(
     # and this governs what it costs, and a Collective may require both
     # an invitation and a fee. Neither overrides the other.
     #
-    # Inert until ``paid_collective_membership_enabled`` is switched on,
-    # which is the same flag that enables the membership checkout — so
-    # this refusal can never be live without somewhere for the member
-    # to go, and the checkout can never be live while the free door is
-    # still open beside it. Every ban, removal and rejoin rule below is
-    # untouched and still runs.
+    # Asked of the Collective's pricing alone. It used to be asked of
+    # the pricing *and* ``paid_collective_membership_enabled``, which
+    # meant switching that flag off removed the fee rather than the
+    # door — see ``membership_pricing`` for why that inverted the
+    # safety it was meant to provide. Every ban, removal and rejoin
+    # rule below is untouched and still runs.
     if _membership_pricing.free_join_blocked_by_payment(space.pricing_type):
+        # A fee is owed. Whether it can be paid decides which refusal,
+        # never whether there is one.
+        if _membership_pricing.membership_payment_unavailable(
+            space.pricing_type
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_membership_pricing.payment_unavailable_detail(),
+            )
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail={
@@ -2707,6 +2716,22 @@ def accept_invite(
         )
     ):
         db.commit()       # keep the invitation; nothing else changed
+
+        # The fee is owed either way; only the instruction differs.
+        #
+        # Sending them to the joining surface is right when there is a
+        # checkout waiting there and wrong when there is not — that
+        # page would offer them a price and no way to pay it. So the
+        # unavailable case answers in place, and the invitation is left
+        # unspent by the same ``db.commit()`` above: it is what makes
+        # them eligible to buy the moment billing returns.
+        if _membership_pricing.membership_payment_unavailable(
+            space.pricing_type
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_membership_pricing.payment_unavailable_detail(),
+            )
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail={
