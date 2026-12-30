@@ -264,8 +264,10 @@ describe('availability is reported honestly', () => {
       label: 'Not purchasable yet', tone: 'pending',
     })
     const copy = arrangementExplanation(a, 'gathering')!
-    assert.match(copy, /coming soon/)
+    // States the restriction, promises no date for lifting it.
+    assert.match(copy, /cannot be bought through a Payment Option/)
     assert.match(copy, /cannot purchase/)
+    assert.ok(!/coming soon/i.test(copy))
     // The figures are still shown — hiding them would hide the
     // creator's own configuration from them.
     assert.equal(arrangementPaymentLine(a), '3 monthly payments of A$1000')

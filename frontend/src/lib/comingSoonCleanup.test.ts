@@ -211,3 +211,60 @@ describe('legitimate "coming soon" states are preserved', () => {
     )
   })
 })
+
+// ---------------------------------------------------------------------
+// Payment Options editor — 30 December 2026
+// ---------------------------------------------------------------------
+
+describe('the Payment Options editor promises nothing about the future', () => {
+  const PO = 'app/creator-studio/payment-options/[optionId]/PaymentOptionEditorClient.tsx'
+
+  test('states the Gathering restriction as a fact, not a roadmap', () => {
+    // Both notes are flag-driven and both must stay — a Gathering
+    // inclusion genuinely cannot be purchased while
+    // ``standalone_gathering_payment_options_enabled`` is off. What
+    // went is the promise attached to them: "coming soon" dates a
+    // screen the moment the plan changes, and had already outlived
+    // two stages here.
+    const src = read(PO)
+    assert.match(src, /cannot be bought through a Payment\s+Option/)
+    assert.match(src, /cannot\s+currently be bought through a Payment Option/)
+    assert.ok(
+      !/coming soon/i.test(src),
+      'a "coming soon" promise is back in the Payment Options editor',
+    )
+  })
+
+  test('and does not overstate the alternative it points at', () => {
+    // Standalone Gathering ticket sales are themselves flag-gated, so
+    // "a single Gathering is sold by its own ticket price" promised a
+    // route that may also be closed. Both notes now say "where direct
+    // Gathering sales are enabled".
+    const src = read(PO)
+    const claims = src.match(/ticket\s+price is set in the Gathering editor/g) ?? []
+    const qualifiers = src.match(/Where direct Gathering sales are enabled/g) ?? []
+    assert.equal(claims.length, 2, 'a note stopped pointing at the editor')
+    assert.equal(
+      qualifiers.length, claims.length,
+      'a note points at direct Gathering sales without qualifying them',
+    )
+  })
+
+  test('and keeps the flag-driven branch that decides which note shows', () => {
+    const src = read(PO)
+    assert.match(src, /standalone_gathering_payment_options_enabled/)
+    assert.match(src, /gatheringsPurchasable/)
+  })
+
+  test('no rollout language survives anywhere in the editor', () => {
+    const src = read(PO)
+    for (const phrase of [
+      'being enabled', 'switched on', 'not yet active', 'until then',
+    ]) {
+      assert.ok(
+        !src.includes(phrase),
+        `"${phrase}" is back in the Payment Options editor`,
+      )
+    }
+  })
+})

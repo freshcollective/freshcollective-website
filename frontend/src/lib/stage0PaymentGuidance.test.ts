@@ -69,8 +69,10 @@ describe('an unsupported Gathering inclusion is visible to the creator', () => {
     const i = src.indexOf("option.purchasability === 'unsupported_inclusion'")
     assert.ok(i > 0, 'the editor has no branch for the new state')
     const branch = src.slice(i, i + 1400)
-    assert.match(branch, /Individual Gathering payments through Payment Options are/)
-    assert.match(branch, /coming soon/)
+    // Wording refreshed 30 December 2026: the restriction is real and
+    // stays, the promise about when it lifts does not.
+    assert.match(branch, /Individual Gatherings cannot be bought through a Payment/)
+    assert.ok(!/coming soon/i.test(branch))
     assert.match(branch, /cannot purchase it/)
     // Says what to do instead.
     assert.match(branch, /Gathering editor/)
@@ -83,8 +85,8 @@ describe('an unsupported Gathering inclusion is visible to the creator', () => {
     const i = src.indexOf("grant.grant_kind === 'gathering'")
     assert.ok(i > 0, 'the gathering grant row carries no warning')
     const branch = src.slice(i, i + 900)
-    assert.match(branch, /Not purchasable yet/)
-    assert.match(branch, /coming soon/)
+    assert.match(branch, /Not purchasable\./)
+    assert.ok(!/coming soon/i.test(branch))
     // The sharp edge worth naming: one Gathering blocks the whole
     // option, not just its own line.
     assert.match(branch, /no payment method on this option/)
@@ -250,9 +252,20 @@ describe('creators are told what a direct price is for, and what Payment Options
   })
 
   it('the Payment Options editor points single sales back to the experience', () => {
+    // The intent is unchanged and the wording is not: the copy was
+    // rewritten on 30 December, which also removed a literal
+    // ``\u2014`` that had been rendering as visible text. The old
+    // version named "a Gathering's ticket price" as the example,
+    // which is the one direct price currently behind a flag that is
+    // off — so the replacement names no type at all.
     const src = read(PO_EDITOR)
-    assert.match(src, /bundles, payment plans and other arrangements live/)
-    assert.match(src, /set a price in that/)
+    assert.match(src, /create bundles, offer\s+payment plans/)
+    assert.match(src, /that supports direct sales/)
+    assert.match(src, /set the price within that/)
+    assert.ok(
+      !src.includes('\\u2014'),
+      'an escaped em dash is rendering as visible text again',
+    )
   })
 
   it('the distinction is drawn by scope, not by payment count', () => {

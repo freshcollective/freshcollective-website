@@ -271,11 +271,11 @@ function PurchasabilityBanner({ option }: { option: PaymentOptionRow }) {
     // the Payment Options list say the same thing.
     return (
       <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-900">
-        <strong>Individual Gathering payments through Payment Options are
-        coming soon.</strong>{' '}
-        You can configure this arrangement, but members cannot purchase it
-        yet. For now, use the Gathering editor to set up a one-time ticket
-        purchase.
+        <strong>Individual Gatherings cannot be bought through a Payment
+        Option.</strong>{' '}
+        This arrangement is saved, but members cannot purchase it while a
+        Gathering is included. Where direct Gathering sales are enabled, the
+        ticket price is set in the Gathering editor.
         {option.purchasability_notes.length > 0 && (
           <ul className="mt-1 list-inside list-disc space-y-0.5">
             {option.purchasability_notes.map((n, i) => <li key={i}>{n}</li>)}
@@ -287,11 +287,11 @@ function PurchasabilityBanner({ option }: { option: PaymentOptionRow }) {
   if (option.purchasability === 'configured_not_yet_checkoutable') {
     return (
       <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-[13px] text-slate-700">
-        <strong>Configured — payment plan ready.</strong>{' '}
+        <strong>Configured, and not yet purchasable.</strong>{' '}
         This Payment Option has a published payment plan and included
-        experiences. Member checkout for payment plans is being enabled —
-        members won&rsquo;t see it until then. Add a &ldquo;Single payment&rdquo;
-        method if you want the option purchasable in the meantime.
+        experiences, but payment plans cannot currently be bought by members.
+        Add a &ldquo;Single payment&rdquo; method if you want the option
+        purchasable now.
       </div>
     )
   }
@@ -429,14 +429,13 @@ function IncludedSection({
         <div>
           <h2 className="font-serif text-xl text-navy-900">What's included</h2>
           <p className="mt-1 text-[13px] text-slate-600">
-            Pick one or more experiences from this Collective. Members who buy
-            this Payment Option get access to all of them.
+            Choose one or more experiences from this Collective to include in
+            this Payment Option. Use Payment Options to create bundles, offer
+            payment plans or provide different ways for members to pay.
           </p>
           <p className="mt-1 text-[12px] leading-relaxed text-slate-500">
-            This is where bundles, payment plans and other arrangements live.
-            To sell a single experience in one payment, set a price in that
-            experience&rsquo;s own editor instead \u2014 a Gathering&rsquo;s
-            ticket price, or an Offering&rsquo;s price.
+            For a single experience that supports direct sales, you can also
+            set the price within that experience&rsquo;s settings.
           </p>
         </div>
         <button
@@ -532,11 +531,11 @@ function GrantRow({
 
       {grant.grant_kind === 'gathering' && !gatheringsPurchasable && (
         <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] leading-relaxed text-amber-900">
-          <strong>Not purchasable yet.</strong> Payments for individual
-          Gatherings through Payment Options are coming soon. This inclusion
-          is saved, but members cannot buy this arrangement \u2014 and while
-          it is here, no payment method on this option can be purchased. To
-          sell this Gathering now, set a ticket price in the Gathering editor.
+          <strong>Not purchasable.</strong> Individual Gatherings cannot
+          currently be bought through a Payment Option. This inclusion is
+          saved, but while it is here no payment method on this option can be
+          purchased. Where direct Gathering sales are enabled, the ticket
+          price is set in the Gathering editor.
         </p>
       )}
 
@@ -548,7 +547,7 @@ function GrantRow({
         <p className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[11.5px] leading-relaxed text-slate-700">
           Buying this option books the member into this Gathering. If it
           has a capacity and is full, the option cannot be purchased
-          until a place opens \u2014 so members are never charged for a
+          until a place opens &mdash; so members are never charged for a
           Gathering they cannot attend. Its own ticket price, if it has
           one, keeps selling alongside this.
         </p>
@@ -625,10 +624,8 @@ function PaymentMethodsSection({
     <section className="rounded-xl border border-slate-200 bg-white p-6">
       <h2 className="font-serif text-xl text-navy-900">How members can pay</h2>
       <p className="mt-1 text-[13px] text-slate-600">
-        Set one or more payment methods for this option. Single payment is
-        available to members now. Payment-plan checkout is being enabled —
-        you can configure and publish a payment plan today, and members will
-        see it once payment-plan checkout is switched on.
+        Choose how members can pay for this Payment Option. You can offer free
+        access, a single payment, a payment plan or multiple payment choices.
       </p>
 
       {option.schedules.length > 0 ? (
@@ -712,7 +709,8 @@ function ScheduleRow({
   //     platform gate is off; show the "not currently enabled" note
   //     so the creator knows why the plan isn't reaching members.
   //   * Published finite plan + is_member_checkoutable=true → the
-  //     plan IS available; show a positive confirmation note.
+  //     plan IS available; the Availability line above already says
+  //     so, and a second box repeating it read as two facts.
   //
   // Draft plans or non-finite schedules render neither note — the
   // status/purchasability panels above already tell that story.
@@ -722,8 +720,6 @@ function ScheduleRow({
   const finiteCheckoutEnabled = Boolean(schedule.is_member_checkoutable)
   const showMemberCheckoutPendingNote =
     isPublishedFinitePlan && !finiteCheckoutEnabled
-  const showMemberCheckoutLiveNote =
-    isPublishedFinitePlan && finiteCheckoutEnabled
 
   const statusBadgeStyle = status === 'published'
     ? { bg: 'rgb(219 234 254)', color: 'rgb(30 64 175)', label: 'Published' }
@@ -800,10 +796,10 @@ function ScheduleRow({
           </div>
           <p className="min-w-[220px] flex-1 text-[12px] leading-relaxed text-slate-600">
             {status === 'published'
-              ? 'This payment method is ready to be offered to members when checkout supports it.'
+              ? 'Members can select this payment method when the Payment Option is available to them.'
               : status === 'archived'
                 ? 'This payment method is archived and not shown to members.'
-                : 'Only you can see this payment method. Members cannot choose it yet.'}
+                : 'This payment method is not visible to members.'}
           </p>
         </div>
         {status === 'archived' && (
@@ -826,20 +822,6 @@ function ScheduleRow({
           You can configure and publish this plan now; it will become
           available to members the moment payment-plan checkout is switched
           on at the platform level.
-        </div>
-      )}
-      {showMemberCheckoutLiveNote && (
-        <div
-          className="mt-3 rounded-md border px-3 py-2 text-[12px] leading-relaxed"
-          style={{
-            background: 'rgb(240 253 250)',
-            borderColor: 'rgb(153 246 228)',
-            color: 'rgb(19 78 74)',
-          }}
-        >
-          <strong className="font-semibold">Available to members.</strong>{' '}
-          This payment plan appears on the member checkout wherever the
-          parent Payment Option is otherwise checkoutable.
         </div>
       )}
 
@@ -1027,10 +1009,9 @@ function AddSchedulePicker({
               />
             </label>
           </div>
-          <p className="text-[11.5px] text-amber-700">
-            Payment-plan checkout is not yet active for members — this will
-            save as <strong>Draft</strong> so you can author it now and turn
-            it on later.
+          <p className="text-[11.5px] text-slate-500">
+            A new payment plan saves as <strong>Draft</strong>, so you can
+            work on it before making it available to members.
           </p>
         </>
       )}

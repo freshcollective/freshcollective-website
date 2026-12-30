@@ -243,7 +243,7 @@ export function arrangementExplanation(
     case 'schedule_not_published':
       return 'This payment schedule is still a draft. Publish it in Payment Options.'
     case 'unsupported_inclusion':
-      return 'Individual Gathering payments through Payment Options are coming soon. Members cannot purchase through this option yet.'
+      return 'Individual Gatherings cannot be bought through a Payment Option, so members cannot purchase through this option. Where direct Gathering sales are enabled, a single Gathering is sold by its own ticket price.'
     case 'instalments_not_enabled':
       return 'Payment plans are not switched on here yet, so members can only pay in full.'
     case 'schedule_invalid':
