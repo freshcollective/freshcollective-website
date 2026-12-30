@@ -22,6 +22,8 @@
 import { useMemo, useState } from 'react'
 import Link from 'next/link'
 
+import { formatCalendarDate } from '@/lib/dateTime'
+
 import {
   attendanceSentence,
   donutSegments,
@@ -35,7 +37,9 @@ import {
   sessionStatusTone,
   sortAttendees,
   sortSessions,
-  trendBarHeights,
+  extremeSessionsSentence,
+  trendBarPixels,
+  TREND_PLOT_HEIGHT,
   type AttendeeSortKey,
   type MatrixState,
   type SeriesAttendanceReport,
@@ -72,6 +76,24 @@ function fmtDate(iso: string | null, tz: string | null): string {
     })
   } catch {
     return d.toLocaleDateString('en-AU')
+  }
+}
+
+/** "15 Oct" — a session's day inside a Series everybody already
+ *  knows the year of. The chart and the most/least lines are read as
+ *  one row of dates, so the year is noise in both. */
+function fmtDayMonth(iso: string | null, tz: string | null): string {
+  if (!iso) return '\u2014'
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/.test(iso)
+  const d = new Date(hasZone ? iso : `${iso}Z`)
+  if (Number.isNaN(d.getTime())) return '\u2014'
+  try {
+    return d.toLocaleDateString('en-AU', {
+      day: 'numeric', month: 'short',
+      ...(tz ? { timeZone: tz } : {}),
+    })
+  } catch {
+    return d.toLocaleDateString('en-AU', { day: 'numeric', month: 'short' })
   }
 }
 
@@ -124,9 +146,20 @@ export default function SeriesAttendanceClient({
           <Chip tone={header.series_status === 'published' ? 'ok' : 'quiet'}>
             {header.series_status}
           </Chip>
+          {/* The Series window is a pair of CALENDAR DATES, not
+              instants: ``<input type="date">`` stores them as
+              ``YYYY-MM-DDT00:00:00`` and ``YYYY-MM-DDT23:59:59``.
+              Read as UTC and shown in Melbourne, that end-of-day
+              encoding lands on the following morning — which is why
+              this page said 13 Dec where the Series itself said 12.
+              ``formatCalendarDate`` reads the date part and formats
+              it with no timezone round-trip, exactly as the Series
+              page does, so the two cannot drift apart again.
+              Session rows below are genuine instants and keep the
+              timezone-aware formatter. */}
           <span>
-            {fmtDate(header.starts_at, tz)}
-            {header.ends_at ? ` – ${fmtDate(header.ends_at, tz)}` : ''}
+            {header.starts_at ? formatCalendarDate(header.starts_at) : '\u2014'}
+            {header.ends_at ? ` – ${formatCalendarDate(header.ends_at)}` : ''}
           </span>
           {tz && <span style={{ color: FAINT }}>· times shown in {tz}</span>}
         </div>
@@ -267,10 +300,16 @@ export default function SeriesAttendanceClient({
 function OverviewTab({ report }: { report: SeriesAttendanceReport }) {
   const { summary, trend, day_of_week: dow, booking_types: types } = report
   const segments = donutSegments(summary)
-  const heights = trendBarHeights(trend)
+  const bars = trendBarPixels(trend)
   const most = new Set(report.most_attended)
   const least = new Set(report.least_attended)
-  const titleById = new Map(report.sessions.map((s) => [s.event_id, s.title]))
+  const tz = report.header.space_timezone
+  const dateFormat = {
+    day: (iso: string) => fmtDayMonth(iso, tz),
+    time: (iso: string) => fmtTime(iso, tz),
+  }
+  const mostLine = extremeSessionsSentence(report.most_attended, trend, dateFormat)
+  const leastLine = extremeSessionsSentence(report.least_attended, trend, dateFormat)
 
   return (
     <div className="space-y-4">
@@ -313,45 +352,60 @@ function OverviewTab({ report }: { report: SeriesAttendanceReport }) {
           </p>
         ) : (
           <>
+            {/* Each column is its own little chart: a value, a plot
+                area of a DEFINITE height, and a date. The definite
+                height is the point — a bar sized as a fraction of a
+                column that sized itself to its contents has nothing
+                to be a fraction of, which is how every bar here once
+                came out the same 3px high regardless of attendance.
+                Heights are therefore pixels, measured against
+                ``TREND_PLOT_HEIGHT``. */}
             <div className="mt-4 overflow-x-auto">
-              <div className="flex min-w-fit items-end gap-2" style={{ height: 140 }}>
+              <div className="flex min-w-fit items-end gap-2">
                 {trend.map((p, i) => (
-                  <div key={p.event_id} className="flex w-12 shrink-0 flex-col items-center justify-end gap-1">
+                  <div key={p.event_id} className="flex w-12 shrink-0 flex-col items-center gap-1">
                     <span className="text-[11px] font-semibold" style={{ color: INK }}>
                       {p.attended}
                     </span>
                     <div
-                      title={`${p.title} — ${p.attended} of ${p.eligible} (${formatRate(p.attendance_rate)})`}
+                      className="flex w-full items-end"
                       style={{
-                        height: `${Math.max(heights[i], 2)}%`,
-                        width: '100%',
-                        minHeight: 3,
-                        borderRadius: 4,
-                        background: most.has(p.event_id)
-                          ? 'linear-gradient(180deg,#38A09E,#55B8B6)'
-                          : least.has(p.event_id)
-                            ? 'rgba(185,28,28,0.35)'
-                            : 'rgba(56,160,158,0.45)',
+                        height: TREND_PLOT_HEIGHT,
+                        borderBottom: '1px solid rgba(15,30,55,0.14)',
                       }}
-                    />
+                    >
+                      <div
+                        title={`${p.title} — ${p.attended} of ${p.eligible} (${formatRate(p.attendance_rate)})`}
+                        style={{
+                          height: bars[i],
+                          width: '100%',
+                          borderRadius: p.attended > 0 ? '4px 4px 0 0' : 2,
+                          background: most.has(p.event_id)
+                            ? 'linear-gradient(180deg,#38A09E,#55B8B6)'
+                            : least.has(p.event_id)
+                              ? 'rgba(185,28,28,0.35)'
+                              : 'rgba(56,160,158,0.45)',
+                        }}
+                      />
+                    </div>
                     <span className="text-[10px] leading-tight" style={{ color: FAINT }}>
-                      {p.starts_at ? fmtDate(p.starts_at, report.header.space_timezone).replace(/ \d{4}$/, '') : '—'}
+                      {fmtDayMonth(p.starts_at, tz)}
                     </span>
                   </div>
                 ))}
               </div>
             </div>
             <div className="mt-3 space-y-1 text-[12.5px]" style={{ color: MUTED }}>
-              {report.most_attended.length > 0 && (
+              {mostLine && (
                 <p>
                   <strong style={{ color: INK }}>Most attended:</strong>{' '}
-                  {report.most_attended.map((id) => titleById.get(id)).join(', ')}
+                  {mostLine}
                 </p>
               )}
-              {report.least_attended.length > 0 && (
+              {leastLine && (
                 <p>
                   <strong style={{ color: INK }}>Least attended:</strong>{' '}
-                  {report.least_attended.map((id) => titleById.get(id)).join(', ')}
+                  {leastLine}
                 </p>
               )}
             </div>

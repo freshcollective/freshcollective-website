@@ -213,19 +213,119 @@ export function donutSegments(summary: SeriesAttendanceSummary): {
 }
 
 /**
- * Bar heights for the trend chart, as percentages of the busiest
+ * How tall the trend chart is drawn, in pixels.
+ *
+ * Pixels rather than percentages, and the reason is the bug this
+ * replaced: the bars lived in a shrink-wrapped flex column, so
+ * ``height: 60%`` resolved against an auto height — which is to say
+ * against nothing — and every session rendered at the same 3px stub
+ * whether four people came or none. A percentage is only a height
+ * when its parent has one. These are measured against a plot area
+ * the component gives a definite height, so a bar cannot silently
+ * collapse again.
+ */
+export const TREND_PLOT_HEIGHT = 104
+
+/** The shortest a bar with somebody in it may be drawn. A single
+ *  attendee in a forty-person term is 2.6px of 104 — below the
+ *  threshold where a reader can see it is there at all. */
+export const TREND_MIN_BAR = 6
+
+/** And the height of a bar with nobody in it. Deliberately smaller
+ *  than ``TREND_MIN_BAR``: a session nobody attended must be
+ *  distinguishable at a glance from one person attending, which is
+ *  exactly what a shared minimum would hide. It is drawn rather than
+ *  omitted because a gap in the row reads as a missing session. */
+export const TREND_ZERO_BAR = 2
+
+/**
+ * Bar heights for the trend chart, in pixels, scaled to the busiest
  * session.
  *
  * Scaled to the peak rather than to the attendance rate: the chart
  * answers "how many people came", and a 100%-attended session of two
- * should not tower over a 60%-attended session of thirty. Returns 0
- * for every bar when nothing was attended, which renders as a flat
- * baseline rather than as NaN.
+ * should not tower over a 60%-attended session of thirty. A series
+ * nobody attended is every bar on the baseline, which is the honest
+ * drawing of it — not a flat row of full-height bars, and not NaN.
  */
-export function trendBarHeights(trend: TrendPoint[]): number[] {
+export function trendBarPixels(
+  trend: TrendPoint[], plotHeight: number = TREND_PLOT_HEIGHT,
+): number[] {
   const peak = trend.reduce((m, p) => Math.max(m, p.attended), 0)
-  if (peak <= 0) return trend.map(() => 0)
-  return trend.map((p) => Math.round((100 * p.attended) / peak))
+  if (peak <= 0) return trend.map(() => TREND_ZERO_BAR)
+  return trend.map((p) => (
+    p.attended <= 0
+      ? TREND_ZERO_BAR
+      : Math.max(TREND_MIN_BAR, Math.round((plotHeight * p.attended) / peak))
+  ))
+}
+
+/**
+ * "15 Oct, 19 Oct and 22 Oct" — a list a person would say aloud.
+ */
+function joinList(parts: string[]): string {
+  if (parts.length <= 1) return parts[0] ?? ''
+  return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`
+}
+
+/** The date and time formatters the sentence borrows from the page,
+ *  so one Collective's timezone is applied in one place. */
+export interface SessionDateFormat {
+  /** A session's day, without the year: "15 Oct". */
+  day: (iso: string) => string
+  /** A session's start time: "9:00 am". May return '' when unknown. */
+  time: (iso: string) => string
+}
+
+/**
+ * "5 attendees — 15 Oct, 19 Oct, 22 Oct and 29 Oct."
+ *
+ * What the most- and least-attended lines say. It used to repeat the
+ * Gathering titles, which in a weekly Series are the same title ten
+ * times over: "EMBODY, EMBODY, EMBODY" named the sessions without
+ * identifying any of them. The count is the fact the creator came
+ * for and the date is what tells two sessions apart.
+ *
+ * Which sessions are named is not decided here — the server picks
+ * the tied extremes and this only reads them out, so the reporting
+ * rules stay in one place.
+ */
+export function extremeSessionsSentence(
+  eventIds: string[],
+  trend: TrendPoint[],
+  fmt: SessionDateFormat,
+): string | null {
+  const wanted = new Set(eventIds)
+  // Trend order, not the order the ids arrived in: the sentence
+  // should read chronologically whatever the server sends.
+  const points = trend.filter((p) => wanted.has(p.event_id))
+  if (points.length === 0) return null
+
+  const tally = (labels: string[]): Map<string, number> => {
+    const counts = new Map<string, number>()
+    for (const l of labels) counts.set(l, (counts.get(l) ?? 0) + 1)
+    return counts
+  }
+
+  // A date on its own, unless this list names that date twice — a
+  // Series with a morning and an evening sitting would otherwise
+  // read "24 Oct, 24 Oct" and leave the creator unable to tell which
+  // was which. Time first, then the title, and only where needed:
+  // the common case stays a bare list of dates.
+  const days = points.map((p) => (p.starts_at ? fmt.day(p.starts_at) : p.title))
+  const dayCounts = tally(days)
+  const timed = points.map((p, i) => {
+    if ((dayCounts.get(days[i]) ?? 0) < 2 || !p.starts_at) return days[i]
+    const t = fmt.time(p.starts_at)
+    return t ? `${days[i]} (${t})` : days[i]
+  })
+  const timedCounts = tally(timed)
+  const labels = timed.map((l, i) => (
+    (timedCounts.get(l) ?? 0) < 2 ? l : `${l} · ${points[i].title}`
+  ))
+
+  const n = points[0].attended
+  return `${n} attendee${n === 1 ? '' : 's'} — ${joinList(labels)}.`
 }
 
 /**

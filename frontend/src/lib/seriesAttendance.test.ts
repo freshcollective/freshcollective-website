@@ -14,7 +14,10 @@ import {
   sessionStatusTone,
   sortAttendees,
   sortSessions,
-  trendBarHeights,
+  extremeSessionsSentence,
+  trendBarPixels,
+  TREND_MIN_BAR,
+  TREND_ZERO_BAR,
   type SeriesAttendanceSummary,
   type SeriesAttendeeRow,
   type SeriesSessionRow,
@@ -132,23 +135,129 @@ describe('the donut', () => {
 })
 
 describe('the trend chart scales to the busiest session', () => {
-  const point = (id: string, attended: number) => ({
-    event_id: id, title: id, starts_at: null,
+  const point = (id: string, attended: number, starts_at: string | null = null) => ({
+    event_id: id, title: id, starts_at,
     attended, eligible: attended, attendance_rate: 100,
   })
 
-  test('the peak is full height and the rest are relative', () => {
-    const h = trendBarHeights([point('a', 10), point('b', 5), point('c', 0)])
-    assert.deepEqual(h, [100, 50, 0])
+  test('the peak is full height and the rest are proportional', () => {
+    const h = trendBarPixels([point('a', 10), point('b', 5)], 100)
+    assert.deepEqual(h, [100, 50])
+  })
+
+  test('attendance actually changes the height', () => {
+    // The defect this replaced: every bar came out the same height
+    // whatever the number printed above it. Distinct inputs must
+    // produce distinct heights.
+    const h = trendBarPixels([point('a', 8), point('b', 4), point('c', 1)], 100)
+    assert.deepEqual(new Set(h).size, 3)
+    assert.ok(h[0] > h[1] && h[1] > h[2])
+  })
+
+  test('one attendee in a large term is still visible', () => {
+    const h = trendBarPixels([point('a', 40), point('b', 1)], 104)
+    assert.equal(h[1], TREND_MIN_BAR)
+  })
+
+  test('nobody is shorter than somebody, so a nought reads as one', () => {
+    const h = trendBarPixels([point('a', 40), point('b', 1), point('c', 0)], 104)
+    assert.equal(h[2], TREND_ZERO_BAR)
+    assert.ok(h[2] < h[1])
   })
 
   test('a series nobody attended is a flat baseline, not NaN', () => {
-    const h = trendBarHeights([point('a', 0), point('b', 0)])
-    assert.deepEqual(h, [0, 0])
+    const h = trendBarPixels([point('a', 0), point('b', 0)])
+    assert.deepEqual(h, [TREND_ZERO_BAR, TREND_ZERO_BAR])
   })
 
   test('an empty series produces no bars', () => {
-    assert.deepEqual(trendBarHeights([]), [])
+    assert.deepEqual(trendBarPixels([]), [])
+  })
+})
+
+describe('the most and least attended lines', () => {
+  const fmt = {
+    day: (iso: string) => iso.slice(8, 10).replace(/^0/, '') + ' Oct',
+    time: (iso: string) => (iso.slice(11, 13) === '09' ? '9:00 am' : '6:00 pm'),
+  }
+  const point = (id: string, attended: number, starts_at: string | null, title = 'EMBODY') => ({
+    event_id: id, title, starts_at,
+    attended, eligible: attended, attendance_rate: 100,
+  })
+  const trend = [
+    point('a', 5, '2026-10-15T09:00:00'),
+    point('b', 0, '2026-10-24T09:00:00'),
+    point('c', 5, '2026-10-29T09:00:00'),
+  ]
+
+  test('it names the count and the dates, not the title three times', () => {
+    const line = extremeSessionsSentence(['a', 'c'], trend, fmt)
+    assert.equal(line, '5 attendees — 15 Oct and 29 Oct.')
+    assert.doesNotMatch(line!, /EMBODY/)
+  })
+
+  test('every tied session is represented', () => {
+    const four = [
+      point('a', 2, '2026-10-01T09:00:00'),
+      point('b', 2, '2026-10-08T09:00:00'),
+      point('c', 2, '2026-10-15T09:00:00'),
+      point('d', 2, '2026-10-22T09:00:00'),
+    ]
+    assert.equal(
+      extremeSessionsSentence(['a', 'b', 'c', 'd'], four, fmt),
+      '2 attendees — 1 Oct, 8 Oct, 15 Oct and 22 Oct.',
+    )
+  })
+
+  test('a nought is still a sentence, and plural', () => {
+    assert.equal(
+      extremeSessionsSentence(['b'], trend, fmt),
+      '0 attendees — 24 Oct.',
+    )
+  })
+
+  test('one attendee is singular', () => {
+    const one = [point('a', 1, '2026-10-15T09:00:00')]
+    assert.equal(extremeSessionsSentence(['a'], one, fmt), '1 attendee — 15 Oct.')
+  })
+
+  test('two sittings on one day are told apart by their times', () => {
+    const sameDay = [
+      point('a', 3, '2026-10-24T09:00:00'),
+      point('b', 3, '2026-10-24T18:00:00'),
+    ]
+    assert.equal(
+      extremeSessionsSentence(['a', 'b'], sameDay, fmt),
+      '3 attendees — 24 Oct (9:00 am) and 24 Oct (6:00 pm).',
+    )
+  })
+
+  test('and by their titles when even the time is the same', () => {
+    const clash = [
+      point('a', 3, '2026-10-24T09:00:00', 'EMBODY Morning'),
+      point('b', 3, '2026-10-24T09:00:00', 'EMBODY Studio'),
+    ]
+    const line = extremeSessionsSentence(['a', 'b'], clash, fmt)!
+    assert.match(line, /EMBODY Morning/)
+    assert.match(line, /EMBODY Studio/)
+  })
+
+  test('it reads chronologically whatever order the ids arrive in', () => {
+    assert.equal(
+      extremeSessionsSentence(['c', 'a'], trend, fmt),
+      '5 attendees — 15 Oct and 29 Oct.',
+    )
+  })
+
+  test('a session with no date falls back to its title', () => {
+    const undated = [point('a', 4, null, 'EMBODY')]
+    assert.equal(extremeSessionsSentence(['a'], undated, fmt), '4 attendees — EMBODY.')
+  })
+
+  test('nothing to say when the server named no extreme', () => {
+    // Every session tied: the server sends no least-attended set at
+    // all, and the line must disappear rather than render empty.
+    assert.equal(extremeSessionsSentence([], trend, fmt), null)
   })
 })
 
