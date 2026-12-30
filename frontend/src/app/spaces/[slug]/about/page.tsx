@@ -618,6 +618,8 @@ export default async function SpaceAboutPage({ params }: Props) {
                 isPublic={space.is_public}
                 isMember={isSpaceMember}
                 membershipState={membershipState as MembershipState | null}
+                viewerEmail={me?.email ?? null}
+                emailVerified={!me || !!me.email_verified_at}
                 isLoggedIn={!!me}
                 hasPendingRequest={myAccess?.has_pending_request ?? false}
                 hasPendingInvite={myAccess?.has_pending_invite ?? false}

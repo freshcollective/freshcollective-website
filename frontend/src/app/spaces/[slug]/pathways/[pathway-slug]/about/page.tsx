@@ -7,6 +7,9 @@ import { getPathwayCoverStyle } from '@/lib/coverArt'
 import { resolveMediaUrl, apiUrl } from '@/lib/api'
 import { isPathwayLocked, formatPathwayPrice, unlockCtaLabel } from '@/lib/pathwayAccess'
 import { loginReturnFor } from '@/lib/loginReturn'
+import { publicJoinCta, freeInclusionCopy } from '@/lib/publicJoinCta'
+import VerifyEmailBanner from '@/components/settings/VerifyEmailBanner'
+import { isPaidPricingType } from '@/lib/pricing'
 import { formatMoneyCents } from '@/lib/formatMoney'
 import { AboutBlockRenderer } from '@/components/spaces/AboutBlockRenderer'
 import { PlanRecoveryBanner } from '@/components/commerce/PlanRecoveryBanner'
@@ -32,7 +35,11 @@ export default async function PathwayAboutPage({ params }: Props) {
     PathwayWithSteps | null,
     PathwayAboutBlock[],
     (SpaceResponse & { colour_palette?: CollectivePaletteMeta | null }) | null,
-    unknown,
+    // Narrowed from ``unknown`` to the two fields this page reads.
+    // The signed-out branch and the verification notice both depend
+    // on them, and ``unknown`` made the second a type error rather
+    // than a question the page could answer.
+    { email?: string; email_verified_at?: string | null } | null,
   ] = await Promise.all([
     getPathwayOverview(slug, pathwaySlug),
     getPathwayAboutBlocks(slug, pathwaySlug),
@@ -120,6 +127,29 @@ export default async function PathwayAboutPage({ params }: Props) {
   const membershipHref = isAuthenticated
     ? `/spaces/${slug}/about`
     : loginReturnFor(`/spaces/${slug}/pathways/${pathwaySlug}/about`)
+  // Signed out, the action is account creation with sign-in beside
+  // it, worded from the shared helper so this page, the Collective,
+  // the Gathering and the Series agree. ``isPaid`` asks about the
+  // *Pathway*, not the account and not membership — three separate
+  // questions the old copy kept running together.
+  const emailVerified = !me || !!me.email_verified_at
+  const joinCta = publicJoinCta({
+    kind: 'pathway',
+    destination: `/spaces/${slug}/pathways/${pathwaySlug}/about`,
+    isPaid: needsPurchase,
+    restriction: space?.pricing_type === 'invite_only'
+      ? 'invite_only'
+      : space && space.is_public === false ? 'request_access' : null,
+  })
+  // Only describes this Pathway as free when the Collective it comes
+  // with is free too. Null on a paid Collective, where the existing
+  // "no additional cost" sentence is the accurate one.
+  const freeInclusion = freeInclusionCopy({
+    kind: 'pathway',
+    collectiveName: space?.name,
+    collectiveIsFree: !isPaidPricingType(space?.pricing_type ?? 'free'),
+    noun: isKnowledgeGuide(pathway) ? 'guide' : 'Pathway',
+  })
   // Stage 2C — the arrangements the backend says are buyable today.
   // When there is at least one, this section replaces the headline
   // price and the "See ways to join" hop: a single amount could only
@@ -318,13 +348,26 @@ export default async function PathwayAboutPage({ params }: Props) {
                    price, because there is not one, and no mention of
                    payment, because there is none to make. */
                 <>
+                  {/* "Included with Collective membership … at no
+                      additional cost" is true and useful when
+                      membership costs something — there genuinely is
+                      no extra charge. On a *free* Collective it
+                      invents a transaction: there is no fee for this
+                      to be additional to, and "no additional cost"
+                      reads as additional to something. So the free
+                      case gets its own wording and the paid case
+                      keeps the sentence that was always right. */}
                   <p className="text-[15px] font-semibold text-navy-900">
-                    Included with Collective membership
+                    {freeInclusion
+                      ? freeInclusion.heading
+                      : 'Included with Collective membership'}
                   </p>
                   <p className="text-[13px] leading-relaxed text-black">
-                    Join {space?.name ?? 'this collective'} to explore this{' '}
-                    {isKnowledgeGuide(pathway) ? 'guide' : 'pathway'} at no
-                    additional cost.
+                    {freeInclusion
+                      ? freeInclusion.body
+                      : `Join ${space?.name ?? 'this collective'} to explore this ${
+                          isKnowledgeGuide(pathway) ? 'guide' : 'pathway'
+                        } at no additional cost.`}
                   </p>
                 </>
               ) : needsPurchase ? (
@@ -397,13 +440,46 @@ export default async function PathwayAboutPage({ params }: Props) {
                  underneath: there is no payment for this Pathway, and
                  whether joining the Collective itself costs anything is
                  the Collective's own page to say. */
-              <Link
-                href={membershipHref}
-                className="block w-full rounded-full px-5 py-2.5 text-center text-[14px] font-semibold text-white transition-opacity hover:opacity-90"
-                style={{ background: 'linear-gradient(135deg, var(--fc-accent, #38A09E) 0%, var(--fc-accent-strong, #55B8B6) 100%)' }}
-              >
-                {isAuthenticated ? 'Join to begin' : 'Sign in to begin'} &rarr;
-              </Link>
+              isAuthenticated && !emailVerified ? (
+                /* Signed in, unverified. "Join to begin" calls a
+                   door behind ``get_verified_current_user``, so it
+                   could only refuse. */
+                <VerifyEmailBanner
+                  email={me?.email ?? ''}
+                  context="page"
+                  variant="inline"
+                />
+              ) : isAuthenticated ? (
+                <Link
+                  href={membershipHref}
+                  className="block w-full rounded-full px-5 py-2.5 text-center text-[14px] font-semibold text-white transition-opacity hover:opacity-90"
+                  style={{ background: 'linear-gradient(135deg, var(--fc-accent, #38A09E) 0%, var(--fc-accent-strong, #55B8B6) 100%)' }}
+                >
+                  Join to begin &rarr;
+                </Link>
+              ) : (
+                /* "Sign in to begin" was an instruction the most
+                   likely reader of this page could not follow. */
+                <div className="space-y-2">
+                  <Link
+                    href={joinCta.primaryHref}
+                    className="block w-full rounded-full px-5 py-2.5 text-center text-[14px] font-semibold text-white transition-opacity hover:opacity-90"
+                    style={{ background: 'linear-gradient(135deg, var(--fc-accent, #38A09E) 0%, var(--fc-accent-strong, #55B8B6) 100%)' }}
+                  >
+                    {joinCta.primaryLabel} &rarr;
+                  </Link>
+                  <p className="text-center text-[12.5px] text-black">
+                    {joinCta.secondaryPrompt}{' '}
+                    <Link
+                      href={joinCta.secondaryHref}
+                      className="font-medium underline underline-offset-2"
+                      style={{ color: 'var(--fc-accent, #0f766e)' }}
+                    >
+                      {joinCta.secondaryLabel}
+                    </Link>
+                  </p>
+                </div>
+              )
             ) : needsPurchase ? (
               <>
                 <Link

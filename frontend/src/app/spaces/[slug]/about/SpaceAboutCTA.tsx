@@ -10,6 +10,8 @@ import {
 } from '@/lib/publicCollectiveAbout'
 import { apiUrl } from '@/lib/api'
 import { isPaidPricingType } from '@/lib/pricing'
+import { publicJoinCta } from '@/lib/publicJoinCta'
+import VerifyEmailBanner from '@/components/settings/VerifyEmailBanner'
 import JoiningDoors from './JoiningDoors'
 import SubscribeButton from '@/components/membership/SubscribeButton'
 import {
@@ -53,6 +55,13 @@ interface Props {
    * "not a member", which `isMember` answers.
    */
   membershipState?: MembershipState | null
+  /** The viewer's email address, and whether they have verified it.
+   *  Both null when signed out. Every door below — joining,
+   *  requesting access, buying — is refused by the backend until
+   *  verification completes, so offering one would be offering a
+   *  refusal. */
+  viewerEmail?: string | null
+  emailVerified?: boolean
 }
 
 export default function SpaceAboutCTA({
@@ -70,6 +79,8 @@ export default function SpaceAboutCTA({
   discountCodesEnabled = false,
   palette = null,
   membershipState = null,
+  viewerEmail = null,
+  emailVerified = true,
 }: Props) {
   const router = useRouter()
   const [state, setState] = useState<CTAState>('idle')
@@ -291,6 +302,25 @@ export default function SpaceAboutCTA({
     )
   }
 
+  // Signed in, and not verified yet.
+  //
+  // Placed after the member and caretaker branches on purpose: an
+  // existing member is already inside and has nothing here to be
+  // stopped from doing. Everything below this line — purchase-
+  // required, paid membership, free joining, requesting access —
+  // calls an endpoint behind ``get_verified_current_user``, so each
+  // of those buttons would be a door that refuses. The notice says
+  // why, and keeps the resend action within reach.
+  if (isLoggedIn && !emailVerified) {
+    return (
+      <VerifyEmailBanner
+        email={viewerEmail ?? ''}
+        context="page"
+        variant="inline"
+      />
+    )
+  }
+
   // Purchase-required: there is no free door, for anyone. Checked
   // before the signed-out branch below — that one offers "Join
   // collective", which promises free membership this Collective does
@@ -312,17 +342,48 @@ export default function SpaceAboutCTA({
     )
   }
 
-  // Not logged in
+  // Not logged in — and most likely without an account at all.
+  //
+  // This branch used to offer one button, to sign in. Somebody who
+  // followed an external link here and has never used Fresh
+  // Collective could not act on it, and the header's signup link is
+  // easy to miss. Account creation is the primary action now, with
+  // signing in beside it rather than instead of it.
+  //
+  // The wording comes from ``publicJoinCta`` so this page, the
+  // Pathway, the Gathering and the Series cannot drift apart, and so
+  // the three separate free-or-paid questions stay separate: the
+  // account is free, this Collective may not be, and neither answers
+  // for any experience inside it.
+  //
+  // Nothing is granted here. The visitor returns to this page and
+  // meets exactly the door they would have met anyway — free join,
+  // paid checkout, invitation or access request — each still decided
+  // by the server.
   if (!isLoggedIn) {
+    const cta = publicJoinCta({
+      kind: 'collective',
+      destination: `/spaces/${slug}/about`,
+      isPaid: isPaidPricingType(pricingType),
+      restriction: pricingType === 'invite_only'
+        ? 'invite_only'
+        : !isPublic ? 'request_access' : null,
+    })
     return (
       <div className="flex flex-col gap-2">
-        <Link
-          href={`/login?next=/spaces/${slug}/about`}
-          className={tealBtn}
-          style={tealStyle}
-        >
-          {isPublic ? JOIN_LABEL : 'Request access'}
+        <Link href={cta.primaryHref} className={tealBtn} style={tealStyle}>
+          {cta.primaryLabel}
         </Link>
+        <p className="text-center text-[12.5px] text-slate-600">
+          {cta.secondaryPrompt}{' '}
+          <Link
+            href={cta.secondaryHref}
+            className="font-medium underline underline-offset-2"
+            style={{ color: 'var(--fc-accent, #0f766e)' }}
+          >
+            {cta.secondaryLabel}
+          </Link>
+        </p>
       </div>
     )
   }

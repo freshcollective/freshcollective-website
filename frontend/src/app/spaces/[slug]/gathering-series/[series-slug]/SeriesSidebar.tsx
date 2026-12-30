@@ -1,4 +1,6 @@
 import Link from 'next/link'
+import type { PublicJoinCta } from '@/lib/publicJoinCta'
+import VerifyEmailBanner from '@/components/settings/VerifyEmailBanner'
 import ScheduleChoice from '@/components/commerce/ScheduleChoice'
 import {
   paletteHex,
@@ -144,19 +146,73 @@ export function SidebarYourAccess({
 
 export function SidebarWaysToJoin({
   spaceSlug, seriesSlug, options, hasPurchasable, palette,
-  discountCodesEnabled = false,
+  discountCodesEnabled = false, joinCta = null, unverifiedEmail = null,
 }: {
   spaceSlug: string
   seriesSlug: string
   options: SidebarPaymentOption[]
   hasPurchasable: boolean
   palette: CollectivePaletteMeta | null
+  /** Set when the viewer is signed out. The purchase buttons below
+   *  POST straight to checkout, which answers 401 for them — so they
+   *  rendered a row of actions whose only outcome was "Checkout
+   *  failed (401)". Account creation replaces them. */
+  joinCta?: PublicJoinCta | null
+  /** Signed in, email not yet verified. Every purchase below is
+   *  behind ``get_verified_current_user``. */
+  unverifiedEmail?: string | null
   /** Stage 4 — whether a discount code may be offered here. Resolved
    *  server-side; the default is off so an un-taught caller shows no
    *  code box rather than one the server refuses. */
   discountCodesEnabled?: boolean
 }) {
   const primary = paletteHex('primary', palette) ?? '#0f766e'
+
+  // Signed in but unverified — the same reasoning as signed out,
+  // one step later: these buttons POST to checkout, which refuses
+  // until the address is confirmed.
+  if (unverifiedEmail) {
+    return (
+      <VerifyEmailBanner
+        email={unverifiedEmail}
+        context="page"
+        variant="inline"
+      />
+    )
+  }
+
+
+  // Signed out: offer the account, not a checkout that will refuse.
+  // Deliberately before every other branch — what this viewer needs
+  // is the same whether the Series has one way in or five.
+  if (joinCta) {
+    return (
+      <div className="rounded-2xl border border-slate-200 bg-white px-5 py-5">
+        <p className="text-[13px] font-medium text-navy-900">Ways to join</p>
+        <p className="mt-1 text-[12px] leading-relaxed text-slate-600">
+          Create your free Fresh Collective account to see how to join this
+          Series and book its Gatherings.
+        </p>
+        <a
+          href={joinCta.primaryHref}
+          className="mt-3 block w-full rounded-xl px-4 py-2.5 text-center text-[14px] font-semibold text-white transition-opacity hover:opacity-90"
+          style={{ background: primary }}
+        >
+          {joinCta.primaryLabel}
+        </a>
+        <p className="mt-2 text-center text-[12.5px] text-slate-600">
+          {joinCta.secondaryPrompt}{' '}
+          <a
+            href={joinCta.secondaryHref}
+            className="font-medium underline underline-offset-2"
+            style={{ color: primary }}
+          >
+            {joinCta.secondaryLabel}
+          </a>
+        </p>
+      </div>
+    )
+  }
   // Only surface options that (a) the viewer doesn't already hold
   // and (b) have at least one member-checkoutable schedule. The
   // second filter mirrors ``CompactOptionCard``'s own guard so we

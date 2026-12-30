@@ -22,4 +22,10 @@
  * that visitor has already found a Collective, and telling them to
  * join Fresh Collective would describe the wrong step.
  */
-export const PUBLIC_JOIN_LABEL = 'Join Fresh Collective'
+// Reworded 30 December 2026. "Join Fresh Collective" described the
+// act without answering the question a visitor arriving from an
+// external link actually has, which is whether it costs anything.
+// "Join for free" answers it in the button, where it cannot be
+// missed — and it is the account that is free, which is true
+// whatever any Collective on the platform charges.
+export const PUBLIC_JOIN_LABEL = 'Join for free'

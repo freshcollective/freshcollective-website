@@ -1,4 +1,5 @@
 import { notFound } from 'next/navigation'
+import { publicJoinCta } from '@/lib/publicJoinCta'
 import MarkdownBody from '@/components/ui/MarkdownBody'
 import Link from 'next/link'
 import {
@@ -6,6 +7,7 @@ import {
   getSpaceGatheringSeriesDetail,
   getSpaceGatheringSeriesAboutBlocks,
   getSpaceGatheringSeriesPaymentOptions,
+  getMe,
 } from '@/lib/serverApi'
 import { requireArea } from '@/lib/areaAccess'
 import { resolveMediaUrl } from '@/lib/api'
@@ -137,16 +139,20 @@ export default async function MemberGatheringSeriesPage({
   // routing changed to make this work.
   const purchaseSessionId = _search?.session_id ?? null
 
-  const [detail, aboutBlocks, options, space]: [
+  const [detail, aboutBlocks, options, space, me]: [
     SeriesDetail | null,
     PathwayAboutBlock[],
     PaymentOptionOut[],
     Awaited<ReturnType<typeof getSpace>>,
+    Awaited<ReturnType<typeof getMe>>,
   ] = await Promise.all([
     getSpaceGatheringSeriesDetail(slug, seriesSlug),
     getSpaceGatheringSeriesAboutBlocks(slug, seriesSlug),
     getSpaceGatheringSeriesPaymentOptions(slug, seriesSlug),
     getSpace(slug),
+    // Only to tell a signed-out visitor from a member. Fetched in the
+    // same batch so it costs a slot, not a round trip.
+    getMe(),
   ])
 
 
@@ -154,6 +160,21 @@ export default async function MemberGatheringSeriesPage({
   // doorway it sits behind.
   requireArea(space, 'gatherings')
   if (!detail) notFound()
+
+  // Signed out. Reachable whenever a creator has opened the
+  // Gatherings area publicly, and until now that visitor was shown
+  // purchase buttons that answer 401. ``isPaid`` asks about the
+  // Series, never about the account.
+  const seriesJoinCta = me
+    ? null
+    : publicJoinCta({
+      kind: 'series',
+      destination: `/spaces/${slug}/gathering-series/${seriesSlug}`,
+      isPaid: detail.has_purchasable_options === true,
+      restriction: space?.pricing_type === 'invite_only'
+        ? 'invite_only'
+        : space && space.is_public === false ? 'request_access' : null,
+    })
 
   const collectivePalette: CollectivePaletteMeta | null = space?.colour_palette ?? null
   const coverUrl = resolveMediaUrl(detail.cover_image_url ?? undefined)
@@ -341,6 +362,10 @@ export default async function MemberGatheringSeriesPage({
               options={options}
               hasPurchasable={detail.has_purchasable_options}
               palette={collectivePalette}
+              joinCta={seriesJoinCta}
+              unverifiedEmail={
+                me && !me.email_verified_at ? (me.email ?? '') : null
+              }
               discountCodesEnabled={
                 (space as { discount_codes_enabled?: boolean } | null)
                   ?.discount_codes_enabled === true

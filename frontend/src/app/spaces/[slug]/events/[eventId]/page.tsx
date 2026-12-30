@@ -1,4 +1,5 @@
 import { notFound } from 'next/navigation'
+import { publicJoinCta } from '@/lib/publicJoinCta'
 import Link from 'next/link'
 import { getSpace, getSpaceEvent, getSpaceEventAboutBlocks, getMe } from '@/lib/serverApi'
 import { composeGatheringLocation } from '@/lib/gatheringLocation'
@@ -251,6 +252,18 @@ export default async function EventDetailPage({ params, searchParams }: Props) {
 
   const isAuthenticated = !!me
   const loginHref = `/login?next=/spaces/${slug}/events/${eventId}`
+  // Signed-out visitors are offered an account first, signing in
+  // second. ``isPaid`` asks about this Gathering — a ticket price
+  // means the account is still free but the Gathering is not, and
+  // the label must not blur the two.
+  const gatheringJoinCta = publicJoinCta({
+    kind: 'gathering',
+    destination: `/spaces/${slug}/events/${eventId}`,
+    isPaid: Boolean(event?.ticket_price_cents),
+    restriction: space?.pricing_type === 'invite_only'
+      ? 'invite_only'
+      : space && space.is_public === false ? 'request_access' : null,
+  })
 
   const timezone = space?.timezone ?? 'Australia/Melbourne'
   const formatFullDate = (iso: string) => formatGatheringFullDate(iso, timezone)
@@ -816,6 +829,9 @@ export default async function EventDetailPage({ params, searchParams }: Props) {
                   <div className="mt-2">
                     <GatheringTicketPurchaseClient
                       headingProvided
+                      unverifiedEmail={
+                        me && !me.email_verified_at ? (me.email ?? '') : null
+                      }
                       spaceSlug={slug}
                       eventId={event.id}
                       eventTitle={event.title}
@@ -872,6 +888,10 @@ export default async function EventDetailPage({ params, searchParams }: Props) {
                 userHasSeriesPass={event.user_has_series_pass ?? false}
                 isAuthenticated={isAuthenticated}
                 loginHref={loginHref}
+                joinCta={gatheringJoinCta}
+                unverifiedEmail={
+                  me && !me.email_verified_at ? (me.email ?? '') : null
+                }
               />
             ) : (
               <p className="text-[15px] font-semibold text-navy-900">

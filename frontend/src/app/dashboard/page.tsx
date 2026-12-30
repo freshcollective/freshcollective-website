@@ -301,7 +301,7 @@ export default async function DashboardPage({
           account is unverified; disappears the moment the user
           confirms their email. */}
       {user && !user.email_verified_at ? (
-        <VerifyEmailBanner email={user.email} />
+        <VerifyEmailBanner email={user.email} context="dashboard" />
       ) : null}
 
       <main className="mx-auto max-w-[1440px] px-6 pt-12 pb-24 md:px-10 md:pt-14 md:pb-28">

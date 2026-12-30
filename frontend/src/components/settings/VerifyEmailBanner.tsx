@@ -1,19 +1,48 @@
 'use client'
 
 /**
- * SEC-009 — warm banner shown on /dashboard (and anywhere else the
- * host page composes it in) when the current user has not verified
- * their email address yet. Includes a resend action.
+ * SEC-009 — warm banner shown wherever an unverified account is about
+ * to meet something it cannot do yet. Includes a resend action.
  *
  * The banner is UI-only; every trust action is enforced by the
  * backend via ``get_verified_current_user``. This surface exists so
  * legitimate users have a clear, calm route to complete verification
  * — no scary red bar, no hostage-taking modal.
+ *
+ * Why it now says who the email is from
+ * -------------------------------------
+ * Somebody who followed an external link to a Collective is trying to
+ * join *that* Collective, and will look for a message from its
+ * creator. The verification email comes from Fresh Collective, so a
+ * banner that does not say so sends them hunting for the wrong
+ * sender — and then to the spam folder for a message that was never
+ * going to be there. Naming the sender is the whole difference
+ * between a five-second step and an abandoned signup.
+ *
+ * ``context`` adapts only the closing instruction. On /dashboard
+ * "return here" is meaningless because they are already somewhere
+ * general; on a Collective, Pathway, Gathering or Series page it is
+ * exactly what they need to be told. Everything above that line is
+ * identical by design — one wording wherever we ask for this.
  */
 
 import { useState } from 'react'
 
-export default function VerifyEmailBanner({ email }: { email: string }) {
+export type VerifyEmailContext = 'page' | 'dashboard'
+
+export default function VerifyEmailBanner({
+  email, context = 'dashboard', variant = 'page',
+}: {
+  email: string
+  /** ``page`` closes with "return to this page"; ``dashboard`` with
+   *  the general form. Nothing else differs. */
+  context?: VerifyEmailContext
+  /** ``page`` keeps the full-width chrome /dashboard composes it
+   *  with. ``inline`` drops it so the same notice sits inside a
+   *  narrow CTA card without inheriting page padding. The notice
+   *  itself is identical — one wording, two frames. */
+  variant?: 'page' | 'inline'
+}) {
   const [state, setState] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle')
   const [error, setError] = useState<string | null>(null)
 
@@ -45,7 +74,9 @@ export default function VerifyEmailBanner({ email }: { email: string }) {
 
   return (
     <div
-      className="mx-auto max-w-[1440px] px-6 pt-6 md:px-10"
+      className={
+        variant === 'inline' ? '' : 'mx-auto max-w-[1440px] px-6 pt-6 md:px-10'
+      }
       role="status"
       aria-live="polite"
     >
@@ -58,10 +89,21 @@ export default function VerifyEmailBanner({ email }: { email: string }) {
         }}
       >
         <p className="font-serif text-[17px] leading-snug md:text-[18px]">
-          We sent a verification link to <span className="font-medium">{email}</span>.
+          You&rsquo;re almost there!
         </p>
-        <p className="mt-1 text-[14px] leading-relaxed opacity-90 md:text-[15px]">
-          Verify your email to start joining Collectives and Gatherings.
+        <p className="mt-2 text-[14px] leading-relaxed opacity-90 md:text-[15px]">
+          Please verify your email address before continuing.
+        </p>
+        <p className="mt-2 text-[14px] leading-relaxed opacity-90 md:text-[15px]">
+          We&rsquo;ve sent you a verification email from{' '}
+          <span className="font-medium">Fresh Collective</span> to{' '}
+          <span className="font-medium">{email}</span>. If you can&rsquo;t find
+          it in your inbox, please check your spam or junk folder.
+        </p>
+        <p className="mt-2 text-[14px] leading-relaxed opacity-90 md:text-[15px]">
+          {context === 'page'
+            ? 'Once you’ve verified your email, return to this page to continue.'
+            : 'Once you’ve verified your email, refresh this page to continue.'}
         </p>
 
         {state === 'sent' ? (

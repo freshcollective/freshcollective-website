@@ -1,6 +1,10 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  ALREADY_HAVE_ACCOUNT, LOG_IN_LABEL, primaryJoinLabel,
+} from '@/lib/publicJoinCta'
+import VerifyEmailBanner from '@/components/settings/VerifyEmailBanner'
 import { useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import { apiUrl } from '@/lib/api'
@@ -77,6 +81,9 @@ interface Props {
   currency: string | null
   salesEnabled: boolean
   isAuthenticated: boolean
+  /** Signed in, email not yet verified. Purchase is behind
+   *  ``get_verified_current_user``. */
+  unverifiedEmail?: string | null
   isPast: boolean
   isCancelled: boolean
   /** From EventSummary — 'confirmed' | 'cancelled' | 'pending_payment' | null */
@@ -100,7 +107,7 @@ interface Props {
 
 export default function GatheringTicketPurchaseClient({
   spaceSlug, eventId, eventTitle, priceCents, currency,
-  salesEnabled, isAuthenticated, isPast, isCancelled,
+  salesEnabled, isAuthenticated, unverifiedEmail = null, isPast, isCancelled,
   initialMyBookingStatus, spotsRemaining, capacity,
   headingProvided = false,
   discountCodesEnabled = false,
@@ -486,24 +493,40 @@ export default function GatheringTicketPurchaseClient({
         </div>
       )}
 
+      {/* Signed in but unverified — buying is refused until the
+          address is confirmed. */}
+      {!isCancelled && !isPast && isAuthenticated && unverifiedEmail && (
+        <VerifyEmailBanner
+          email={unverifiedEmail}
+          context="page"
+          variant="inline"
+        />
+      )}
+
       {/* ── Signed-out purchase → auth ────────────────────────────────── */}
       {!blocksPurchase && !isCancelled && !isPast && !isSoldOut && salesEnabled && !isAuthenticated && (
+        /* Both actions were already here; the order was the wrong way
+           round. Logging in led, and account creation was a footnote
+           under "New to Fresh Collective?" — on a page a stranger
+           reaches from an external link. A ticket costs money, so the
+           label is the paid form: the account is free, the Gathering
+           is not, and the button must not suggest otherwise. */
         <div className="space-y-2">
           <Link
-            href={loginHref}
+            href={signupHref}
             className="block w-full rounded-xl py-2.5 text-center text-sm font-semibold text-white transition-opacity hover:opacity-90"
             style={{ background: 'linear-gradient(135deg, var(--fc-accent, #38A09E) 0%, var(--fc-accent-strong, #55B8B6) 100%)' }}
           >
-            Log in to buy your ticket
+            {primaryJoinLabel('gathering', true)}
           </Link>
           <p className="text-center text-[12px] text-black">
-            New to Fresh Collective?{' '}
+            {ALREADY_HAVE_ACCOUNT}{' '}
             <Link
-              href={signupHref}
+              href={loginHref}
               className="font-medium hover:underline"
               style={{ color: 'var(--fc-accent, #0f766e)' }}
             >
-              Join us
+              {LOG_IN_LABEL}
             </Link>
           </p>
         </div>

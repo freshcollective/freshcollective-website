@@ -1,6 +1,8 @@
 'use client'
 
 import { useState } from 'react'
+import type { PublicJoinCta } from '@/lib/publicJoinCta'
+import VerifyEmailBanner from '@/components/settings/VerifyEmailBanner'
 import Link from 'next/link'
 import { apiUrl } from '@/lib/api'
 import type { SeriesBookingResult } from '@/types/platform'
@@ -34,6 +36,15 @@ interface Props {
   userHasSeriesPass?: boolean
   isAuthenticated: boolean
   loginHref: string
+  /** Signed-out account creation, worded by ``publicJoinCta``. The
+   *  page computes it because only the page knows whether this
+   *  Gathering costs anything. Optional so an older caller still
+   *  renders the sign-in link it always did. */
+  joinCta?: PublicJoinCta | null
+  /** Signed in, email not yet verified. Booking is behind
+   *  ``get_verified_current_user``, so the button could only
+   *  refuse. */
+  unverifiedEmail?: string | null
 }
 
 export default function GatheringBookingClient({
@@ -56,6 +67,8 @@ export default function GatheringBookingClient({
   userHasSeriesPass = false,
   isAuthenticated,
   loginHref,
+  joinCta = null,
+  unverifiedEmail = null,
 }: Props) {
   const [bookedCount, setBookedCount] = useState(initialBookedCount)
   const [spotsRemaining, setSpotsRemaining] = useState(initialSpotsRemaining)
@@ -202,17 +215,46 @@ export default function GatheringBookingClient({
         </div>
       )}
 
+      {/* Signed in but unverified — reserving is refused until the
+          address is confirmed, so say that instead of offering it. */}
+      {!isPast && isAuthenticated && unverifiedEmail && (
+        <VerifyEmailBanner
+          email={unverifiedEmail}
+          context="page"
+          variant="inline"
+        />
+      )}
+
+      {/* Signed out. "Sign in to reserve" was an instruction somebody
+          arriving from an external link could not follow — this is
+          the page most likely to be read by a person without an
+          account. Account creation leads; signing in stays visible
+          rather than becoming the only way through. */}
       {!isPast && !isAuthenticated && (
-        <Link
-          href={loginHref}
-          className="block w-full rounded-xl py-2.5 text-center text-sm font-semibold transition-opacity hover:opacity-90"
-          style={{
-            background: 'var(--fc-accent, #38A09E)',
-            color: 'var(--fc-accent-contrast, #FFFFFF)',
-          }}
-        >
-          Sign in to reserve
-        </Link>
+        <div className="space-y-2">
+          <Link
+            href={joinCta ? joinCta.primaryHref : loginHref}
+            className="block w-full rounded-xl py-2.5 text-center text-sm font-semibold transition-opacity hover:opacity-90"
+            style={{
+              background: 'var(--fc-accent, #38A09E)',
+              color: 'var(--fc-accent-contrast, #FFFFFF)',
+            }}
+          >
+            {joinCta ? joinCta.primaryLabel : 'Sign in to reserve'}
+          </Link>
+          {joinCta && (
+            <p className="text-center text-[12.5px] text-black">
+              {joinCta.secondaryPrompt}{' '}
+              <Link
+                href={joinCta.secondaryHref}
+                className="font-medium underline underline-offset-2"
+                style={{ color: 'var(--fc-accent, #0f766e)' }}
+              >
+                {joinCta.secondaryLabel}
+              </Link>
+            </p>
+          )}
+        </div>
       )}
 
       {!isPast && isAuthenticated && needsPathwayAccess && (

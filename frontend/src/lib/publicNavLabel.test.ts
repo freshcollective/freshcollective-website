@@ -34,7 +34,10 @@ const NAV_SURFACES = [HEADER, MOBILE, FOOTER]
 
 describe('the label itself', () => {
   test('it is the approved wording', () => {
-    assert.equal(PUBLIC_JOIN_LABEL, 'Join Fresh Collective')
+    // Reworded 30 December 2026. The old label named the act and
+    // left the cost unanswered, which is the first question a
+    // visitor arriving from an external link has.
+    assert.equal(PUBLIC_JOIN_LABEL, 'Join for free')
   })
 })
 
