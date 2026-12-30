@@ -81,6 +81,9 @@ from app.spaces._offering_member_routes import (
     me_router as member_collection_router,
 )
 from app.creator.attendance import router as creator_attendance_router
+from app.creator.series_attendance import (
+    router as creator_series_attendance_router,
+)
 from app.creator.build_your_collective import router as build_your_collective_router
 from app.creator.community_start import router as creator_community_start_router
 from app.uploads.routes import uploads_router
@@ -404,6 +407,7 @@ app.include_router(creator_welcome_email_router)
 app.include_router(member_offerings_router)
 app.include_router(member_collection_router)
 app.include_router(creator_attendance_router)
+app.include_router(creator_series_attendance_router)
 app.include_router(build_your_collective_router)
 app.include_router(creator_community_start_router)
 app.include_router(uploads_router)

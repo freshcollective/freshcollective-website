@@ -1046,6 +1046,24 @@ export const getCreatorGatheringSeriesList = cache(async (
   return res.json()
 })
 
+/**
+ * The consolidated attendance report for one Gathering Series.
+ *
+ * Returns ``null`` for any non-ok response so the page can answer
+ * ``notFound()`` once. 403 and 404 are deliberately not told apart:
+ * the API refuses a Collective the caller does not manage, and a
+ * page that distinguished the two would leak which Series exist.
+ */
+export const getCreatorSeriesAttendance = cache(
+  async (slug: string, seriesSlug: string) => {
+    const res = await fetchWithSession(
+      `/api/creator/spaces/${slug}/gathering-series/${seriesSlug}/attendance`,
+    )
+    if (!res.ok) return null
+    return res.json()
+  },
+)
+
 export const getCreatorGatheringSeries = cache(
   async (slug: string, seriesSlug: string) => {
     const res = await fetchWithSession(

@@ -112,6 +112,32 @@ export default async function GatheringSeriesEditorPage({ params }: Props) {
         backLink={{ href: '/creator-studio/gatherings', label: '← Back to Gatherings' }}
       />
 
+      {/* The way into the consolidated report. Placed above the
+          editor rather than inside it: reviewing a term and editing
+          one are different jobs, and a creator looking for the first
+          should not have to scroll through the second. Available for
+          an ongoing Series as readily as a finished one — a term in
+          progress is exactly when a creator wants to see who has
+          stopped coming. */}
+      <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-white px-5 py-4">
+        <div>
+          <p className="text-[14px] font-medium text-navy-900">
+            Series attendance report
+          </p>
+          <p className="mt-0.5 text-[12.5px] text-black">
+            Participation across every Gathering in this Series, with a
+            per-attendee breakdown and CSV export.
+          </p>
+        </div>
+        <Link
+          href={`/creator-studio/gathering-series/${series.slug}/attendance`}
+          className="shrink-0 rounded-full px-4 py-2 text-[13px] font-semibold text-white transition-opacity hover:opacity-90"
+          style={{ background: 'linear-gradient(135deg, #38A09E 0%, #55B8B6 100%)' }}
+        >
+          View report
+        </Link>
+      </div>
+
       <SeriesEditorClient
         spaceSlug={activeSpace.slug}
         spaceTimezone={spaceTimezone}
