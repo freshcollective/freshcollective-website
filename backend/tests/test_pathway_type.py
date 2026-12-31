@@ -90,6 +90,7 @@ def _make_step(
     section: PathwaySection | None = None, section_position: int | None = None,
 ) -> PathwayStep:
     st = PathwayStep(
+        publication_status="published",
         id=f"pst_{uuid.uuid4().hex[:12]}",
         pathway_id=pathway.id,
         slug=f"step-{uuid.uuid4().hex[:8]}",

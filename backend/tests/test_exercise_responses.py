@@ -102,6 +102,7 @@ def _pathway(db, space, *, status: str = "active", access_type: str = "free") ->
 
 def _step(db, pathway, *, position: int = 0) -> PathwayStep:
     s = PathwayStep(
+        publication_status="published",
         id=_uid("st"), pathway_id=pathway.id,
         slug=f"st-{uuid.uuid4().hex[:8]}", title="A Step", position=position,
     )

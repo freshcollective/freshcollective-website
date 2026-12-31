@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import type { PathwaySection, StepSummary } from '@/types/platform'
+import { isDraft } from '@/lib/stepPublication'
 
 const CONTENT_TYPE_LABEL: Record<string, string> = {
   text:       'Read',
@@ -107,6 +108,16 @@ function StepNavItem({
             {step.title}
           </p>
           <p className="mt-0.5 text-[11px] text-black">
+            {/* A draft reaches this nav only when a caretaker is
+                previewing their own Pathway — members are not sent
+                one — so it is marked here for the same reason it is
+                marked in the list: so they can tell their own view
+                from a member's. */}
+            {isDraft(step) && (
+              <span className="font-semibold" style={{ color: '#475569' }}>
+                Draft ·{' '}
+              </span>
+            )}
             {typeLabel}
             {step.estimated_minutes ? ` · ${step.estimated_minutes} min` : ''}
           </p>

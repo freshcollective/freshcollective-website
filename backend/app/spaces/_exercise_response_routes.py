@@ -112,7 +112,9 @@ def _resolve_exercise_block(
     space = _get_space_or_404(slug, db)
     pathway = _get_pathway_or_404(space.id, pathway_slug, db)
     _check_pathway_access(current_user, pathway, space, db)
-    step = _get_step_or_404(pathway.id, step_slug, db)
+    step = _get_step_or_404(
+        pathway.id, step_slug, db, space=space, viewer=current_user,
+    )
 
     block = (
         db.query(PathwayStepBlock)

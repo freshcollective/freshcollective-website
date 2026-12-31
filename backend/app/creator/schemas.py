@@ -886,6 +886,12 @@ class StepUpdateRequest(BaseModel):
     release_at: datetime | None = None
     release_timezone: str | None = None
     release_previous_state: str | None = None
+    #: ``'draft'`` or ``'published'`` — the explicit Publish / Return
+    #: to draft action. Sent on its own by those buttons and by nothing
+    #: else: the step editor saves content without it, so editing a
+    #: published step never republishes it and editing a draft never
+    #: publishes it by accident.
+    publication_status: str | None = None
 
     @field_validator("content_type")
     @classmethod
@@ -893,6 +899,20 @@ class StepUpdateRequest(BaseModel):
         if v is not None and v not in ("text", "video", "reflection", "exercise", "audio"):
             raise ValueError("Invalid content type.")
         return v
+
+    @field_validator("publication_status")
+    @classmethod
+    def validate_publication_status(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        from app.spaces.step_visibility import (
+            StepPublicationError,
+            validate_publication_status,
+        )
+        try:
+            return validate_publication_status(v)
+        except StepPublicationError as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("release_type")
     @classmethod
@@ -931,6 +951,9 @@ class StepResponse(BaseModel):
     release_at: datetime | None = None
     release_timezone: str | None = None
     release_previous_state: str = "completed"
+    #: ``'draft'`` or ``'published'``. The builder reads it to mark the
+    #: row and to decide which action to offer.
+    publication_status: str = "draft"
 
 
 # ---------------------------------------------------------------------------

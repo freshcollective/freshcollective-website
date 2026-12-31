@@ -6,6 +6,7 @@ import { loginReturnFor } from '@/lib/loginReturn'
 import type { CollectivePaletteMeta } from '@/lib/collectivePalette'
 import PathwayAutoRevalidate from '@/components/spaces/PathwayAutoRevalidate'
 import { resolveMediaUrl } from '@/lib/api'
+import { isDraft, previewDraftNotice } from '@/lib/stepPublication'
 import StepActions from '@/components/spaces/StepActions'
 import StepDiscussion from '@/components/spaces/StepDiscussion'
 import { renderBlocks } from '@/components/spaces/BlockList'
@@ -321,6 +322,27 @@ export default async function StepPage({ params }: Props) {
 
       {/* ── Right: step content ── */}
       <div className="min-w-0 flex-1">
+
+        {/* A draft only ever reaches a caretaker previewing their own
+            Pathway — the server does not serve one to a member — so
+            this says whose view they are not seeing, rather than
+            warning anybody about unfinished work. */}
+        {isDraft(step) && (
+          <div
+            className="mb-5 rounded-[10px] px-4 py-2.5 text-[12.5px] leading-relaxed"
+            style={{
+              border: '1px solid rgba(12,24,38,0.14)',
+              background: 'rgba(12,24,38,0.03)',
+              color: 'rgba(12,24,38,0.70)',
+            }}
+            role="status"
+          >
+            {/* Always "step" here: a Knowledge Guide is redirected to
+                its single document further up, so this page only ever
+                renders a Guided Experience. */}
+            {previewDraftNotice('step')}
+          </div>
+        )}
 
         {/* FIP4B2 — compact plan-recovery notice for members who came
             in via Begin/Continue and bypassed the About page banner.

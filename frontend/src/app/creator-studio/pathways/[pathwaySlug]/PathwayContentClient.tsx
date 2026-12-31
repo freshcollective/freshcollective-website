@@ -7,11 +7,19 @@ import type { CreatorMediaAsset, CreatorPathway, CreatorSection, CreatorStep } f
 import ImagePickerField from '@/components/creator/ImagePickerField'
 import { apiUrl } from '@/lib/api'
 import {
-  STEP_DUPLICATE_LIVE_WARNING,
   stepDuplicateEndpoint,
   stepDuplicateErrorMessage,
-  stepDuplicateNeedsConfirmation,
 } from '@/lib/stepDuplication'
+import {
+  DRAFT,
+  PUBLISHED,
+  draftSummary,
+  isDraft,
+  publishConfirmation,
+  returnToDraftConfirmation,
+  statusLabel,
+  statusTone,
+} from '@/lib/stepPublication'
 import {
   isKnowledgeGuide,
   unitCountLabel,
@@ -149,7 +157,7 @@ function AddStepForm({
 // ---------------------------------------------------------------------------
 
 function StepRow({
-  step, num, sections, pathwaySlug, onSectionChange, onMoveUp, onMoveDown, isFirst, isLast, onDelete, deleting, onDuplicate, duplicating,
+  step, num, sections, pathwaySlug, onSectionChange, onMoveUp, onMoveDown, isFirst, isLast, onDelete, deleting, onDuplicate, duplicating, onPublish, onReturnToDraft, publishing,
 }: {
   step: CreatorStep
   num: number
@@ -164,7 +172,13 @@ function StepRow({
   deleting?: boolean
   onDuplicate?: () => void
   duplicating?: boolean
+  /** The explicit Publish action. */
+  onPublish?: () => void
+  /** The explicit Return to draft action. */
+  onReturnToDraft?: () => void
+  publishing?: boolean
 }) {
+  const draft = isDraft(step)
   return (
     <div className="flex flex-wrap items-center gap-3 px-4 py-3">
       {/* Up/down reorder controls */}
@@ -199,8 +213,25 @@ function StepRow({
       >
         {num}
       </span>
-      <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-navy-900">
+      <span
+        className="min-w-0 flex-1 truncate text-[14px] font-medium"
+        style={{ color: draft ? 'rgba(12,24,38,0.62)' : undefined }}
+      >
         {step.title}
+      </span>
+      {/* Publication first, content type second: "can members see
+          this" is the question a creator scans the list for, and the
+          same chip shape the Payment Options list uses for the same
+          question. */}
+      <span
+        className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+        style={
+          statusTone(step.publication_status) === 'published'
+            ? { background: 'rgba(56,160,158,0.12)', color: '#0f766e' }
+            : { background: 'rgba(12,24,38,0.06)', color: '#475569' }
+        }
+      >
+        {statusLabel(step.publication_status)}
       </span>
       <span
         className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
@@ -226,6 +257,28 @@ function StepRow({
       >
         Edit →
       </Link>
+      {draft && onPublish && (
+        <button
+          type="button"
+          onClick={onPublish}
+          disabled={publishing}
+          aria-busy={publishing}
+          className="shrink-0 text-[12px] font-semibold text-teal-700 transition-opacity hover:opacity-70 disabled:opacity-40"
+        >
+          {publishing ? 'Publishing…' : 'Publish'}
+        </button>
+      )}
+      {!draft && onReturnToDraft && (
+        <button
+          type="button"
+          onClick={onReturnToDraft}
+          disabled={publishing}
+          aria-busy={publishing}
+          className="shrink-0 text-[12px] text-black transition-colors hover:text-amber-700 disabled:opacity-40"
+        >
+          {publishing ? 'Saving…' : 'Return to draft'}
+        </button>
+      )}
       {onDuplicate && (
         <button
           type="button"
@@ -285,6 +338,7 @@ function PathwayStructure({
   const [deletingStepId, setDeletingStepId] = useState<string | null>(null)
   const [stepActionError, setStepActionError] = useState<string | null>(null)
   const [duplicatingStepId, setDuplicatingStepId] = useState<string | null>(null)
+  const [publishingStepId, setPublishingStepId] = useState<string | null>(null)
 
   function stepsForSection(sectionId: string): CreatorStep[] {
     return steps
@@ -483,16 +537,70 @@ function PathwayStructure({
       .catch(() => { /* router.refresh() covers it */ })
   }
 
+  /**
+   * Publish a draft, or return a published step to draft.
+   *
+   * One PATCH carrying only ``publication_status`` — the same control
+   * a Payment Option is published with, and deliberately a different
+   * request from the editor's save, so writing content can never
+   * publish anything.
+   *
+   * Both directions confirm first, because both change what members
+   * see. Returning to draft says what is kept as well as what is
+   * lost; the wording lives in ``lib/stepPublication`` where it is
+   * tested, rather than inline where it would not be.
+   */
+  async function handleStepPublication(
+    step: CreatorStep, next: typeof DRAFT | typeof PUBLISHED,
+  ) {
+    if (publishingStepId) return
+    const unit = unitNoun(pathway)
+    const message = next === PUBLISHED
+      ? publishConfirmation(step.title, pathway.status, unit)
+      : returnToDraftConfirmation(step.title, unit)
+    if (!confirm(message)) return
+
+    setPublishingStepId(step.id)
+    setStepActionError(null)
+    try {
+      const res = await fetch(
+        apiUrl(
+          `/api/creator/spaces/${spaceSlug}/pathways/${pathway.slug}`
+          + `/steps/${step.slug}`,
+        ),
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ publication_status: next }),
+        },
+      )
+      if (!res.ok) {
+        let detail: unknown
+        try { detail = (await res.json())?.detail } catch { /* not JSON */ }
+        console.error(`[pathway-step/publication] ${res.status}`, detail)
+        setStepActionError(
+          typeof detail === 'string' && detail.trim()
+            ? detail
+            : `Could not update this ${unit}. Please try again.`,
+        )
+        return
+      }
+      const updated: CreatorStep = await res.json()
+      setSteps(steps.map((s) => (s.id === step.id ? { ...s, ...updated } : s)))
+      startTransition(() => { router.refresh() })
+    } catch (err) {
+      console.error('[pathway-step/publication]', err)
+      setStepActionError(`Could not update this ${unit}. Please try again.`)
+    } finally {
+      setPublishingStepId(null)
+    }
+  }
+
   async function handleStepDuplicate(step: CreatorStep) {
     if (duplicatingStepId) return
-    // A step has no draft state of its own, so a copy in a published
-    // Pathway is visible to members immediately — see
-    // ``lib/stepDuplication``. One sentence before, rather than a
-    // surprise after.
-    if (stepDuplicateNeedsConfirmation(pathway.status)
-        && !confirm(STEP_DUPLICATE_LIVE_WARNING)) {
-      return
-    }
+    // Nothing to confirm: the copy arrives as a draft, so no member
+    // sees it until its author says so — see ``lib/stepPublication``.
     setDuplicatingStepId(step.id)
     setStepActionError(null)
     try {
@@ -622,6 +730,25 @@ function PathwayStructure({
       {stepActionError && (
         <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-[13px] text-red-700">
           {stepActionError}
+        </div>
+      )}
+
+      {/* How much of this is still private, in one line.
+          The per-row chips answer "which one"; a creator who has been
+          drafting for a week needs the answer to "is anything still
+          waiting" without reading the list. Absent entirely when
+          nothing is a draft. */}
+      {draftSummary(steps, unitNoun(pathway)) && (
+        <div
+          className="mb-4 rounded-lg px-4 py-2.5 text-[13px]"
+          style={{
+            border: '1px solid rgba(12,24,38,0.10)',
+            background: 'rgba(12,24,38,0.02)',
+            color: 'rgba(12,24,38,0.70)',
+          }}
+          role="status"
+        >
+          {draftSummary(steps, unitNoun(pathway))}
         </div>
       )}
 
@@ -794,6 +921,9 @@ function PathwayStructure({
                         deleting={deletingStepId === step.id}
                         onDuplicate={() => handleStepDuplicate(step)}
                         duplicating={duplicatingStepId === step.id}
+                        onPublish={() => handleStepPublication(step, PUBLISHED)}
+                        onReturnToDraft={() => handleStepPublication(step, DRAFT)}
+                        publishing={publishingStepId === step.id}
                       />
                     ))}
                   </div>
@@ -869,6 +999,9 @@ function PathwayStructure({
                     deleting={deletingStepId === step.id}
                     onDuplicate={() => handleStepDuplicate(step)}
                     duplicating={duplicatingStepId === step.id}
+                    onPublish={() => handleStepPublication(step, PUBLISHED)}
+                    onReturnToDraft={() => handleStepPublication(step, DRAFT)}
+                    publishing={publishingStepId === step.id}
                   />
                 ))}
               </div>
@@ -895,6 +1028,9 @@ function PathwayStructure({
                 deleting={deletingStepId === step.id}
                 onDuplicate={() => handleStepDuplicate(step)}
                 duplicating={duplicatingStepId === step.id}
+                onPublish={() => handleStepPublication(step, PUBLISHED)}
+                onReturnToDraft={() => handleStepPublication(step, DRAFT)}
+                publishing={publishingStepId === step.id}
                 isFirst={i === 0}
                 isLast={i === sortedFlatSteps.length - 1}
               />

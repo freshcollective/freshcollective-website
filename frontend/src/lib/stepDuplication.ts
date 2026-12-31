@@ -26,25 +26,17 @@ export function stepEditorHref(pathwaySlug: string, stepSlug: string): string {
 export const STEP_DUPLICATE_SUCCESS =
   'Step duplicated. You can now edit your new step.'
 
-/**
- * Whether to warn before duplicating.
+/* No confirmation before duplicating, and none is needed.
  *
- * A step has no draft state of its own — visibility is the Pathway's —
- * so a duplicate in a Pathway members can already open is visible to
- * them the moment it exists, carrying the original's title and
- * content. That is worth one sentence before it happens rather than a
- * surprise afterwards. A draft Pathway needs no warning.
+ * There used to be one on a published Pathway, because a step had no
+ * draft state of its own: the copy was visible to members the moment
+ * it existed, carrying the original's words under the title "(Copy)".
+ * Steps now carry their own publication status and a duplicate arrives
+ * as a draft — see ``lib/stepPublication`` — so the premise of that
+ * warning is exactly what this release removed, and the warning went
+ * with it rather than being left behind as a question that always
+ * answers no.
  */
-export function stepDuplicateNeedsConfirmation(
-  pathwayStatus: string | null | undefined,
-): boolean {
-  return pathwayStatus === 'active'
-}
-
-export const STEP_DUPLICATE_LIVE_WARNING =
-  'This Pathway is published, so the copy will be visible to members '
-  + 'straight away — with the original’s title and content until you '
-  + 'edit it.\n\nDuplicate the step now?'
 
 /**
  * A creator-facing message for a failed duplication.

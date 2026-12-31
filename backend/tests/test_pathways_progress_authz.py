@@ -66,6 +66,7 @@ def _mk_pathway(db, *, space, slug, title, status, position):
 
 def _mk_step(db, *, pathway, slug="step-a", position=0):
     s = PathwayStep(
+        publication_status="published",
         id=f"st_{uuid.uuid4().hex[:12]}",
         pathway_id=pathway.id,
         slug=slug,

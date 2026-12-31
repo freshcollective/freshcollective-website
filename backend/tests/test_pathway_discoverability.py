@@ -89,6 +89,7 @@ def make_pathway(db, space, *, access_type="free", visibility="public",
     db.add(p)
     db.flush()
     db.add(PathwayStep(
+        publication_status="published",
         id=str(uuid.uuid4()), pathway_id=p.id, slug="one", title="One",
         position=0, content_type="text", content_body=SECRET,
     ))

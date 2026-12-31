@@ -939,6 +939,19 @@ class PathwayStep(Base):
     is_required: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="true"
     )
+    # 'draft' | 'published'. Whether members are shown this step at
+    # all — asked separately from ``Pathway.status``, which says whether
+    # the journey is open, and from the release columns below, which say
+    # when an open step unlocks for a given member.
+    #
+    # Defaults to ``draft`` so a step being written is private until its
+    # author says otherwise; migration 195 backfilled every pre-existing
+    # row to ``published``, because that is what members could already
+    # see. It grants nothing: a published step inside a draft Pathway is
+    # still unreachable. See ``app/spaces/step_visibility.py``.
+    publication_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="draft", server_default="draft",
+    )
     # Display order within the Pathway (used for flat pathways and unsectioned steps)
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     # Display order within a section (null for unsectioned steps)

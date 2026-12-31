@@ -36,6 +36,7 @@ from app.services import membership_grant
 from app.services import collective_membership_access
 from app.spaces import membership_pricing
 from app.spaces import pathway_visibility
+from app.spaces import step_visibility
 from app.services.creator_eligibility import is_eligible_creator
 from app.services.streaming_upload import (
     EmptyUpload,
@@ -2732,9 +2733,18 @@ def _pathway_progress_maps(
     Return (step_count_map, completed_count_map, last_activity_map,
             pathways_with_any_progress) for the given user and pathway ids.
     """
+    # Published steps only — on both sides of the fraction.
+    #
+    # This answers "how far has this member got", and a member cannot
+    # get anywhere in a step they are not shown. Counting a creator's
+    # drafts here would report every member as behind the moment their
+    # creator started drafting next week's work, and the member's own
+    # Pathway page would disagree with the creator's reading of it.
+    _published = step_visibility.published_step_filter(False)
+
     step_count_rows = (
         db.query(PathwayStep.pathway_id, func.count(PathwayStep.id).label("cnt"))
-        .filter(PathwayStep.pathway_id.in_(pathway_ids))
+        .filter(PathwayStep.pathway_id.in_(pathway_ids), _published)
         .group_by(PathwayStep.pathway_id)
         .all()
     )
@@ -2742,7 +2752,7 @@ def _pathway_progress_maps(
 
     step_rows = (
         db.query(PathwayStep.id, PathwayStep.pathway_id)
-        .filter(PathwayStep.pathway_id.in_(pathway_ids))
+        .filter(PathwayStep.pathway_id.in_(pathway_ids), _published)
         .all()
     )
     step_to_pathway: dict[str, str] = {r.id: r.pathway_id for r in step_rows}
@@ -4819,25 +4829,52 @@ def create_step(
     db.commit()
     db.refresh(step)
 
-    # Only announce a new step on a Pathway members can actually open.
+    # Nothing is announced here, and the step is a draft, which are the
+    # same fact said twice.
     #
-    # This is the draft-notification bug: the task was queued
-    # unconditionally, so authoring a draft emailed every active member
-    # of the Collective once per section, each linking to content they
-    # could not access. Decided here, at the lifecycle source, rather
-    # than inside the sender — the notification should not be created at
-    # all. ``trigger_new_step`` re-checks too, because it runs later and
-    # the Pathway can be unpublished in between.
-    if is_member_visible(db, pathway):
-        background_tasks.add_task(trigger_new_step, step.id, current_user.id)
-    # Shared Collective activity, recorded on the same condition. Silent
-    # for a drip step: that opens at a different moment for each member,
-    # so a shared row cannot describe it. See ``activity_producers``.
-    activity_producers.record_step_published(
-        db, step, actor_user_id=current_user.id,
-    )
-    db.commit()
+    # Creating a step used to be the moment it became public: on a live
+    # Pathway it notified every active member and recorded shared
+    # activity, both pointing at a step that was usually a title and
+    # nothing else. The announcement now belongs to the moment the
+    # creator publishes it — see ``update_step`` — because that is the
+    # first moment there is something to announce. ``background_tasks``
+    # stays on the signature: the publish transition arrives through
+    # ``update_step``, and removing a parameter from a route's contract
+    # is not this change's business.
     return step
+
+
+def _archive_step_activity(db: Session, step: PathwayStep) -> None:
+    """Withdraw the shared activity row announcing this step.
+
+    Called when a published step returns to draft: members can no
+    longer open it, so a feed entry linking to it would be a dead end.
+    ``archived_at`` is the column the shared feed and its unread count
+    already filter on, so one timestamp removes the row from both.
+
+    Swallows its own failure for the same reason the producers do —
+    losing an activity row is a smaller harm than refusing a creator
+    the action they asked for.
+    """
+    from app.models.activity import Activity
+    from app.services.activity_producers import step_key
+
+    try:
+        (
+            db.query(Activity)
+            .filter(
+                Activity.dedupe_key == step_key(step.id),
+                Activity.archived_at.is_(None),
+            )
+            .update(
+                {Activity.archived_at: datetime.utcnow()},
+                synchronize_session=False,
+            )
+        )
+    except Exception:
+        logger.exception(
+            "activity: could not archive the row for step %s", step.id,
+        )
 
 
 @router.patch("/spaces/{slug}/pathways/{pathway_slug}/steps/{step_slug}", response_model=StepResponse)
@@ -4846,9 +4883,28 @@ def update_step(
     pathway_slug: str,
     step_slug: str,
     body: StepUpdateRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_verified_creator_user),
 ) -> PathwayStep:
+    """Edit a step, and — when asked explicitly — publish it or return
+    it to draft.
+
+    The publication transition lives here rather than in a route of its
+    own because that is the pattern the rest of Creator Studio already
+    uses: a Payment Option and a Payment Plan are published by PATCHing
+    ``status``, and a creator pressing Publish on a step should not
+    meet a differently-shaped API. ``exclude_unset`` is what keeps it
+    safe — the step editor never sends ``publication_status``, so
+    saving content cannot publish anything.
+
+    Publishing is the moment a step becomes news. The announcement and
+    the shared activity row that used to fire on *creation* fire here,
+    on the draft → published transition, and still only when the
+    Pathway itself is open to members: publishing the steps of a draft
+    Pathway tells nobody anything, which is what makes building a new
+    Pathway quiet.
+    """
     space = _get_managed_space(slug, current_user, db)
     pathway = _get_pathway(space, pathway_slug, db)
     step = db.query(PathwayStep).filter(
@@ -4914,8 +4970,51 @@ def update_step(
     if "release_previous_state" in update and update["release_previous_state"] is not None:
         step.release_previous_state = update["release_previous_state"]
 
+    # ── Publication ───────────────────────────────────────────────
+    #
+    # Read the before-state from the row as it stands, so "it was a
+    # draft and now it is not" is a fact about this request rather than
+    # an assumption about what the client believed.
+    was_published = step_visibility.is_published(step)
+    newly_published = False
+    returned_to_draft = False
+    if update.get("publication_status") is not None:
+        step.publication_status = update["publication_status"]
+        now_published = step.publication_status == step_visibility.PUBLISHED
+        newly_published = now_published and not was_published
+        returned_to_draft = was_published and not now_published
+
     db.commit()
     db.refresh(step)
+
+    if newly_published:
+        # Both guarded by ``is_member_visible`` exactly as they were at
+        # creation: a step published into a Pathway members cannot open
+        # announces nothing, and announces it again for free when the
+        # Pathway opens, because the Pathway's own announcement covers
+        # the whole journey.
+        if is_member_visible(db, pathway):
+            background_tasks.add_task(trigger_new_step, step.id, current_user.id)
+        # Silent for a drip step — that opens at a different moment for
+        # each member, so a shared row cannot describe it. See
+        # ``activity_producers``.
+        activity_producers.record_step_published(
+            db, step, actor_user_id=current_user.id,
+        )
+        db.commit()
+    elif returned_to_draft:
+        # The step is no longer reachable, so its activity row must not
+        # keep pointing members at it. Archiving is the mechanism the
+        # feed already filters on, and it is the honest one: the row
+        # records something that did happen, and is withdrawn rather
+        # than deleted.
+        #
+        # Republishing does not bring it back. One announcement per
+        # step, ever — the same rule the dedupe key has always enforced
+        # for a Pathway republished after a return to draft.
+        _archive_step_activity(db, step)
+        db.commit()
+
     return step
 
 

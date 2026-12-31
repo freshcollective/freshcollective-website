@@ -78,7 +78,15 @@ COPY_SUFFIX = "(Copy)"
 #: (suffixed), ``position`` and ``section_position`` (computed),
 #: ``pathway_id`` (the same Pathway — duplicating across Pathways is
 #: not this operation), ``created_at`` and ``updated_at`` (the row is
-#: new).
+#: new), and ``publication_status``.
+#:
+#: That last one is the deliberate difference between a duplicate and
+#: its source. A copy of a published step is not itself published: it
+#: arrives carrying somebody else's words and is about to be rewritten,
+#: so it starts as a draft like any other new step and its author
+#: publishes it when it says what they meant. Copying the status would
+#: put a duplicate of this week's lesson in front of members under the
+#: title "(Copy)".
 STEP_FIELDS = (
     "content_type",
     "content_body",

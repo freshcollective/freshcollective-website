@@ -65,7 +65,7 @@ from app.spaces import join_policy
 from app.spaces import joining_doors
 from app.spaces import pathway_pricing
 from app.spaces import venue_projection
-from app.spaces import area_access, pathway_visibility
+from app.spaces import area_access, pathway_visibility, step_visibility
 from app.services import membership_removal
 from app.services import membership_grant
 from app.spaces import retained_reservations
@@ -898,15 +898,62 @@ def _get_listed_pathway_or_404(
     )
 
 
-def _get_step_or_404(pathway_id: str, step_slug: str, db: Session) -> PathwayStep:
-    step = (
+def _get_step_or_404(
+    pathway_id: str,
+    step_slug: str,
+    db: Session,
+    *,
+    space: "Space",
+    viewer: "User | None",
+) -> PathwayStep:
+    """One step by slug — or 404, including when it is still a draft.
+
+    Every member-facing route that names a step by slug comes through
+    here: the step itself, its blocks, resources and comments, its
+    exercise responses, marking it complete and saving notes. That is
+    why the draft rule is enforced *here* rather than in each of them —
+    a draft step has no doors at all, not merely no link.
+
+    ``space`` and ``viewer`` are required keywords rather than optional
+    ones so a route added later has to decide. A caretaker sees drafts,
+    which is what makes Creator Studio's preview work; for everybody
+    else a draft is indistinguishable from a step that does not exist,
+    and 404 is the honest answer — 403 would confirm it is there.
+    """
+    q = (
         db.query(PathwayStep)
         .filter(PathwayStep.pathway_id == pathway_id, PathwayStep.slug == step_slug)
-        .first()
     )
+    crit = step_visibility.published_step_filter(
+        step_visibility.viewer_sees_unpublished_steps(viewer, space, db)
+    )
+    if crit is not None:
+        q = q.filter(crit)
+    step = q.first()
     if not step:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Step not found.")
     return step
+
+
+def _viewer_step_query(
+    pathway_id: str, db: Session, *, space: "Space", viewer: "User | None",
+):
+    """A step query for this viewer — drafts included only for a caretaker.
+
+    The companion to :func:`_get_step_or_404` for the surfaces that list
+    steps rather than name one: the overview, the step list, the
+    Knowledge Guide document and the per-step availability chain. Using
+    one query shape for all of them is what keeps a member's navigation,
+    their step count and their release chain describing the same set of
+    steps.
+    """
+    q = db.query(PathwayStep).filter(PathwayStep.pathway_id == pathway_id)
+    crit = step_visibility.published_step_filter(
+        step_visibility.viewer_sees_unpublished_steps(viewer, space, db)
+    )
+    if crit is not None:
+        q = q.filter(crit)
+    return q
 
 
 def _completed_step_ids(user_id: str, step_ids: list[str], db: Session) -> set[str]:
@@ -2894,12 +2941,21 @@ def list_pathways(
     pathway_ids = [p.id for p in pathways]
     step_counts: dict[str, int] = {}
     if pathway_ids:
-        step_counts = dict(
+        # Published steps only, for the same reason the card counts
+        # listed Pathways rather than all of them: a count is a promise
+        # about what the viewer will find when they open it. A
+        # caretaker's own count includes their drafts, matching what
+        # Creator Studio shows them.
+        _count_q = (
             db.query(PathwayStep.pathway_id, func.count(PathwayStep.id))
             .filter(PathwayStep.pathway_id.in_(pathway_ids))
-            .group_by(PathwayStep.pathway_id)
-            .all()
         )
+        _step_crit = step_visibility.published_step_filter(
+            step_visibility.viewer_sees_unpublished_steps(current_user, space, db)
+        )
+        if _step_crit is not None:
+            _count_q = _count_q.filter(_step_crit)
+        step_counts = dict(_count_q.group_by(PathwayStep.pathway_id).all())
 
     # Bulk-fetch unlock offer names for included_with_offer pathways.
     # Sourced from PaymentOptionGrant (the single source of truth for
@@ -3008,14 +3064,27 @@ def list_pathways_progress(
     if not pathway_ids:
         return []
 
-    step_counts: dict[str, int] = dict(
+    # Both halves of the fraction count the same set of steps. A step
+    # returned to draft leaves the denominator *and* the numerator, so a
+    # member who had completed it does not read as newly behind; their
+    # ``StepProgress`` row is untouched and counts again the moment the
+    # step is published.
+    _sees_drafts = step_visibility.viewer_sees_unpublished_steps(
+        current_user, space, db,
+    )
+    _step_crit = step_visibility.published_step_filter(_sees_drafts)
+
+    _counts_q = (
         db.query(PathwayStep.pathway_id, func.count(PathwayStep.id))
         .filter(PathwayStep.pathway_id.in_(pathway_ids))
-        .group_by(PathwayStep.pathway_id)
-        .all()
+    )
+    if _step_crit is not None:
+        _counts_q = _counts_q.filter(_step_crit)
+    step_counts: dict[str, int] = dict(
+        _counts_q.group_by(PathwayStep.pathway_id).all()
     )
 
-    completed_counts: dict[str, int] = dict(
+    _completed_q = (
         db.query(PathwayStep.pathway_id, func.count(PathwayStep.id))
         .join(StepProgress, StepProgress.step_id == PathwayStep.id)
         .filter(
@@ -3023,8 +3092,11 @@ def list_pathways_progress(
             StepProgress.user_id == current_user.id,
             StepProgress.completed_at.isnot(None),
         )
-        .group_by(PathwayStep.pathway_id)
-        .all()
+    )
+    if _step_crit is not None:
+        _completed_q = _completed_q.filter(_step_crit)
+    completed_counts: dict[str, int] = dict(
+        _completed_q.group_by(PathwayStep.pathway_id).all()
     )
 
     return [
@@ -4798,7 +4870,9 @@ def get_pathway(
             else str(p.pathway_type or "guided_experience")
         ),
         user_has_access=_compute_pathway_access(current_user, p, space, db),
-        step_count=db.query(func.count(PathwayStep.id)).filter(PathwayStep.pathway_id == p.id).scalar() or 0,
+        step_count=_viewer_step_query(
+            p.id, db, space=space, viewer=current_user,
+        ).count(),
         unlock_offer_names=unlock_offer_names,
     )
 
@@ -4814,9 +4888,13 @@ def get_pathway_overview(
     space = _get_space_visible_to(slug, db, current_user)
     pathway = _get_listed_pathway_or_404(space, pathway_slug, db, current_user)
 
+    # Drafts are absent for a member and present for a caretaker, which
+    # is what makes Creator Studio's preview show the work in progress
+    # while members see only what has been published. Everything below
+    # — the counts, the sections, the release chain — derives from this
+    # one list, so the two readings cannot disagree with each other.
     steps = (
-        db.query(PathwayStep)
-        .filter(PathwayStep.pathway_id == pathway.id)
+        _viewer_step_query(pathway.id, db, space=space, viewer=current_user)
         .order_by(PathwayStep.position)
         .all()
     )
@@ -4844,6 +4922,9 @@ def get_pathway_overview(
             availability=_availability_to_schema(
                 s, availability_by_id.get(s.id, Availability(False, None, None, None)),
             ),
+            publication_status=step_visibility.resolve_publication_status(
+                s.publication_status,
+            ),
         )
         for s in steps
     ]
@@ -4858,6 +4939,9 @@ def get_pathway_overview(
     summary_by_id = {s.id: s for s in step_summaries}
     sections = []
     for sec in db_sections:
+        # Filtered through ``summary_by_id`` below, which is built from
+        # the viewer's own step list — so a draft step cannot reappear
+        # inside a section after being left out of the flat list.
         sec_steps = (
             db.query(PathwayStep)
             .filter(PathwayStep.section_id == sec.id)
@@ -5040,8 +5124,7 @@ def list_steps(
     _check_pathway_access(current_user, pathway, space, db)
 
     steps = (
-        db.query(PathwayStep)
-        .filter(PathwayStep.pathway_id == pathway.id)
+        _viewer_step_query(pathway.id, db, space=space, viewer=current_user)
         .order_by(PathwayStep.position)
         .all()
     )
@@ -5065,6 +5148,9 @@ def list_steps(
             availability=_availability_to_schema(
                 s, availability_by_id.get(s.id, Availability(False, None, None, None)),
             ),
+            publication_status=step_visibility.resolve_publication_status(
+                s.publication_status,
+            ),
         )
         for s in steps
     ]
@@ -5081,14 +5167,19 @@ def get_step(
     space = _get_space_visible_to(slug, db, current_user)
     pathway = _get_pathway_or_404(space.id, pathway_slug, db)
     _check_pathway_access(current_user, pathway, space, db)
-    step = _get_step_or_404(pathway.id, step_slug, db)
+    step = _get_step_or_404(
+        pathway.id, step_slug, db, space=space, viewer=current_user,
+    )
 
     # Compute availability for this member. If the step is locked, hide
     # the body but return the availability info as structured JSON so the
     # frontend can render a calm "Waiting" panel rather than a 404.
+    # The same list the overview builds, for the same viewer: an
+    # ``after_previous`` step's prerequisite is the step before it *in
+    # this list*, so a draft sitting between two published steps must
+    # not become a prerequisite members cannot satisfy.
     all_steps = (
-        db.query(PathwayStep)
-        .filter(PathwayStep.pathway_id == pathway.id)
+        _viewer_step_query(pathway.id, db, space=space, viewer=current_user)
         .order_by(PathwayStep.position)
         .all()
     )
@@ -5143,6 +5234,9 @@ def get_step(
         section_banner_image_url=section_banner_image_url,
         section_title=section_title,
         availability=availability_schema,
+        publication_status=step_visibility.resolve_publication_status(
+            step.publication_status,
+        ),
     )
 
 
@@ -5179,7 +5273,9 @@ def complete_step(
     pathway = _get_pathway_or_404(space.id, pathway_slug, db)
     _reject_if_knowledge_guide(pathway)
     _check_pathway_access(current_user, pathway, space, db)
-    step = _get_step_or_404(pathway.id, step_slug, db)
+    step = _get_step_or_404(
+        pathway.id, step_slug, db, space=space, viewer=current_user,
+    )
 
     _ensure_enrollment(current_user.id, pathway.id, db)
 
@@ -5188,8 +5284,7 @@ def complete_step(
     # though the frontend hides the button, so a scripted request can't
     # sneak past the gate.
     all_steps = (
-        db.query(PathwayStep)
-        .filter(PathwayStep.pathway_id == pathway.id)
+        _viewer_step_query(pathway.id, db, space=space, viewer=current_user)
         .order_by(PathwayStep.position)
         .all()
     )
@@ -5240,7 +5335,9 @@ def save_notes(
     space = _get_space_or_404(slug, db)
     pathway = _get_pathway_or_404(space.id, pathway_slug, db)
     _check_pathway_access(current_user, pathway, space, db)
-    step = _get_step_or_404(pathway.id, step_slug, db)
+    step = _get_step_or_404(
+        pathway.id, step_slug, db, space=space, viewer=current_user,
+    )
 
     progress = (
         db.query(StepProgress)
@@ -5281,7 +5378,9 @@ def list_step_resources(
     space = _get_space_visible_to(slug, db, current_user)
     pathway = _get_pathway_or_404(space.id, pathway_slug, db)
     _check_pathway_access(current_user, pathway, space, db)
-    step = _get_step_or_404(pathway.id, step_slug, db)
+    step = _get_step_or_404(
+        pathway.id, step_slug, db, space=space, viewer=current_user,
+    )
     return (
         db.query(StepResource)
         .filter(StepResource.step_id == step.id)
@@ -5343,7 +5442,9 @@ def list_step_blocks(
     space = _get_space_visible_to(slug, db, current_user)
     pathway = _get_pathway_or_404(space.id, pathway_slug, db)
     _check_pathway_access(current_user, pathway, space, db)
-    step = _get_step_or_404(pathway.id, step_slug, db)
+    step = _get_step_or_404(
+        pathway.id, step_slug, db, space=space, viewer=current_user,
+    )
     return (
         db.query(PathwayStepBlock)
         .options(
@@ -5394,8 +5495,7 @@ def get_knowledge_guide(
     # block. Both bounded by pathway_id so the payload can't be
     # inflated by another Collective's data.
     steps = (
-        db.query(PathwayStep)
-        .filter(PathwayStep.pathway_id == pathway.id)
+        _viewer_step_query(pathway.id, db, space=space, viewer=current_user)
         .order_by(
             PathwayStep.section_id.nulls_first(),
             PathwayStep.section_position.nulls_last(),
@@ -5429,6 +5529,9 @@ def get_knowledge_guide(
                 StepBlockResponse.model_validate(b).model_dump(mode="json")
                 for b in blocks_by_step.get(step.id, [])
             ],
+            publication_status=step_visibility.resolve_publication_status(
+                step.publication_status,
+            ),
         )
 
     # Section-less steps land in `orphan_steps` so a KG author who has
@@ -5500,7 +5603,9 @@ def list_step_comments(
     space = _get_space_visible_to(slug, db, current_user)
     pathway = _get_pathway_or_404(space.id, pathway_slug, db)
     _check_pathway_access(current_user, pathway, space, db)
-    step = _get_step_or_404(pathway.id, step_slug, db)
+    step = _get_step_or_404(
+        pathway.id, step_slug, db, space=space, viewer=current_user,
+    )
 
     comments = (
         db.query(StepComment)
@@ -5547,7 +5652,9 @@ def create_step_comment(
     space = _get_space_or_404(slug, db)
     pathway = _get_pathway_or_404(space.id, pathway_slug, db)
     _check_pathway_access(current_user, pathway, space, db)
-    step = _get_step_or_404(pathway.id, step_slug, db)
+    step = _get_step_or_404(
+        pathway.id, step_slug, db, space=space, viewer=current_user,
+    )
 
     comment = StepComment(
         id=str(uuid.uuid4()),

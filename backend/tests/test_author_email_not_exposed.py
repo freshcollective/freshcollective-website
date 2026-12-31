@@ -196,6 +196,7 @@ class TestPathwayStepDiscussion:
         db.add(pathway)
         db.flush()
         step = PathwayStep(
+            publication_status="published",
             id=_uid("st"), pathway_id=pathway.id, slug="welcome",
             title="Welcome", content_type="text", position=0,
         )

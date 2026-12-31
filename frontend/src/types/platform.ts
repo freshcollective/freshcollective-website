@@ -161,6 +161,9 @@ export interface StepAvailability {
   release_previous_state: 'completed' | 'started'
 }
 
+/** Whether members are shown a Pathway Step at all. */
+export type StepPublicationStatus = 'draft' | 'published'
+
 export interface StepSummary {
   id: string
   slug: string
@@ -172,6 +175,13 @@ export interface StepSummary {
   is_completed: boolean
   banner_image_url?: string | null
   availability?: StepAvailability
+  /**
+   * ``'draft'`` or ``'published'``. A member is only ever sent
+   * published steps — the server filters the rest out — so a draft
+   * reaching the client means a caretaker is previewing their own
+   * Pathway, and the step is marked as one members cannot yet see.
+   */
+  publication_status?: StepPublicationStatus
 }
 
 export interface StepDetail extends StepSummary {
@@ -1122,6 +1132,8 @@ export interface CreatorStep {
   release_at?: string | null
   release_timezone?: string | null
   release_previous_state?: 'completed' | 'started'
+  /** ``'draft'`` or ``'published'`` — see ``lib/stepPublication``. */
+  publication_status?: StepPublicationStatus
 }
 
 export interface CreatorEvent {

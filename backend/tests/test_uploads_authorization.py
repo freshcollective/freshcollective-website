@@ -442,6 +442,11 @@ def _make_step(db, space, pathway_status="active", access_type="free"):
     step = PathwayStep(
         id=_uid("pst"), pathway_id=pw.id,
         slug=_uid("st"), title="S", position=0, content_type="text",
+        # These tests are about who may read a *published* step's
+        # attachments. A draft step's files are refused to members
+        # whatever the Pathway says, which is asserted in
+        # ``test_pathway_step_publication``.
+        publication_status="published",
     )
     db.add(step)
     db.flush()

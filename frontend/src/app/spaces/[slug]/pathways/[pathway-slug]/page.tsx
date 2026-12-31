@@ -11,6 +11,7 @@ import {
   isFlatKnowledgeGuide,
 } from '@/components/spaces/knowledgeGuideChapters'
 import { getPathwayCoverStyle } from '@/lib/coverArt'
+import { isDraft } from '@/lib/stepPublication'
 import { resolveMediaUrl } from '@/lib/api'
 import type { CollectivePaletteMeta } from '@/lib/collectivePalette'
 import type {
@@ -73,6 +74,18 @@ function StepRow({
           {step.title}
         </p>
         <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-black">
+          {/* Only a caretaker previewing their own Pathway ever
+              receives a draft step — the server does not send them to
+              members — so this marks what the creator is looking at
+              rather than warning a member about anything. */}
+          {isDraft(step) && (
+            <span
+              className="rounded-full px-2 py-0.5 font-semibold"
+              style={{ background: 'rgba(12,24,38,0.06)', color: '#475569' }}
+            >
+              Draft
+            </span>
+          )}
           <span>{CONTENT_TYPE_LABEL[step.content_type] ?? step.content_type}</span>
           {step.estimated_minutes && <span>{step.estimated_minutes} min</span>}
           {locked && lockMessage && (

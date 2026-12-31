@@ -266,6 +266,14 @@ class StepSummary(BaseModel):
     is_completed: bool
     banner_image_url: str | None = None
     availability: StepAvailability = StepAvailability()
+    #: ``'draft'`` or ``'published'``. A member only ever receives
+    #: published steps — the drafts are filtered out of the query — so
+    #: this is here for the one viewer who does see them: a caretaker
+    #: previewing their own Pathway, whose step list marks which of
+    #: them members cannot yet see. Defaults to ``'published'`` so an
+    #: older client reading this payload is not told everything is a
+    #: draft.
+    publication_status: str = "published"
 
 
 class StepDetail(BaseModel):
@@ -290,6 +298,8 @@ class StepDetail(BaseModel):
     section_banner_image_url: str | None = None
     section_title: str | None = None
     availability: StepAvailability = StepAvailability()
+    #: See ``StepSummary.publication_status`` — same field, same reason.
+    publication_status: str = "published"
 
 
 class SectionWithSteps(BaseModel):
@@ -505,6 +515,10 @@ class GuideStep(BaseModel):
     slug: str
     title: str
     blocks: list[dict]
+    #: See ``StepSummary.publication_status``. A reader only receives
+    #: published sections; a caretaker previewing the guide receives
+    #: their drafts too, and this is how the page marks them.
+    publication_status: str = "published"
 
 
 class GuideSection(BaseModel):

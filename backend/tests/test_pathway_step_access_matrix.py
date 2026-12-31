@@ -109,6 +109,7 @@ def make_pathway(db, space, *, access_type, title="A Pathway", status="active"):
 
 def make_step(db, pathway, *, title, slug, position=0):
     s = PathwayStep(
+        publication_status="published",
         id=str(uuid.uuid4()),
         pathway_id=pathway.id,
         slug=slug,

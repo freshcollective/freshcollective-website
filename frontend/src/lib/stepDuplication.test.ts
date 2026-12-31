@@ -4,11 +4,9 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 
 import {
-  STEP_DUPLICATE_LIVE_WARNING,
   STEP_DUPLICATE_SUCCESS,
   stepDuplicateEndpoint,
   stepDuplicateErrorMessage,
-  stepDuplicateNeedsConfirmation,
   stepEditorHref,
 } from './stepDuplication.ts'
 
@@ -33,27 +31,6 @@ describe('the endpoint and the destination', () => {
       stepEditorHref('know-yourself', 'patterns-copy'),
       '/creator-studio/pathways/know-yourself/steps/patterns-copy',
     )
-  })
-})
-
-describe('the published-Pathway warning', () => {
-  it('warns on an active Pathway', () => {
-    // A step has no draft state of its own — visibility is the
-    // Pathway's — so the copy is visible to members the moment it
-    // exists, carrying the original's words.
-    assert.equal(stepDuplicateNeedsConfirmation('active'), true)
-  })
-
-  it('does not warn on a draft or coming-soon Pathway', () => {
-    for (const status of ['draft', 'coming_soon', 'archived', null, undefined]) {
-      assert.equal(stepDuplicateNeedsConfirmation(status), false, String(status))
-    }
-  })
-
-  it('says what will happen and asks', () => {
-    assert.ok(/published/i.test(STEP_DUPLICATE_LIVE_WARNING))
-    assert.ok(/visible to members/i.test(STEP_DUPLICATE_LIVE_WARNING))
-    assert.ok(/\?$/.test(STEP_DUPLICATE_LIVE_WARNING.trim()))
   })
 })
 
@@ -157,12 +134,12 @@ describe('the control in the Pathway editor', () => {
     assert.ok(/duplicating=\{duplicatingStepId === step\.id\}/.test(source))
   })
 
-  it('confirms first on a published Pathway', () => {
-    assert.ok(
-      /stepDuplicateNeedsConfirmation\(pathway\.status\)[\s\S]{0,80}confirm\(STEP_DUPLICATE_LIVE_WARNING\)/
-        .test(editor()),
-      'the published-Pathway confirmation is gone',
-    )
+  it('asks nothing first, because a duplicate is a draft', () => {
+    // The confirmation and its warning were removed with the reason
+    // for them: the copy is no longer visible to members on creation.
+    const source = editor()
+    assert.ok(!/STEP_DUPLICATE_LIVE_WARNING/.test(source))
+    assert.ok(!/stepDuplicateNeedsConfirmation/.test(source))
   })
 
   it('refetches the step list rather than patching it', () => {

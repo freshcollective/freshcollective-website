@@ -527,6 +527,7 @@ class TestPathwayAccess:
 
         pw = _pathway(db, space)
         step = PathwayStep(
+            publication_status="published",
             id=_uid("st"), pathway_id=pw.id, slug="s1", title="Step one",
             position=0, content_type="text",
         )
@@ -1151,6 +1152,7 @@ class TestPurchasedPathwayContentAfterLeaving:
 
         pw = _pathway(db, space, access_type="one_time")
         db.add(PathwayStep(
+            publication_status="published",
             id=_uid("st"), pathway_id=pw.id, slug="s1", title="Step one",
             position=0, content_type="text",
         ))

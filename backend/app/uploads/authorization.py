@@ -385,6 +385,25 @@ def _authorise_step_resource(user: User, file_path: str, db: Session) -> None:
     from app.spaces.routes import _check_pathway_access
     _check_pathway_access(user, pathway, space, db)
 
+    # And the step's own publication, which the Pathway's access cannot
+    # answer. A draft step inside an open Pathway passes every check
+    # above — the Pathway is open — so without this a file attached to
+    # unfinished work is readable by anyone holding its path. Reaching
+    # it means guessing a step id that appears in no member-facing
+    # payload, which is why this is a door rather than a leak; it is
+    # still a door, and the brief asks for them to be shut server-side.
+    #
+    # Caretakers pass, exactly as they do everywhere else, so a creator
+    # previewing their own draft still sees its attachments.
+    from app.spaces import step_visibility
+
+    if not step_visibility.is_published(step) and not (
+        step_visibility.viewer_sees_unpublished_steps(user, space, db)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=_NOT_FOUND_DETAIL,
+        )
+
 
 def _authorise_media(user: User, file_path: str, db: Session) -> None:
     """media/… namespace — five sub-cases:

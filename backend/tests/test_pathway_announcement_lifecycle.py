@@ -458,11 +458,17 @@ class _StubNotif:
 
 
 class TestLaterStepsOnALivePathway:
-    def test_a_step_added_to_a_published_pathway_still_notifies(
+    def test_adding_a_step_announces_nothing_until_it_is_published(
         self, db, world_builders, make_pathway,
     ):
-        """Deliberately kept. This was an intentional feature and the
-        fix narrows when it fires rather than removing it."""
+        """The announcement moved, and did not go away.
+
+        It used to fire on creation, which is how a creator drafting
+        next week's work told the whole Collective about a title with
+        no body under it. A new step now arrives as a draft, so
+        creation is silent; publishing it is what announces it, and
+        the test below is the other half of this one.
+        """
         from app.creator.routes import create_step
         from app.creator.schemas import StepCreateRequest
 
@@ -471,13 +477,108 @@ class TestLaterStepsOnALivePathway:
         db.commit()
         recorder = Recorder()
 
-        create_step(
+        step = create_step(
             slug=space.slug, pathway_slug=pathway.slug,
             body=StepCreateRequest(title="A genuinely new step"),
             background_tasks=recorder, db=db, current_user=creator,
         )
 
+        assert step.publication_status == "draft"
+        assert recorder.names() == []
+
+    def test_publishing_a_step_on_a_published_pathway_still_notifies(
+        self, db, world_builders, make_pathway,
+    ):
+        """Deliberately kept. This was an intentional feature and the
+        change moves when it fires rather than removing it."""
+        from app.creator.routes import create_step, update_step
+        from app.creator.schemas import StepCreateRequest, StepUpdateRequest
+
+        creator, space, _m = world_builders
+        pathway = make_pathway(space, status=PathwayStatus.active)
+        db.commit()
+
+        step = create_step(
+            slug=space.slug, pathway_slug=pathway.slug,
+            body=StepCreateRequest(title="A genuinely new step"),
+            background_tasks=Recorder(), db=db, current_user=creator,
+        )
+        recorder = Recorder()
+
+        update_step(
+            slug=space.slug, pathway_slug=pathway.slug, step_slug=step.slug,
+            body=StepUpdateRequest(publication_status="published"),
+            background_tasks=recorder, db=db, current_user=creator,
+        )
+
         assert recorder.names() == ["trigger_new_step"]
+
+    def test_publishing_a_step_twice_announces_once(
+        self, db, world_builders, make_pathway,
+    ):
+        """Editing a published step is not publishing it again.
+
+        The transition is read from the stored row, so a second
+        ``publication_status='published'`` — a double click, a retried
+        request — finds nothing to announce.
+        """
+        from app.creator.routes import create_step, update_step
+        from app.creator.schemas import StepCreateRequest, StepUpdateRequest
+
+        creator, space, _m = world_builders
+        pathway = make_pathway(space, status=PathwayStatus.active)
+        db.commit()
+
+        step = create_step(
+            slug=space.slug, pathway_slug=pathway.slug,
+            body=StepCreateRequest(title="Published twice"),
+            background_tasks=Recorder(), db=db, current_user=creator,
+        )
+        update_step(
+            slug=space.slug, pathway_slug=pathway.slug, step_slug=step.slug,
+            body=StepUpdateRequest(publication_status="published"),
+            background_tasks=Recorder(), db=db, current_user=creator,
+        )
+        recorder = Recorder()
+
+        update_step(
+            slug=space.slug, pathway_slug=pathway.slug, step_slug=step.slug,
+            body=StepUpdateRequest(publication_status="published"),
+            background_tasks=recorder, db=db, current_user=creator,
+        )
+
+        assert recorder.names() == []
+
+    def test_publishing_a_step_on_a_draft_pathway_announces_nothing(
+        self, db, world_builders, make_pathway,
+    ):
+        """Building a new Pathway is quiet, however many steps it has.
+
+        The creator publishes each step as they finish it; nobody can
+        reach any of them until the Pathway itself opens, and the
+        Pathway's own announcement is what tells the Collective then.
+        """
+        from app.creator.routes import create_step, update_step
+        from app.creator.schemas import StepCreateRequest, StepUpdateRequest
+
+        creator, space, _m = world_builders
+        pathway = make_pathway(space, status=PathwayStatus.draft)
+        db.commit()
+
+        step = create_step(
+            slug=space.slug, pathway_slug=pathway.slug,
+            body=StepCreateRequest(title="Week one"),
+            background_tasks=Recorder(), db=db, current_user=creator,
+        )
+        recorder = Recorder()
+
+        update_step(
+            slug=space.slug, pathway_slug=pathway.slug, step_slug=step.slug,
+            body=StepUpdateRequest(publication_status="published"),
+            background_tasks=recorder, db=db, current_user=creator,
+        )
+
+        assert recorder.names() == []
 
     def test_a_knowledge_guide_says_section_not_step(
         self, db, world_builders, make_pathway, make_step, monkeypatch,
