@@ -50,6 +50,10 @@ def scenario(db, make_space, make_user):
         id=_uid("st"), pathway_id=pathway.id,
         slug="december-advent-calendars",
         title="December – Advent Calendars", position=0,
+        # The diagnostic is read about live content, so its fixture is
+        # a published step. A draft one is refused to members by
+        # design, and the report says so in its own words.
+        publication_status="published",
     )
     db.add(step)
     db.flush()
@@ -217,6 +221,7 @@ class TestItLooksInsideColumns:
         step = PathwayStep(
             id=_uid("st"), pathway_id=pathway.id, slug="december",
             title="December", position=0,
+            publication_status="published",
         )
         db.add(step)
         db.flush()

@@ -13,6 +13,10 @@ import {
 import {
   DRAFT,
   PUBLISHED,
+  bulkPublishAvailable,
+  bulkPublishConfirmation,
+  bulkPublishLabel,
+  bulkPublishResult,
   draftSummary,
   isDraft,
   publishConfirmation,
@@ -339,6 +343,8 @@ function PathwayStructure({
   const [stepActionError, setStepActionError] = useState<string | null>(null)
   const [duplicatingStepId, setDuplicatingStepId] = useState<string | null>(null)
   const [publishingStepId, setPublishingStepId] = useState<string | null>(null)
+  const [publishingAll, setPublishingAll] = useState(false)
+  const [publishAllNotice, setPublishAllNotice] = useState<string | null>(null)
 
   function stepsForSection(sectionId: string): CreatorStep[] {
     return steps
@@ -597,6 +603,64 @@ function PathwayStructure({
     }
   }
 
+  /**
+   * Publish every draft step at once — only while the Pathway is shut.
+   *
+   * For the creator who has just written a twenty-week term and would
+   * otherwise press Publish twenty times. The server refuses this with
+   * 409 once the Pathway is open to members, because N steps into a
+   * live Pathway is N announcements; the button is not rendered there,
+   * and the refusal is the backstop rather than the mechanism.
+   *
+   * The count comes back from the server rather than from local state:
+   * if a draft was published in another tab first, the creator is told
+   * what actually happened.
+   */
+  async function handlePublishAllDrafts() {
+    if (publishingAll) return
+    const unit = unitNoun(pathway)
+    if (!confirm(bulkPublishConfirmation(steps, unit))) return
+
+    setPublishingAll(true)
+    setStepActionError(null)
+    setPublishAllNotice(null)
+    try {
+      const res = await fetch(
+        apiUrl(
+          `/api/creator/spaces/${spaceSlug}/pathways/${pathway.slug}`
+          + `/steps/publish-all`,
+        ),
+        { method: 'POST', credentials: 'include' },
+      )
+      if (!res.ok) {
+        let detail: unknown
+        try { detail = (await res.json())?.detail } catch { /* not JSON */ }
+        console.error(`[pathway-step/publish-all] ${res.status}`, detail)
+        setStepActionError(
+          typeof detail === 'string' && detail.trim()
+            ? detail
+            : `Could not publish the draft ${unit}s. Please try again.`,
+        )
+        return
+      }
+      const body: { published_count: number } = await res.json()
+      setPublishAllNotice(bulkPublishResult(body.published_count, unit))
+      // Refetched rather than patched: the server decided which rows
+      // changed, and local state only believed it knew.
+      const fresh = await fetch(
+        apiUrl(`/api/creator/spaces/${spaceSlug}/pathways/${pathway.slug}/steps`),
+        { credentials: 'include' },
+      )
+      if (fresh.ok) setSteps(await fresh.json())
+      startTransition(() => { router.refresh() })
+    } catch (err) {
+      console.error('[pathway-step/publish-all]', err)
+      setStepActionError(`Could not publish the draft ${unit}s. Please try again.`)
+    } finally {
+      setPublishingAll(false)
+    }
+  }
+
   async function handleStepDuplicate(step: CreatorStep) {
     if (duplicatingStepId) return
     // Nothing to confirm: the copy arrives as a draft, so no member
@@ -740,7 +804,7 @@ function PathwayStructure({
           nothing is a draft. */}
       {draftSummary(steps, unitNoun(pathway)) && (
         <div
-          className="mb-4 rounded-lg px-4 py-2.5 text-[13px]"
+          className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5 text-[13px]"
           style={{
             border: '1px solid rgba(12,24,38,0.10)',
             background: 'rgba(12,24,38,0.02)',
@@ -748,7 +812,42 @@ function PathwayStructure({
           }}
           role="status"
         >
-          {draftSummary(steps, unitNoun(pathway))}
+          <span>{draftSummary(steps, unitNoun(pathway))}</span>
+          {/* Offered only while the Pathway is shut — see
+              ``bulkPublishAvailable``. Publishing several steps into a
+              live Pathway would announce each of them, so there the
+              creator publishes them one at a time, deliberately. */}
+          {bulkPublishAvailable(pathway.status, steps) && (
+            <button
+              type="button"
+              onClick={handlePublishAllDrafts}
+              disabled={publishingAll}
+              aria-busy={publishingAll}
+              className="shrink-0 rounded-full px-3.5 py-1.5 text-[12.5px] font-semibold transition-opacity hover:opacity-80 disabled:opacity-40"
+              style={{
+                background: 'rgba(56,160,158,0.12)',
+                color: '#0f766e',
+                border: '1px solid rgba(56,160,158,0.28)',
+              }}
+            >
+              {publishingAll
+                ? 'Publishing…'
+                : bulkPublishLabel(steps, unitNoun(pathway))}
+            </button>
+          )}
+        </div>
+      )}
+
+      {publishAllNotice && (
+        <div
+          className="mb-4 rounded-lg px-4 py-2.5 text-[13px] font-medium"
+          style={{
+            background: 'rgba(56,160,158,0.08)',
+            color: '#0f766e',
+          }}
+          role="status"
+        >
+          {publishAllNotice}
         </div>
       )}
 

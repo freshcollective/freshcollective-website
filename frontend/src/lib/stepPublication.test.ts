@@ -4,6 +4,10 @@ import assert from 'node:assert/strict'
 import {
   DRAFT,
   PUBLISHED,
+  bulkPublishAvailable,
+  bulkPublishConfirmation,
+  bulkPublishLabel,
+  bulkPublishResult,
   draftSummary,
   isDraft,
   previewDraftNotice,
@@ -169,5 +173,69 @@ describe('the preview marker', () => {
     assert.match(previewDraftNotice(), /not visible to members yet/)
     assert.match(previewDraftNotice(), /look after this Collective/)
     assert.match(previewDraftNotice('section'), /this section/)
+  })
+})
+
+describe('publishing every draft at once', () => {
+  const draft = { publication_status: 'draft' }
+  const live = { publication_status: 'published' }
+
+  test('it is offered while the Pathway is not open', () => {
+    assert.equal(bulkPublishAvailable('draft', [draft, live]), true)
+    assert.equal(bulkPublishAvailable('coming_soon', [draft]), true)
+    assert.equal(bulkPublishAvailable('archived', [draft]), true)
+  })
+
+  test('and never once it is open', () => {
+    // N steps into a live Pathway is N announcements. The server
+    // refuses it with 409; this is why the button is not there.
+    assert.equal(bulkPublishAvailable('active', [draft, draft]), false)
+  })
+
+  test('nor when there is nothing to publish', () => {
+    assert.equal(bulkPublishAvailable('draft', [live, live]), false)
+    assert.equal(bulkPublishAvailable('draft', []), false)
+  })
+
+  test('the button counts what it will do', () => {
+    assert.equal(
+      bulkPublishLabel([draft, live, draft, draft]),
+      'Publish all 3 draft steps',
+    )
+    assert.equal(bulkPublishLabel([draft]), 'Publish all 1 draft step')
+    assert.equal(
+      bulkPublishLabel([draft, draft], 'section'),
+      'Publish all 2 draft sections',
+    )
+  })
+
+  test('the confirmation leads with the count', () => {
+    const text = bulkPublishConfirmation([draft, draft, live])
+    assert.match(text, /^Publish all 2 draft steps\?/)
+  })
+
+  test('it promises the order and the content are untouched', () => {
+    const text = bulkPublishConfirmation([draft, draft])
+    assert.match(text, /in the order they are in now/)
+    assert.match(text, /content unchanged/)
+  })
+
+  test('and that the Pathway stays shut', () => {
+    // The reassurance that matters most: this is not the Publish
+    // button for the Pathway, and nobody is told anything.
+    const text = bulkPublishConfirmation([draft])
+    assert.match(text, /does not open the Pathway/)
+    assert.match(text, /nobody is notified/)
+  })
+
+  test('the result reports what the server actually published', () => {
+    assert.match(bulkPublishResult(12), /^12 steps published/)
+    assert.match(bulkPublishResult(1), /^1 step published/)
+    assert.match(bulkPublishResult(3), /still not open to members/)
+  })
+
+  test('and says plainly when there was nothing to do', () => {
+    // Somebody published the last draft in another tab.
+    assert.match(bulkPublishResult(0), /no draft steps left/)
   })
 })

@@ -49,6 +49,8 @@ Design:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -495,19 +497,62 @@ def _authorise_media(user: User, file_path: str, db: Session) -> None:
     # Asked after the cover check because a key can be both, and a
     # cover genuinely renders on public surfaces where the content
     # does not.
-    pathways = _pathways_using_media_in_content(space, file_path, db)
-    if pathways:
-        _require_access_to_any_pathway(user, pathways, space, db)
+    #
+    # A caretaker sees draft steps' references too, so previewing an
+    # unpublished step shows its pictures; for everybody else a draft
+    # step publishes nothing.
+    from app.spaces import step_visibility
+
+    use = _pathways_using_media_in_content(
+        space, file_path, db,
+        include_draft_steps=step_visibility.viewer_sees_unpublished_steps(
+            user, space, db,
+        ),
+    )
+    if use.pathways:
+        _require_access_to_any_pathway(user, use.pathways, space, db)
         return
+
+    # Referenced, but only by work its author has not published.
+    #
+    # This is deliberately *stricter* than the member-only fallback
+    # below, and the distinction is the point: an unreferenced library
+    # image is in nobody's content, while this one is in content whose
+    # author has decided it is not ready. The step itself answers 404
+    # to a member; its pictures must not answer 200. Shared keys are
+    # unaffected — one published step, section banner or cover
+    # anywhere puts the key in ``use.pathways`` above and this branch
+    # is never reached.
+    if use.draft_only:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=_NOT_FOUND_DETAIL,
+        )
 
     # Nothing published it. An unreferenced Asset Library image is
     # work in progress, and stays member-only.
     _require_member_or_manager(user, space, db)
 
 
+@dataclass(frozen=True)
+class _PathwayMediaUse:
+    """Which Pathways publish this image to this viewer, and whether
+    anything *unpublished* refers to it.
+
+    Two answers rather than one because they lead to opposite
+    refusals. ``pathways`` is the set whose access rules may grant the
+    image. ``draft_only`` says every reference there is came from a
+    draft step — nobody has published this image yet, so it is not the
+    Pathway's to grant and not an unreferenced library asset either.
+    """
+
+    pathways: list[Pathway]
+    draft_only: bool
+
+
 def _pathways_using_media_in_content(
-    space: Space, file_path: str, db: Session,
-) -> list[Pathway]:
+    space: Space, file_path: str, db: Session, *,
+    include_draft_steps: bool,
+) -> _PathwayMediaUse:
     """Pathways whose *step content* renders this media key.
 
     Four references count, and they are the four places a creator can
@@ -533,10 +578,25 @@ def _pathways_using_media_in_content(
     Scoped to this Collective, like every other lookup here. The key
     belongs to the Collective in its path, and a reference from
     somebody else's Pathway must not decide who may read it.
+
+    **A draft step does not publish an image.** Three of the four
+    references are to a step, and a step now says whether members may
+    see it. A reference from a draft one is collected separately
+    rather than dropped, because "no reference at all" and "only an
+    unpublished reference" are different situations with different
+    answers — see ``_authorise_media``. ``include_draft_steps`` folds
+    them back in for a caretaker, so a creator previewing their own
+    draft still sees its pictures.
+
+    A **section** banner carries no such question: sections have no
+    publication status, and a section banner renders on the Pathway
+    overview that members already read. It stays a published
+    reference.
     """
     from app.models.platform import (
         CreatorMediaAsset, PathwaySection, PathwayStepBlock,
     )
+    from app.spaces import step_visibility
 
     full_url = f"/api/uploads/{file_path}"
 
@@ -566,23 +626,36 @@ def _pathways_using_media_in_content(
     ]
 
     pathway_ids: set[str] = set()
+    #: Pathways reachable only through a step whose author has not
+    #: published it. Kept apart from ``pathway_ids`` so the caller can
+    #: tell "nothing refers to this" from "nothing published refers to
+    #: this".
+    draft_pathway_ids: set[str] = set()
+
+    def _note(pathway_id: str, publication_status: object) -> None:
+        if include_draft_steps or publication_status == step_visibility.PUBLISHED:
+            pathway_ids.add(pathway_id)
+        else:
+            draft_pathway_ids.add(pathway_id)
+
     if asset_ids:
         for row in (
-            db.query(PathwayStep.pathway_id)
+            db.query(PathwayStep.pathway_id, PathwayStep.publication_status)
             .join(PathwayStepBlock, PathwayStepBlock.step_id == PathwayStep.id)
             .filter(PathwayStepBlock.media_asset_id.in_(asset_ids))
             .distinct()
         ):
-            pathway_ids.add(row[0])
+            _note(row[0], row[1])
     # Banners store a serving URL rather than a key, so both shapes are
     # accepted for the same reason as above.
     banner_forms = (full_url, f"/uploads/{file_path}")
     for row in (
-        db.query(PathwayStep.pathway_id)
+        db.query(PathwayStep.pathway_id, PathwayStep.publication_status)
         .filter(PathwayStep.banner_image_url.in_(banner_forms))
         .distinct()
     ):
-        pathway_ids.add(row[0])
+        _note(row[0], row[1])
+    # Section banners are not step content — see the docstring.
     for row in (
         db.query(PathwaySection.pathway_id)
         .filter(PathwaySection.banner_image_url.in_(banner_forms))
@@ -590,23 +663,32 @@ def _pathways_using_media_in_content(
     ):
         pathway_ids.add(row[0])
 
-    pathway_ids |= _pathway_ids_from_columns_blocks(
+    published_cols, draft_cols = _pathway_ids_from_columns_blocks(
         space, file_path, full_url, asset_ids, db,
+        include_draft_steps=include_draft_steps,
     )
+    pathway_ids |= published_cols
+    draft_pathway_ids |= draft_cols
 
     if not pathway_ids:
-        return []
-    return (
-        db.query(Pathway)
-        .filter(Pathway.id.in_(pathway_ids), Pathway.space_id == space.id)
-        .all()
+        return _PathwayMediaUse(
+            pathways=[], draft_only=bool(draft_pathway_ids),
+        )
+    return _PathwayMediaUse(
+        pathways=(
+            db.query(Pathway)
+            .filter(Pathway.id.in_(pathway_ids), Pathway.space_id == space.id)
+            .all()
+        ),
+        draft_only=False,
     )
 
 
 def _pathway_ids_from_columns_blocks(
     space: Space, file_path: str, full_url: str,
-    asset_ids: list[str], db: Session,
-) -> set[str]:
+    asset_ids: list[str], db: Session, *,
+    include_draft_steps: bool,
+) -> tuple[set[str], set[str]]:
     """Pathways whose ``columns`` blocks nest this image.
 
     A columns block keeps its cells in a JSON envelope inside
@@ -624,13 +706,24 @@ def _pathway_ids_from_columns_blocks(
     and its docstring records why.
 
     Scoped to this Collective's Pathways like every other lookup here.
+
+    Returns ``(published, draft_only)`` — the same split
+    :func:`_pathways_using_media_in_content` makes for the other
+    references, and for the same reason: an image nested in a draft
+    step's columns is no more published than one sitting in its image
+    block.
     """
     from app.creator._columns_media import columns_image_references
     from app.models.platform import PathwayStepBlock, StepBlockType
+    from app.spaces import step_visibility
 
     needles = {file_path, full_url, f"/uploads/{file_path}", *asset_ids}
     candidates = (
-        db.query(PathwayStep.pathway_id, PathwayStepBlock.content)
+        db.query(
+            PathwayStep.pathway_id,
+            PathwayStepBlock.content,
+            PathwayStep.publication_status,
+        )
         .join(PathwayStepBlock, PathwayStepBlock.step_id == PathwayStep.id)
         .join(Pathway, Pathway.id == PathwayStep.pathway_id)
         .filter(
@@ -645,11 +738,16 @@ def _pathway_ids_from_columns_blocks(
     )
 
     found: set[str] = set()
-    for pathway_id, content in candidates:
+    draft: set[str] = set()
+    for pathway_id, content, publication_status in candidates:
         refs = columns_image_references(content)
-        if refs & needles:
+        if not (refs & needles):
+            continue
+        if include_draft_steps or publication_status == step_visibility.PUBLISHED:
             found.add(pathway_id)
-    return found
+        else:
+            draft.add(pathway_id)
+    return found, draft
 
 
 def _require_access_to_any_pathway(

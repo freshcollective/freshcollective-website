@@ -184,6 +184,7 @@ from app.creator.schemas import (
     StepResourceResponse,
     StepResourceUpdateRequest,
     StepResponse,
+    PublishAllStepsResponse,
     StepUpdateRequest,
     slugify,
     AccessPassAdminOut,
@@ -5228,6 +5229,75 @@ def release_step_for_member(
         db.commit()
     except _IntegrityError:
         db.rollback()  # already released → treat as success
+
+
+@router.post(
+    "/spaces/{slug}/pathways/{pathway_slug}/steps/publish-all",
+    response_model=PublishAllStepsResponse,
+)
+def publish_all_draft_steps(
+    slug: str,
+    pathway_slug: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_verified_creator_user),
+) -> PublishAllStepsResponse:
+    """Publish every draft step in a Pathway that is not itself open.
+
+    For the creator building a new Pathway, who would otherwise press
+    Publish once per step for a twenty-week term before pressing it
+    once more for the Pathway. Nothing else about the Pathway changes:
+    the steps keep their content, their order and their release rules,
+    and **the Pathway stays exactly as unpublished as it was**. Opening
+    it is still a separate, deliberate act.
+
+    **Refused (409) once the Pathway is open to members.** Not a
+    technical limit — publishing N steps into a live Pathway is N
+    announcements, and sending a member five "new step" notifications
+    in one click is the thing the whole release exists to avoid. A
+    creator adding steps to a live Pathway publishes them one at a
+    time, on purpose, which is also the only way they can judge each
+    one as news. The guard reads ``is_member_visible``, the same
+    predicate the announcements read, so the two cannot disagree about
+    what "open" means.
+
+    Silent by construction, therefore: the only Pathways this runs on
+    are ones no announcement would fire for. It is not a second
+    publishing mechanism with its own notification policy — it is the
+    individual action applied to the steps that are already waiting.
+    """
+    space = _get_managed_space(slug, current_user, db)
+    pathway = _get_pathway(space, pathway_slug, db)
+
+    if is_member_visible(db, pathway):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This Pathway is open to members, so each step is "
+                "published on its own — publishing several at once "
+                "would announce each of them separately."
+            ),
+        )
+
+    drafts = (
+        db.query(PathwayStep)
+        .filter(
+            PathwayStep.pathway_id == pathway.id,
+            PathwayStep.publication_status != step_visibility.PUBLISHED,
+        )
+        .order_by(PathwayStep.position)
+        .all()
+    )
+    for step in drafts:
+        step.publication_status = step_visibility.PUBLISHED
+    db.commit()
+
+    return PublishAllStepsResponse(
+        published_count=len(drafts),
+        pathway_status=(
+            pathway.status.value if hasattr(pathway.status, "value")
+            else str(pathway.status)
+        ),
+    )
 
 
 @router.post("/spaces/{slug}/pathways/{pathway_slug}/steps/reorder", status_code=204)

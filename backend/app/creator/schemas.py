@@ -956,6 +956,21 @@ class StepResponse(BaseModel):
     publication_status: str = "draft"
 
 
+class PublishAllStepsResponse(BaseModel):
+    """What "Publish all draft steps" did.
+
+    ``published_count`` is what was actually published, read from the
+    rows rather than from what the client believed — a creator who
+    published one step in another tab first should be told two, not
+    three. ``pathway_status`` is echoed back so the caller can see,
+    from the response itself, that publishing the steps did not
+    publish the Pathway.
+    """
+
+    published_count: int
+    pathway_status: str
+
+
 # ---------------------------------------------------------------------------
 # Events
 # ---------------------------------------------------------------------------

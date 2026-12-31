@@ -134,3 +134,66 @@ export function previewDraftNotice(unit: 'step' | 'section' = 'step'): string {
   return `Draft — this ${unit} is not visible to members yet.`
     + ' You are seeing it because you look after this Collective.'
 }
+
+/**
+ * Whether "Publish all draft steps" is offered at all.
+ *
+ * Only while the Pathway is not open to members. Publishing several
+ * steps into a live Pathway would announce each of them separately,
+ * and five "new step" notifications from one click is the thing this
+ * whole feature exists to avoid — so the bulk action belongs to the
+ * one situation where it is silent: building a Pathway before anyone
+ * is inside it. The server refuses it with 409 in every other case;
+ * this is why the button is not there to press.
+ */
+export function bulkPublishAvailable(
+  pathwayStatus: string | null | undefined,
+  steps: { publication_status?: string | null }[],
+): boolean {
+  if (pathwayStatus === 'active') return false
+  return steps.some(isDraft)
+}
+
+/** "Publish all 12 draft steps" — the button, counting what it will do. */
+export function bulkPublishLabel(
+  steps: { publication_status?: string | null }[],
+  unit: 'step' | 'section' = 'step',
+): string {
+  const n = steps.filter(isDraft).length
+  return `Publish all ${n} draft ${n === 1 ? unit : `${unit}s`}`
+}
+
+/**
+ * The confirmation, which has to say the number and the limit of it.
+ *
+ * A creator pressing this is about to change twelve things at once, so
+ * the count comes first. The second line is the reassurance that
+ * matters most here: their Pathway is still not open, and opening it
+ * is still their decision to make separately.
+ */
+export function bulkPublishConfirmation(
+  steps: { publication_status?: string | null }[],
+  unit: 'step' | 'section' = 'step',
+): string {
+  const n = steps.filter(isDraft).length
+  const noun = n === 1 ? unit : `${unit}s`
+  return `Publish all ${n} draft ${noun}?\n\n`
+    + `They will be part of this Pathway, in the order they are in now,`
+    + ` with their content unchanged.\n\n`
+    + `This does not open the Pathway. It is still not visible to`
+    + ` members, and nobody is notified — you open it yourself when you`
+    + ` are ready.`
+}
+
+/** What to say after it worked. */
+export function bulkPublishResult(
+  publishedCount: number,
+  unit: 'step' | 'section' = 'step',
+): string {
+  if (publishedCount === 0) {
+    return `There were no draft ${unit}s left to publish.`
+  }
+  const noun = publishedCount === 1 ? unit : `${unit}s`
+  return `${publishedCount} ${noun} published. The Pathway itself is`
+    + ' still not open to members.'
+}

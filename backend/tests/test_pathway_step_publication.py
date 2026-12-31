@@ -1180,3 +1180,227 @@ class TestReturningToDraft:
 
         db.refresh(row)
         assert row.archived_at is not None
+
+
+# ---------------------------------------------------------------------------
+# Publishing every draft at once
+# ---------------------------------------------------------------------------
+
+class TestBulkPublish:
+    """For the creator who has just written a whole term.
+
+    Deliberately available only while the Pathway is shut. Publishing N
+    steps into a live Pathway is N announcements, and the point of this
+    release is that a member is not sent five "new step" notifications
+    by one click — so the bulk action exists in the one situation where
+    it is silent, and is refused in every other.
+    """
+
+    def publish_all_url(self, space, pathway):
+        return (
+            f"/api/creator/spaces/{space.slug}/pathways/{pathway.slug}"
+            f"/steps/publish-all"
+        )
+
+    def test_it_publishes_every_draft(
+        self, db, client, collective, make_pathway, make_step,
+    ):
+        space, owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.draft)
+        steps = [
+            make_step(pathway, title=f"Week {i}", published=False, position=i)
+            for i in range(4)
+        ]
+        db.commit()
+        as_user(owner)
+
+        res = client.post(self.publish_all_url(space, pathway))
+
+        assert res.status_code == 200
+        assert res.json()["published_count"] == 4
+        for s in steps:
+            db.refresh(s)
+            assert s.publication_status == "published"
+
+    def test_it_counts_only_what_it_published(
+        self, db, client, collective, make_pathway, make_step,
+    ):
+        """A step already published is not published again, and not
+        counted — a creator who published one by hand first should be
+        told two, not three."""
+        space, owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.draft)
+        make_step(pathway, title="Already done", position=0)
+        make_step(pathway, title="Week two", published=False, position=1)
+        make_step(pathway, title="Week three", published=False, position=2)
+        db.commit()
+        as_user(owner)
+
+        res = client.post(self.publish_all_url(space, pathway))
+
+        assert res.json()["published_count"] == 2
+
+    def test_it_does_not_publish_the_pathway(
+        self, db, client, collective, make_pathway, make_step, make_user, joined,
+    ):
+        """The promise the confirmation makes. Opening the Pathway
+        stays a separate, deliberate act."""
+        space, owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.draft)
+        make_step(pathway, title="Week one", published=False)
+        reader = make_user()
+        joined(space, reader)
+        db.commit()
+        as_user(owner)
+
+        res = client.post(self.publish_all_url(space, pathway))
+
+        assert res.json()["pathway_status"] == "draft"
+        db.refresh(pathway)
+        assert pathway.status == PathwayStatus.draft
+        as_user(reader)
+        assert client.get(overview_url(space, pathway)).status_code in (403, 404)
+
+    def test_it_announces_nothing(
+        self, db, client, collective, make_pathway, make_step,
+    ):
+        """Silent by construction rather than by policy: the only
+        Pathways it runs on are ones no announcement fires for."""
+        from app.models.activity import Activity
+        from app.services.activity_producers import step_key
+
+        space, owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.draft)
+        steps = [
+            make_step(pathway, title=f"Week {i}", published=False, position=i)
+            for i in range(3)
+        ]
+        db.commit()
+        as_user(owner)
+
+        client.post(self.publish_all_url(space, pathway))
+
+        rows = db.query(Activity).filter(
+            Activity.dedupe_key.in_([step_key(s.id) for s in steps]),
+        ).all()
+        assert rows == []
+
+    def test_it_preserves_content_and_order(
+        self, db, client, collective, make_pathway, make_step,
+    ):
+        space, owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.draft)
+        first = make_step(pathway, title="First", published=False, position=0)
+        second = make_step(pathway, title="Second", published=False, position=1)
+        db.commit()
+        as_user(owner)
+
+        client.post(self.publish_all_url(space, pathway))
+
+        db.refresh(first)
+        db.refresh(second)
+        assert (first.position, second.position) == (0, 1)
+        assert first.title == "First"
+        assert first.content_body == DRAFT_BODY
+        assert first.release_type == "immediate"
+
+    def test_it_is_refused_once_the_pathway_is_open(
+        self, db, client, collective, make_pathway, make_step,
+    ):
+        """The guard that keeps one click from being five
+        notifications."""
+        space, owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.active)
+        draft = make_step(pathway, title="Week two", published=False)
+        db.commit()
+        as_user(owner)
+
+        res = client.post(self.publish_all_url(space, pathway))
+
+        assert res.status_code == 409
+        db.refresh(draft)
+        assert draft.publication_status == "draft"
+
+    def test_coming_soon_is_not_open_and_is_allowed(
+        self, db, client, collective, make_pathway, make_step,
+    ):
+        """``coming_soon`` is listed but not open, and
+        ``is_member_visible`` — the same predicate the announcements
+        read — says so. A creator finishing a Pathway they have
+        already announced as coming can still publish its steps."""
+        space, owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.coming_soon)
+        make_step(pathway, title="Week one", published=False)
+        db.commit()
+        as_user(owner)
+
+        res = client.post(self.publish_all_url(space, pathway))
+
+        assert res.status_code == 200
+        assert res.json()["published_count"] == 1
+
+    def test_nothing_to_publish_is_not_an_error(
+        self, db, client, collective, make_pathway, make_step,
+    ):
+        space, owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.draft)
+        make_step(pathway, title="Week one")
+        db.commit()
+        as_user(owner)
+
+        res = client.post(self.publish_all_url(space, pathway))
+
+        assert res.status_code == 200
+        assert res.json()["published_count"] == 0
+
+    def test_a_member_cannot_call_it(
+        self, db, client, collective, make_pathway, make_step, make_user, joined,
+    ):
+        space, _owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.draft)
+        draft = make_step(pathway, title="Week one", published=False)
+        reader = make_user()
+        joined(space, reader)
+        db.commit()
+        as_user(reader)
+
+        res = client.post(self.publish_all_url(space, pathway))
+
+        assert res.status_code in (401, 403, 404)
+        db.refresh(draft)
+        assert draft.publication_status == "draft"
+
+    def test_a_creator_of_another_collective_cannot(
+        self, db, client, collective, make_pathway, make_step, make_user,
+        make_space, joined,
+    ):
+        space, _owner = collective
+        pathway = make_pathway(space, status=PathwayStatus.draft)
+        draft = make_step(pathway, title="Week one", published=False)
+        outsider = make_user(role="creator")
+        other = make_space(creator=outsider, status="active")
+        joined(other, outsider, role=SpaceRole.creator)
+        db.commit()
+        as_user(outsider)
+
+        res = client.post(self.publish_all_url(space, pathway))
+
+        assert res.status_code in (403, 404)
+        db.refresh(draft)
+        assert draft.publication_status == "draft"
+
+    def test_it_touches_no_other_pathway(
+        self, db, client, collective, make_pathway, make_step,
+    ):
+        space, owner = collective
+        mine = make_pathway(space, status=PathwayStatus.draft)
+        theirs = make_pathway(space, status=PathwayStatus.draft, title="Other")
+        make_step(mine, title="Mine", published=False)
+        untouched = make_step(theirs, title="Theirs", published=False)
+        db.commit()
+        as_user(owner)
+
+        client.post(self.publish_all_url(space, mine))
+
+        db.refresh(untouched)
+        assert untouched.publication_status == "draft"

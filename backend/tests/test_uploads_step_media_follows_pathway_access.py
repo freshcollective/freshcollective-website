@@ -99,10 +99,14 @@ def make_pathway(db, space, *, access_type="free", visibility="public",
     return p
 
 
-def add_step_image(db, pathway, asset):
+def add_step_image(db, pathway, asset, *, published=True):
     step = PathwayStep(
         id=_uid("st"), pathway_id=pathway.id, slug=f"s-{uuid.uuid4().hex[:6]}",
         title="December — Advent Calendars", position=0,
+        # Published unless a test says otherwise: every case in this
+        # file is about who may read the images of a step members can
+        # already see. The draft rule has its own class at the end.
+        publication_status="published" if published else "draft",
     )
     db.add(step)
     db.flush()
@@ -232,6 +236,7 @@ class TestAFreePathwaysStepImage:
         step = PathwayStep(
             id=_uid("st"), pathway_id=pathway.id, slug="one", title="One",
             position=0, banner_image_url=f"/api/uploads/{key}",
+            publication_status="published",
         )
         db.add(step)
         db.flush()
@@ -632,6 +637,7 @@ class TestTheReferenceLookupToleratesUrlShapes:
         db.add(PathwayStep(
             id=_uid("st"), pathway_id=pathway.id, slug="one", title="One",
             position=0, banner_image_url=f"/uploads/{key}",
+            publication_status="published",
         ))
         db.flush()
         assert allowed(key, make_user(), db) is True
@@ -694,10 +700,12 @@ def columns_envelope(asset=None, *, url=None, variant="50-50", parked=False):
     })
 
 
-def add_columns_image(db, pathway, *, asset=None, url=None, parked=False):
+def add_columns_image(db, pathway, *, asset=None, url=None, parked=False,
+                      published=True):
     step = PathwayStep(
         id=_uid("st"), pathway_id=pathway.id, slug=f"s-{uuid.uuid4().hex[:6]}",
         title="December — Advent Calendars", position=0,
+        publication_status="published" if published else "draft",
     )
     db.add(step)
     db.flush()
@@ -948,3 +956,210 @@ class TestTheParserIsTheAuthority:
         stranger = make_user()
         assert allowed(top_key, stranger, db) is True
         assert allowed(nested_key, stranger, db) is True
+
+
+# ---------------------------------------------------------------------------
+# A draft step publishes nothing, pictures included
+# ---------------------------------------------------------------------------
+
+
+class TestADraftStepsImages:
+    """The residual path, found while shipping step publication.
+
+    Everything above makes an image obey *the Pathway*. A step now has
+    its own publication status, and the Pathway cannot answer for it: a
+    draft step inside an open Pathway passed every check in this file,
+    so a member holding the key could read the artwork of work its
+    author had not finished. The step itself answered 404 to the same
+    person.
+
+    The fix narrows the *references*, not the result. A step reference
+    only counts while the step is published; a caretaker's reference
+    set still includes their drafts; and section banners, covers and
+    every other reference are untouched. One published reference
+    anywhere is enough, which is what keeps a shared image readable.
+
+    "Hard to guess" was never the control. These assert the refusal.
+    """
+
+    @pytest.fixture
+    def setup(self, db, collective):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        step = add_step_image(db, pathway, asset, published=False)
+        return space, owner, pathway, asset, key, step
+
+    def test_a_member_cannot_read_it(self, db, setup, make_user):
+        """The gap, as an assertion."""
+        space, _owner, _pw, _asset, key, _step = setup
+        reader = make_user()
+        member(db, space, reader)
+        assert allowed(key, reader, db) is False
+
+    def test_a_signed_in_non_member_cannot_either(self, db, setup, make_user):
+        _space, _owner, _pw, _asset, key, _step = setup
+        assert allowed(key, make_user(), db) is False
+
+    def test_an_entitled_purchaser_cannot_either(self, db, collective,
+                                                 make_user):
+        """Paying for the Pathway buys the published Pathway, not a
+        preview of what the creator is still writing."""
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="one_time")
+        add_step_image(db, pathway, asset, published=False)
+        buyer = make_user()
+        member(db, space, buyer)
+        entitle(db, space, pathway, buyer)
+        assert allowed(key, buyer, db) is False
+
+    def test_the_creator_may_read_it(self, db, setup):
+        """Preview must keep working, or the creator cannot see the
+        step they are building."""
+        _space, owner, _pw, _asset, key, _step = setup
+        assert allowed(key, owner, db) is True
+
+    def test_a_moderator_may_read_it(self, db, setup, make_user):
+        space, _owner, _pw, _asset, key, _step = setup
+        mod = make_user()
+        db.add(SpaceMembership(
+            id=str(uuid.uuid4()), user_id=mod.id, space_id=space.id,
+            role=SpaceRole.moderator, status=SpaceMembershipStatus.active,
+            source="joined",
+        ))
+        db.flush()
+        assert allowed(key, mod, db) is True
+
+    def test_a_platform_admin_may_read_it(self, db, setup, make_user):
+        _space, _owner, _pw, _asset, key, _step = setup
+        assert allowed(key, make_user(role="admin"), db) is True
+
+    def test_a_caretaker_of_another_collective_may_not(
+        self, db, setup, make_user, make_space,
+    ):
+        """Cross-Collective isolation. Managing one Collective is not a
+        key to another's unfinished artwork."""
+        space, _owner, _pw, _asset, key, _step = setup
+        outsider = make_user(role="creator")
+        make_space(creator=outsider, status="active")
+        member(db, space, outsider)  # an ordinary member here
+        assert allowed(key, outsider, db) is False
+
+    def test_an_anonymous_caller_may_not(self, db, setup):
+        _space, _owner, _pw, _asset, key, _step = setup
+        assert _anonymous_may_read(key, db) is False
+
+    def test_publishing_the_step_makes_it_readable(self, db, setup, make_user):
+        """The transition, from the member's side."""
+        space, _owner, _pw, _asset, key, step = setup
+        reader = make_user()
+        member(db, space, reader)
+        assert allowed(key, reader, db) is False
+
+        step.publication_status = "published"
+        db.flush()
+
+        assert allowed(key, reader, db) is True
+
+    def test_returning_it_to_draft_closes_it_again(self, db, collective,
+                                                   make_user):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        step = add_step_image(db, pathway, asset)
+        reader = make_user()
+        member(db, space, reader)
+        assert allowed(key, reader, db) is True
+
+        step.publication_status = "draft"
+        db.flush()
+
+        assert allowed(key, reader, db) is False
+
+    def test_nested_in_a_draft_steps_columns_it_is_refused_too(
+        self, db, collective, make_user,
+    ):
+        """The columns envelope is the reference a query on
+        ``media_asset_id`` cannot see, and it carries the same rule."""
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        add_columns_image(db, pathway, asset=asset, published=False)
+        reader = make_user()
+        member(db, space, reader)
+
+        assert allowed(key, reader, db) is False
+        assert allowed(key, owner, db) is True
+
+
+class TestOnePublishedReferenceIsEnough:
+    """Sharing an image must not be punished.
+
+    A creator who uses one photograph in this week's published step and
+    again in next week's draft has already published it. The rule is
+    permissive across the reference set and strict within each member
+    of it — the same shape ``_require_access_to_any_pathway`` already
+    uses for one image in two Pathways.
+    """
+
+    def test_a_draft_and_a_published_step_in_one_pathway(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        add_step_image(db, pathway, asset, published=False)
+        add_step_image(db, pathway, asset)  # published
+        reader = make_user()
+        member(db, space, reader)
+
+        assert allowed(key, reader, db) is True
+
+    def test_a_draft_here_and_a_published_step_in_another_pathway(
+        self, db, collective, make_user,
+    ):
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        draft_home = make_pathway(db, space, access_type="free")
+        published_home = make_pathway(db, space, access_type="free")
+        add_step_image(db, draft_home, asset, published=False)
+        add_step_image(db, published_home, asset)
+        reader = make_user()
+        member(db, space, reader)
+
+        assert allowed(key, reader, db) is True
+
+    def test_a_section_banner_still_publishes_it(self, db, collective,
+                                                 make_user):
+        """Sections have no publication status, and a section banner
+        renders on the Pathway overview members already read. It is a
+        published reference, draft steps in the same Pathway
+        notwithstanding."""
+        space, owner = collective
+        asset, key = make_asset(db, space, owner)
+        pathway = make_pathway(db, space, access_type="free")
+        add_step_image(db, pathway, asset, published=False)
+        db.add(PathwaySection(
+            id=_uid("sec"), pathway_id=pathway.id, title="Part one",
+            position=0, banner_image_url=f"/api/uploads/{key}",
+        ))
+        db.flush()
+        reader = make_user()
+        member(db, space, reader)
+
+        assert allowed(key, reader, db) is True
+
+    def test_an_unreferenced_library_image_is_unchanged(
+        self, db, collective, make_user,
+    ):
+        """The branch below the new one, asserted so this change cannot
+        be read as having tightened it. An image in nobody's content
+        stays readable by the Collective's members."""
+        space, owner = collective
+        _asset, key = make_asset(db, space, owner)
+        reader = make_user()
+        member(db, space, reader)
+
+        assert allowed(key, reader, db) is True
+        assert allowed(key, make_user(), db) is False

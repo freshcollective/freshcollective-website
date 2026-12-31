@@ -172,11 +172,20 @@ def report(db, space_slug: str, pathway_slug: str) -> None:
                         _pathways_using_media_in_content as _using,
                     )
                     sp = db.query(_S).filter(_S.id == row.space_id).one()
-                    slugs = sorted(
-                        pw.slug for pw in _using(sp, a.storage_path, db))
+                    # Asked as a member would ask it:
+                    # ``include_draft_steps=False``. A caretaker's
+                    # answer is never the one an operator is
+                    # diagnosing.
+                    _use = _using(
+                        sp, a.storage_path, db, include_draft_steps=False,
+                    )
+                    slugs = sorted(pw.slug for pw in _use.pathways)
                     print(f"        authoriser recognises it in: "
                           f"{slugs or 'NOTHING'}")
-                    if pathway_slug not in slugs:
+                    if _use.draft_only:
+                        print("        => DRAFT STEP ONLY: refused to "
+                              "members until the step is published")
+                    elif pathway_slug not in slugs:
                         print("        => *** NOT RECOGNISED: a "
                               "non-member gets 403 ***")
                 continue
@@ -232,14 +241,22 @@ def report(db, space_slug: str, pathway_slug: str) -> None:
             space = db.query(Space).filter(
                 Space.id == row.space_id,
             ).one()
-            found = _pathways_using_media_in_content(
-                space, b.storage_path, db,
+            use = _pathways_using_media_in_content(
+                space, b.storage_path, db, include_draft_steps=False,
             )
-            slugs = sorted(p.slug for p in found)
+            slugs = sorted(p.slug for p in use.pathways)
             print(f"      authoriser recognises it in: {slugs or 'NOTHING'}")
             if pathway_slug in slugs:
                 print("      => reference RECOGNISED; access follows "
                       "_check_pathway_access for this Pathway")
+            elif use.draft_only:
+                # Not a fault. Said plainly so an operator does not go
+                # looking for one: the image is refused because its
+                # step is unpublished, and publishing the step is the
+                # whole remedy.
+                print("      => DRAFT STEP ONLY: the only reference is "
+                      "an unpublished step, so members are refused "
+                      "until it is published")
             else:
                 print("      => *** NOT RECOGNISED: falls through to the "
                       "member-only rule, so a non-member gets 403 ***")
