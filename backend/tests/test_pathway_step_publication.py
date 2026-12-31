@@ -165,6 +165,25 @@ def creator_step_url(space, pathway, step):
     )
 
 
+def _load_migration_195():
+    """Revision 195, imported as a module.
+
+    Alembic's versions directory is not a package, so it is loaded by
+    path. Done once here rather than in each test that needs it.
+    """
+    import importlib.util
+    from pathlib import Path
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic" / "versions" / "195_pathway_step_publication.py"
+    )
+    spec = importlib.util.spec_from_file_location("_mig195", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 # ---------------------------------------------------------------------------
 # The migration's promise
 # ---------------------------------------------------------------------------
@@ -189,19 +208,9 @@ class TestExistingStepsAfterMigration:
         on the calls, not on prose — the docstring above deliberately
         names both values and must not be what satisfies it.
         """
-        import importlib.util
         import inspect
-        from pathlib import Path
 
-        path = (
-            Path(__file__).resolve().parents[1]
-            / "alembic" / "versions" / "195_pathway_step_publication.py"
-        )
-        spec = importlib.util.spec_from_file_location("_mig195", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-
-        src = inspect.getsource(module.upgrade)
+        src = inspect.getsource(_load_migration_195().upgrade)
         add = src.index("add_column")
         alter = src.index("alter_column")
         assert add < alter, "the backfill must come before the new default"
@@ -252,6 +261,93 @@ class TestExistingStepsAfterMigration:
         ))
 
         assert value == "published"
+
+    def test_the_downgrade_refuses_to_publish_somebody_s_drafts(
+        self, db, collective, make_pathway, make_step, monkeypatch,
+    ):
+        """Rollback is asymmetric, and the migration says so itself.
+
+        Dropping the column destroys every creator's draft/published
+        decision *and* shows every unfinished step to members, because
+        the code that reads the column goes with it. That is not a
+        rollback; it is the incident. So ``downgrade`` reads the data
+        first and stops, naming the count and the alternative.
+
+        Driven against the live schema: a real draft row exists, and
+        the guard's query is the one that runs in production. Only the
+        guard is exercised — the ``drop_column`` beyond it is never
+        reached, so this test cannot damage the session's schema.
+        """
+        space, _owner = collective
+        pathway = make_pathway(space)
+        make_step(pathway, title="Unfinished", published=False)
+        db.flush()
+
+        module = _load_migration_195()
+        monkeypatch.delenv(module._OVERRIDE_ENV, raising=False)
+        monkeypatch.setattr(
+            module.op, "get_bind", lambda: db, raising=False,
+        )
+
+        with pytest.raises(RuntimeError) as exc:
+            module.downgrade()
+
+        assert "Refusing to drop" in str(exc.value)
+        assert "revert fc-web only" in str(exc.value)
+        assert module._OVERRIDE_ENV in str(exc.value)
+
+    def test_the_downgrade_runs_when_there_is_nothing_to_lose(
+        self, db, collective, make_pathway, make_step, monkeypatch,
+    ):
+        """The case it was written for — a mistake caught before
+        anybody used the feature. The guard is on the data, not on a
+        date, so a database with no drafts still round-trips.
+
+        Stops at the guard deliberately: ``drop_column`` is asserted
+        not to be *blocked*, not to be executed, because executing it
+        here would take the column away from every later test.
+        """
+        space, _owner = collective
+        pathway = make_pathway(space)
+        make_step(pathway, title="Published", published=True)
+        db.flush()
+
+        module = _load_migration_195()
+        monkeypatch.delenv(module._OVERRIDE_ENV, raising=False)
+        monkeypatch.setattr(module.op, "get_bind", lambda: db, raising=False)
+        dropped: list[tuple] = []
+        monkeypatch.setattr(
+            module.op, "drop_column",
+            lambda *a, **kw: dropped.append(a), raising=False,
+        )
+
+        module.downgrade()
+
+        assert dropped == [("pathway_steps", "publication_status")]
+
+    def test_the_override_is_the_only_way_past_it(
+        self, db, collective, make_pathway, make_step, monkeypatch,
+    ):
+        """An operator who has read the count and decided those steps
+        may be published says so in the command, where the shell
+        history records that they said it."""
+        space, _owner = collective
+        pathway = make_pathway(space)
+        make_step(pathway, title="Unfinished", published=False)
+        db.flush()
+
+        module = _load_migration_195()
+        monkeypatch.setenv(module._OVERRIDE_ENV, "1")
+        monkeypatch.setattr(module.op, "get_bind", lambda: db, raising=False)
+        dropped: list[tuple] = []
+        monkeypatch.setattr(
+            module.op, "drop_column",
+            lambda *a, **kw: dropped.append(a), raising=False,
+        )
+
+        module.downgrade()
+
+        assert dropped == [("pathway_steps", "publication_status")]
 
     def test_a_new_row_defaults_to_draft_in_the_database_too(
         self, db, make_pathway, collective,

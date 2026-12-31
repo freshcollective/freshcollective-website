@@ -87,5 +87,52 @@ def upgrade() -> None:
     )
 
 
+#: Set to ``1`` to allow :func:`downgrade` to run even when drafts
+#: exist. Named rather than implied so that publishing somebody's
+#: unfinished work is something an operator has to *say*, in a command
+#: whose history records that they said it.
+_OVERRIDE_ENV = "FC_ALLOW_STEP_PUBLICATION_DOWNGRADE"
+
+
 def downgrade() -> None:
+    """Drop the column — and refuse to, once it is holding decisions.
+
+    This downgrade is for a mistake caught before anybody used the
+    feature. After that it is not a rollback at all: dropping the
+    column destroys every creator's draft/published decision with no
+    way to reconstruct it, and simultaneously shows every unfinished
+    step to members, because the code that reads the column goes with
+    it. Reverting a restriction is itself the incident.
+
+    So it stops, and says what to do instead. The check is on the data
+    rather than on a date or a flag: a database with no drafts in it
+    has nothing to lose, which is exactly the pre-release case this
+    downgrade was written for, and the round-trip test relies on it.
+
+    ``FC_ALLOW_STEP_PUBLICATION_DOWNGRADE=1`` proceeds anyway, for the
+    operator who has read the count, decided those steps may be
+    published, and wants that decision on the record.
+    """
+    import os
+
+    bind = op.get_bind()
+    drafts = bind.execute(
+        sa.text(
+            "SELECT count(*) FROM pathway_steps "
+            "WHERE publication_status <> 'published'"
+        )
+    ).scalar_one()
+
+    if drafts and os.getenv(_OVERRIDE_ENV) != "1":
+        raise RuntimeError(
+            f"Refusing to drop pathway_steps.publication_status: {drafts} "
+            "step(s) are drafts, and dropping the column would publish "
+            "them to members and destroy the record of which they were. "
+            "Roll the application forward instead, or revert fc-web only "
+            "— the restriction is enforced in fc-api, so an older "
+            "frontend still cannot show a draft step. If you have read "
+            "that count and intend to publish those steps, re-run with "
+            f"{_OVERRIDE_ENV}=1."
+        )
+
     op.drop_column("pathway_steps", "publication_status")
