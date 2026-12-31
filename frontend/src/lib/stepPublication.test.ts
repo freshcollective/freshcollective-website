@@ -4,6 +4,10 @@ import assert from 'node:assert/strict'
 import {
   DRAFT,
   PUBLISHED,
+  STEP_UNAVAILABLE_BODY,
+  STEP_UNAVAILABLE_HEADING,
+  isStepUnavailableRequest,
+  stepUnavailableHref,
   bulkPublishAvailable,
   bulkPublishConfirmation,
   bulkPublishLabel,
@@ -237,5 +241,48 @@ describe('publishing every draft at once', () => {
   test('and says plainly when there was nothing to do', () => {
     // Somebody published the last draft in another tab.
     assert.match(bulkPublishResult(0), /no draft steps left/)
+  })
+})
+
+describe('landing on a step that is no longer there', () => {
+  test('the step page sends them to the Pathway, flagged', () => {
+    assert.equal(
+      stepUnavailableHref('embody', 'home-practice'),
+      '/spaces/embody/pathways/home-practice?step-unavailable=1',
+    )
+  })
+
+  test('only the exact flag counts', () => {
+    // A flag, not the message: the copy cannot be rewritten by
+    // anybody who can send a link.
+    assert.equal(isStepUnavailableRequest('1'), true)
+    assert.equal(isStepUnavailableRequest('true'), false)
+    assert.equal(isStepUnavailableRequest(undefined), false)
+    assert.equal(isStepUnavailableRequest(['1', '1']), false)
+  })
+
+  test('the message is the agreed wording', () => {
+    assert.equal(
+      STEP_UNAVAILABLE_HEADING,
+      'This Step is currently unavailable.',
+    )
+    assert.equal(
+      STEP_UNAVAILABLE_BODY,
+      'The creator may be updating its content. You can continue'
+      + ' exploring the other available Steps in this Pathway.',
+    )
+  })
+
+  test('it never says why, because the page does not know', () => {
+    // Draft, deleted and never-existed all arrive as one 404.
+    // Distinguishing them would mean disclosing which steps exist
+    // but are hidden.
+    const text = `${STEP_UNAVAILABLE_HEADING} ${STEP_UNAVAILABLE_BODY}`
+    assert.doesNotMatch(text, /draft/i)
+    assert.doesNotMatch(text, /deleted|removed|unpublished/i)
+  })
+
+  test('and it offers somewhere to go', () => {
+    assert.match(STEP_UNAVAILABLE_BODY, /continue exploring/)
   })
 })

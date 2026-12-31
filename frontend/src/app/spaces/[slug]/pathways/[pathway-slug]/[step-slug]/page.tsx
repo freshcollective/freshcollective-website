@@ -6,7 +6,9 @@ import { loginReturnFor } from '@/lib/loginReturn'
 import type { CollectivePaletteMeta } from '@/lib/collectivePalette'
 import PathwayAutoRevalidate from '@/components/spaces/PathwayAutoRevalidate'
 import { resolveMediaUrl } from '@/lib/api'
-import { isDraft, previewDraftNotice } from '@/lib/stepPublication'
+import {
+  isDraft, previewDraftNotice, stepUnavailableHref,
+} from '@/lib/stepPublication'
 import StepActions from '@/components/spaces/StepActions'
 import StepDiscussion from '@/components/spaces/StepDiscussion'
 import { renderBlocks } from '@/components/spaces/BlockList'
@@ -212,7 +214,33 @@ export default async function StepPage({ params }: Props) {
     redirect(`${base}?section=${encodeURIComponent(chapterSlug)}#step-${stepSlug}`)
   }
 
-  if (!step) notFound()
+  // A step that is not there any more, for somebody who may still read
+  // the Pathway around it.
+  //
+  // The case that brought this up: a member keeps the "new step" a
+  // creator sent them, the creator returns that step to draft, and the
+  // notification becomes a link to a 404. The notification is history
+  // and is not rewritten or deleted — what changes is where the link
+  // lands. They are sent to the Pathway, which tells them why they are
+  // not where they expected to be.
+  //
+  // Narrowly on **404**, so no refusal changes shape. A 401 already
+  // goes to sign-in above; a 403 — a Pathway they have not bought —
+  // still renders as it did, because "you need to buy this" is not
+  // "this step is unavailable". And gated on ``overview``, which is
+  // non-null only when this viewer may already read the Pathway: the
+  // redirect therefore discloses nothing they could not already see,
+  // and the Pathway page applies its own rules on arrival.
+  //
+  // Draft, deleted and never-existed all arrive here as one 404 and
+  // are treated identically, which is what keeps the server from
+  // disclosing which steps exist but are hidden.
+  if (!step) {
+    if (stepOutcome.status === 404 && overview) {
+      redirect(stepUnavailableHref(slug, pathwaySlug))
+    }
+    notFound()
+  }
 
   // Locked step — the server has already stripped the reading body.
   // Render a calm "Waiting" panel instead of the full reader; the

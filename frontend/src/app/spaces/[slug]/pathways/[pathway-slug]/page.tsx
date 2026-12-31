@@ -11,7 +11,13 @@ import {
   isFlatKnowledgeGuide,
 } from '@/components/spaces/knowledgeGuideChapters'
 import { getPathwayCoverStyle } from '@/lib/coverArt'
-import { isDraft } from '@/lib/stepPublication'
+import {
+  STEP_UNAVAILABLE_BODY,
+  STEP_UNAVAILABLE_HEADING,
+  STEP_UNAVAILABLE_PARAM,
+  isDraft,
+  isStepUnavailableRequest,
+} from '@/lib/stepPublication'
 import { resolveMediaUrl } from '@/lib/api'
 import type { CollectivePaletteMeta } from '@/lib/collectivePalette'
 import type {
@@ -292,6 +298,8 @@ export default async function PathwayDetailPage({ params, searchParams }: Props)
   const { slug, 'pathway-slug': pathwaySlug } = await params
   const sp = await searchParams
   const isSuccess = sp.success === 'true'
+  // Arrived from a step that is no longer there — see the step page.
+  const stepUnavailable = isStepUnavailableRequest(sp[STEP_UNAVAILABLE_PARAM])
 
   const pathway: PathwayWithSteps | null = await getPathwayOverview(slug, pathwaySlug)
 
@@ -393,7 +401,12 @@ export default async function PathwayDetailPage({ params, searchParams }: Props)
   // authoritative question. A stale cookie therefore costs one redirect,
   // never access.
   const hasSession = Boolean((await cookies()).get(SESSION_COOKIE)?.value)
-  if (!isComingSoon && hasSession && pathway.steps.length > 0 && !isSuccess) {
+  // ``!stepUnavailable`` for the same reason as ``!isSuccess``: this
+  // page has something to say, and the shortcut would carry the reader
+  // past it into a step they did not ask for, with no explanation of
+  // why they are not in the one they clicked.
+  if (!isComingSoon && hasSession && pathway.steps.length > 0
+      && !isSuccess && !stepUnavailable) {
     const nextIncomplete = pathway.steps.find((s) => !s.is_completed)
     const continueSlug = nextIncomplete?.slug ?? pathway.steps[0].slug
     redirect(`/spaces/${slug}/pathways/${pathwaySlug}/${continueSlug}`)
@@ -492,6 +505,28 @@ export default async function PathwayDetailPage({ params, searchParams }: Props)
           )}
         </div>
       </div>
+
+      {/* ── Why you are here and not where you clicked ── */}
+      {stepUnavailable && (
+        <div
+          className="mb-5 rounded-2xl border px-5 py-4"
+          style={{
+            borderColor: 'var(--fc-accent-line, rgba(56,160,158,0.24))',
+            background: 'var(--fc-accent-soft, rgba(56,160,158,0.06))',
+          }}
+          role="status"
+        >
+          <p
+            className="font-serif text-[16px] leading-snug"
+            style={{ color: 'var(--fc-ink-primary, #0C1826)' }}
+          >
+            {STEP_UNAVAILABLE_HEADING}
+          </p>
+          <p className="mt-1.5 max-w-[62ch] text-[13.5px] leading-relaxed text-black">
+            {STEP_UNAVAILABLE_BODY}
+          </p>
+        </div>
+      )}
 
       {/* ── Post-checkout success banner ── */}
       {isSuccess && <SuccessBanner pass={activePass} spaceSlug={slug} pathwaySlug={pathwaySlug} />}

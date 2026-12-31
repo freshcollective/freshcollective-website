@@ -48,11 +48,11 @@ describe('the step page tells sign-in apart from not-found', () => {
   })
 
   test('the login redirect is decided before the not-found branch', () => {
-    // Order is the whole fix. notFound() first would swallow the 401
-    // again and nothing else here would matter.
+    // Order is the whole fix. The missing-step branch first would
+    // swallow the 401 again and nothing else here would matter.
     const src = read(STEP_PAGE)
     assert.ok(
-      src.indexOf('stepOutcome.status === 401') < src.indexOf('if (!step) notFound()'),
+      src.indexOf('stepOutcome.status === 401') < src.indexOf('if (!step) {'),
       'the 401 branch must come first',
     )
   })
@@ -65,8 +65,62 @@ describe('the step page tells sign-in apart from not-found', () => {
   })
 
   test('a genuinely missing step is still a 404', () => {
-    // The fix must not turn every failure into a login loop.
-    assert.match(read(STEP_PAGE), /if \(!step\) notFound\(\)/)
+    // The fix must not turn every failure into a login loop — and the
+    // later "step unavailable" redirect must not swallow the 404
+    // either. ``notFound()`` is still the last word when nothing above
+    // it applies.
+    const src = read(STEP_PAGE)
+    const branch = src.slice(src.indexOf('if (!step) {'))
+    assert.match(branch, /notFound\(\)/)
+  })
+})
+
+
+/**
+ * A step that is no longer there, for somebody who may still read the
+ * Pathway.
+ *
+ * Found in live verification: a member keeps the "new step" message a
+ * creator sent them, the creator returns that step to draft, and the
+ * notification becomes a link to a 404. The notification is history
+ * and stays as it is; what changed is where the link lands.
+ *
+ * Both halves are source contracts because neither is reachable from a
+ * unit test: one is a redirect inside a server component, the other is
+ * the *absence* of a redirect in another one.
+ */
+describe('a vanished step lands on its Pathway, not a dead end', () => {
+  test('only a 404 redirects — no refusal changes shape', () => {
+    // A 401 goes to sign-in above. A 403 — a Pathway not yet bought —
+    // still renders as it did: "you need to buy this" is not "this
+    // step is unavailable".
+    const src = read(STEP_PAGE)
+    assert.match(src, /stepOutcome\.status === 404 && overview/)
+  })
+
+  test('and only for a viewer who may already read the Pathway', () => {
+    // ``overview`` is non-null only then, so the redirect discloses
+    // nothing they could not already see.
+    const src = read(STEP_PAGE)
+    const branch = src.slice(src.indexOf('if (!step) {'))
+    assert.ok(
+      branch.indexOf('overview') < branch.indexOf('stepUnavailableHref'),
+      'the access condition must be checked before redirecting',
+    )
+  })
+
+  test('the Pathway page does not bounce them straight back out', () => {
+    // The shortcut that sends a signed-in member to their next step
+    // would carry them past the explanation into a step they never
+    // asked for. Suppressed exactly as it is for the success banner.
+    const src = read(PATHWAY_PAGE)
+    assert.match(src, /!isSuccess && !stepUnavailable/)
+  })
+
+  test('and says why they are there', () => {
+    const src = read(PATHWAY_PAGE)
+    assert.match(src, /STEP_UNAVAILABLE_HEADING/)
+    assert.match(src, /STEP_UNAVAILABLE_BODY/)
   })
 })
 

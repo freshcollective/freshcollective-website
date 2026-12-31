@@ -197,3 +197,57 @@ export function bulkPublishResult(
   return `${publishedCount} ${noun} published. The Pathway itself is`
     + ' still not open to members.'
 }
+
+// ---------------------------------------------------------------------------
+// Landing on a step that is no longer there
+// ---------------------------------------------------------------------------
+
+/**
+ * The query parameter that asks the Pathway page to explain itself.
+ *
+ * A member who was told about a step keeps that notification after the
+ * creator returns the step to draft — notification history is history,
+ * and deleting it would be a worse answer than a dead link. So the
+ * dead link stops being dead: the step page sends them to the Pathway
+ * with this flag, and the Pathway says why they are not where they
+ * expected to be.
+ *
+ * A flag rather than the message itself, so the copy lives here where
+ * it is tested and not in a URL where it could be rewritten by anyone
+ * who can send a link.
+ */
+export const STEP_UNAVAILABLE_PARAM = 'step-unavailable'
+
+export function stepUnavailableHref(
+  spaceSlug: string, pathwaySlug: string,
+): string {
+  return `/spaces/${spaceSlug}/pathways/${pathwaySlug}`
+    + `?${STEP_UNAVAILABLE_PARAM}=1`
+}
+
+export function isStepUnavailableRequest(
+  value: string | string[] | undefined,
+): boolean {
+  return value === '1'
+}
+
+/**
+ * What the Pathway says to somebody who followed a link to a step that
+ * is not there any more.
+ *
+ * Deliberately vague about *why*, and that is not evasion — the page
+ * genuinely does not know. A 404 from the step endpoint covers a step
+ * returned to draft, a step deleted, and a slug that was never right,
+ * and telling the three apart would mean the server disclosing which
+ * steps exist but are hidden. "The creator may be updating its
+ * content" is the honest reading of the common case without asserting
+ * it.
+ *
+ * It also says what they *can* do, because a dead end that only
+ * apologises is still a dead end.
+ */
+export const STEP_UNAVAILABLE_HEADING = 'This Step is currently unavailable.'
+
+export const STEP_UNAVAILABLE_BODY =
+  'The creator may be updating its content. You can continue exploring'
+  + ' the other available Steps in this Pathway.'
