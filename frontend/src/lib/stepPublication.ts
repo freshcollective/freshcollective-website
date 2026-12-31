@@ -246,8 +246,12 @@ export function isStepUnavailableRequest(
  * It also says what they *can* do, because a dead end that only
  * apologises is still a dead end.
  */
-export const STEP_UNAVAILABLE_HEADING = 'This Step is currently unavailable.'
+export const STEP_UNAVAILABLE_HEADING = 'This step is currently unavailable.'
 
+//: Lowercase "step", capitalised "Pathway", matching the member-facing
+//: voice around it — "Complete the previous step first", "Steps for
+//: this pathway are coming soon". A Pathway is a named thing in this
+//: product; a step is one part of one.
 export const STEP_UNAVAILABLE_BODY =
   'The creator may be updating its content. You can continue exploring'
-  + ' the other available Steps in this Pathway.'
+  + ' the other available steps in this Pathway.'

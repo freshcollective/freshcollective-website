@@ -264,13 +264,24 @@ describe('landing on a step that is no longer there', () => {
   test('the message is the agreed wording', () => {
     assert.equal(
       STEP_UNAVAILABLE_HEADING,
-      'This Step is currently unavailable.',
+      'This step is currently unavailable.',
     )
     assert.equal(
       STEP_UNAVAILABLE_BODY,
       'The creator may be updating its content. You can continue'
-      + ' exploring the other available Steps in this Pathway.',
+      + ' exploring the other available steps in this Pathway.',
     )
+  })
+
+  test('it speaks the way the pages around it do', () => {
+    // Lowercase "step", capitalised "Pathway". The member-facing
+    // surfaces either side say "Complete the previous step first" and
+    // "Steps for this pathway are coming soon"; a notice that
+    // capitalised Step mid-sentence would read as borrowed from
+    // somewhere else.
+    const text = `${STEP_UNAVAILABLE_HEADING} ${STEP_UNAVAILABLE_BODY}`
+    assert.doesNotMatch(text, /\bStep\b/)
+    assert.match(text, /\bPathway\b/)
   })
 
   test('it never says why, because the page does not know', () => {
