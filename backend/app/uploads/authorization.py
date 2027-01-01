@@ -509,28 +509,90 @@ def _authorise_media(user: User, file_path: str, db: Session) -> None:
             user, space, db,
         ),
     )
-    if use.pathways:
-        _require_access_to_any_pathway(user, use.pathways, space, db)
-        return
 
-    # Referenced, but only by work its author has not published.
+    # Is a *published* Gathering in this Collective also using this
+    # key as its header? Computed once, used as the one other source
+    # of legitimacy a Pathway reference does not already cover.
     #
-    # This is deliberately *stricter* than the member-only fallback
-    # below, and the distinction is the point: an unreferenced library
-    # image is in nobody's content, while this one is in content whose
-    # author has decided it is not ready. The step itself answers 404
-    # to a member; its pictures must not answer 200. Shared keys are
-    # unaffected — one published step, section banner or cover
-    # anywhere puts the key in ``use.pathways`` above and this branch
-    # is never reached.
-    if use.draft_only:
+    # "Published" — ``Event.is_published`` — deliberately, not merely
+    # "some Event row has this URL". That is the one filter
+    # ``list_events`` applies unconditionally, to members and
+    # strangers alike, before anything else narrows what they see;
+    # reusing it here is what keeps a Gathering still being prepared
+    # exactly as invisible through its image as it is through its own
+    # listing. Ticket price, capacity and booking type are
+    # deliberately not consulted — a Gathering's promotional image has
+    # never required having bought a ticket, in the dedicated
+    # ``event-thumbnails/`` namespace or here.
+    event_published = _is_a_published_event_thumbnail(space, file_path, db)
+
+    if use.pathways:
+        try:
+            _require_access_to_any_pathway(user, use.pathways, space, db)
+            return
+        except HTTPException:
+            # Every Pathway reference refused this viewer — a paid
+            # Pathway they have not bought, most often. That is not
+            # the last word if the *same* key is also a published
+            # Gathering's header: the two references are independent
+            # grants, and refusing one must not refuse the other. Only
+            # if neither grants it does this propagate.
+            if event_published:
+                _require_member_or_manager(user, space, db)
+                return
+            raise
+
+    # Referenced, but only by work its author has not published —
+    # *inside a Pathway*. That qualifier matters: ``use`` only ever
+    # looked at Pathway content, and a Gathering header has nothing to
+    # do with Step publication. An asset used by a draft step and
+    # *also* used as a published Gathering's header is legitimately
+    # visible via the second reference, and must not be refused
+    # because the first one happens to be unfinished — while an asset
+    # whose *only* other reference is a Gathering still being prepared
+    # gets no more latitude than the draft step itself did.
+    if use.draft_only and not event_published:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=_NOT_FOUND_DETAIL,
         )
 
-    # Nothing published it. An unreferenced Asset Library image is
-    # work in progress, and stays member-only.
+    # Nothing published it — inside a Pathway, and (if this point is
+    # reached with no Pathway reference at all) whether or not it also
+    # happens to be a Gathering's header makes no difference: an
+    # unreferenced Asset Library image and a Gathering-referenced one
+    # are both member-only here, via the same call.
     _require_member_or_manager(user, space, db)
+
+
+def _is_a_published_event_thumbnail(
+    space: Space, file_path: str, db: Session,
+) -> bool:
+    """Does some *published* Gathering in this Collective use this key
+    as its header image?
+
+    Matched the same way ``_authorise_event_thumbnail`` matches a
+    reference — on the constructed ``/api/uploads/{file_path}`` form,
+    since that is what ``Event.thumbnail_url`` stores whichever
+    endpoint wrote it — but narrower than that function's own check:
+    this additionally requires ``is_published``, because here the
+    question is not "may a member read *this* Gathering's own
+    thumbnail" (which ``_authorise_event_thumbnail`` has always
+    answered without asking) but "does this reference make a *shared*
+    asset visible on behalf of the Gathering" — and an unpublished
+    Gathering makes nothing visible on anyone's behalf, any more than
+    a draft Pathway step does.
+
+    Scoped to this Collective, like every other lookup in this module:
+    the key's slug segment already identifies the Space, and a
+    Gathering in a *different* Collective reusing the same Library
+    asset name is not this Collective's to vouch for.
+    """
+    full_url = f"/api/uploads/{file_path}"
+    return db.query(Event.id).filter(
+        Event.space_id == space.id,
+        Event.thumbnail_url == full_url,
+        Event.is_published.is_(True),
+    ).first() is not None
 
 
 @dataclass(frozen=True)

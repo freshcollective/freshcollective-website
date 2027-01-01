@@ -1144,6 +1144,15 @@ class EventCreateRequest(BaseModel):
         return sanitize_rich_text(v)
 
 
+class EventThumbnailReferenceRequest(BaseModel):
+    """Point a Gathering's header at an already-existing image — a
+    Media Library asset, or an external URL. ``None`` removes it.
+    Distinct from the multipart upload request: there is no file here,
+    by design — see ``routes.set_event_thumbnail_reference``."""
+
+    thumbnail_url: str | None = None
+
+
 class EventUpdateRequest(BaseModel):
     title: str | None = None
     description: str | None = None

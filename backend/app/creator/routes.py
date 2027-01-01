@@ -121,6 +121,7 @@ from app.creator.schemas import (
     BulkEventCreateResponse,
     EventCreateRequest,
     EventResponse,
+    EventThumbnailReferenceRequest,
     EventUpdateRequest,
     ManualBookingRequest,
     MemberActivePassOut,
@@ -2742,6 +2743,90 @@ def _is_media_library_asset(db: Session, url: str) -> bool:
             CreatorMediaAsset.file_url == url,
         )
     ).first() is not None
+
+
+def _set_image_reference(
+    db: Session,
+    *,
+    refetch,
+    get_url,
+    set_url,
+    new_url: str | None,
+):
+    """Point a stored-image column at an already-existing URL — a
+    Media Library asset, or a pasted external one — with no upload
+    involved.
+
+    Companion to ``_replace_stored_image`` for the case that helper
+    does not cover: ``ImagePickerField``'s "Assets" and "External URL"
+    tabs each hand back a URL string with nothing left to upload, and
+    its "Remove" button hands back ``None``. The safety shape is the
+    same, minus the slow part there is no longer anything to wait on:
+    read current state, write, commit, and only then consider deleting
+    the file the column used to hold — never a Media Library asset,
+    same guard as ``_replace_stored_image``. A single read-then-write
+    is the same concurrency shape every other field update in this
+    file already has; there is no slow operation in between for
+    another request's state to go stale against.
+    """
+    record = refetch()
+    previous = get_url(record)
+    if new_url == previous:
+        # Nothing changed — no write, and nothing to reconsider
+        # deleting. Reached when a creator picks the image their
+        # Gathering already shows.
+        return record
+    set_url(record, new_url)
+    db.commit()
+    db.refresh(record)
+    if previous and not _is_media_library_asset(db, previous):
+        delete_file(previous.removeprefix("/api/uploads/"))
+    return record
+
+
+def _validate_gathering_thumbnail_url(
+    db: Session, space: Space, url: str | None,
+) -> None:
+    """Refuse a Media Library key that does not belong to this
+    Collective.
+
+    ``ImagePickerField`` only ever offers a creator their own
+    Collective's library (it fetches ``/spaces/{slug}/media``, scoped
+    the same way), so this is defence in depth against a scripted
+    request rather than something the normal UI can trigger — the same
+    posture as every other server-side re-check in this codebase: the
+    client is never the authority on its own honesty.
+
+    Everything else — an external ``https://`` URL, one of this
+    endpoint's own ``event-thumbnails/…`` keys from a direct upload —
+    is accepted unchanged, matching the latitude Pathway and Series
+    covers already have through their own plain field updates. Only
+    the Library case is tightened here, because it is the only case
+    that names a specific, checkable owner.
+    """
+    if url is None:
+        return
+    rel = url.removeprefix("/api/uploads/")
+    if not rel.startswith("media/"):
+        return
+    parts = rel.split("/", 2)
+    if len(parts) < 2 or parts[1] != space.slug:
+        raise HTTPException(
+            status_code=403,
+            detail="That image does not belong to this Collective.",
+        )
+    exists = db.query(CreatorMediaAsset.id).filter(
+        CreatorMediaAsset.space_id == space.id,
+        or_(
+            CreatorMediaAsset.storage_path == rel,
+            CreatorMediaAsset.file_url == url,
+        ),
+    ).first() is not None
+    if not exists:
+        raise HTTPException(
+            status_code=404,
+            detail="That Media Library image could not be found.",
+        )
 
 
 @router.post("/spaces/{slug}/cover", response_model=SpaceDetail)
@@ -6655,6 +6740,57 @@ def upload_event_thumbnail(
     return _event_to_dict(event, booked_count)
 
 
+@router.patch(
+    "/spaces/{slug}/events/{event_id}/thumbnail",
+    response_model=EventResponse,
+)
+def set_event_thumbnail_reference(
+    slug: str,
+    event_id: str,
+    body: EventThumbnailReferenceRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_verified_creator_user),
+) -> dict:
+    """Point a Gathering's header at an already-existing image — a
+    Media Library asset a creator picked, or a URL pasted through
+    ``ImagePickerField``'s External URL tab — with no upload and no
+    storage write at all.
+
+    Companion to ``upload_event_thumbnail``: that endpoint receives
+    bytes and writes them to storage; this one only ever changes which
+    URL the Gathering points at. A cover reused across every session
+    of a 25-Gathering Series costs one write per Gathering, whichever
+    endpoint sets it — never a second copy of the file.
+    """
+    space = _get_managed_space(slug, current_user, db)
+    _validate_gathering_thumbnail_url(db, space, body.thumbnail_url)
+
+    def _refetch() -> Event:
+        sp = _get_managed_space(slug, current_user, db)
+        ev = (
+            db.query(Event)
+            .filter(Event.id == event_id, Event.space_id == sp.id)
+            .first()
+        )
+        if not ev:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        return ev
+
+    event = _set_image_reference(
+        db,
+        refetch=_refetch,
+        get_url=lambda ev: ev.thumbnail_url,
+        set_url=lambda ev, url: setattr(ev, "thumbnail_url", url),
+        new_url=body.thumbnail_url,
+    )
+    booked_count = (
+        db.query(func.count(EventBooking.id))
+        .filter(EventBooking.event_id == event.id, EventBooking.status == "confirmed")
+        .scalar()
+    ) or 0
+    return _event_to_dict(event, booked_count)
+
+
 @router.delete("/spaces/{slug}/events/{event_id}/thumbnail", status_code=204)
 def remove_event_thumbnail(
     slug: str,
@@ -6662,16 +6798,25 @@ def remove_event_thumbnail(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_verified_creator_user),
 ) -> None:
-    """Remove the thumbnail image from an event."""
+    """Remove the thumbnail image from an event.
+
+    The working file is only considered for deletion *after* the
+    column is cleared, and never when it is a Media Library asset —
+    the same two guarantees ``_replace_stored_image`` and
+    ``_set_image_reference`` give the endpoints that set this column,
+    now given to the one that clears it. Before this, a Gathering
+    header chosen from the Library would have had its shared file
+    deleted on Remove, exactly the FC-API-12 defect class this mirrors.
+    """
     space = _get_managed_space(slug, current_user, db)
     event = db.query(Event).filter(Event.id == event_id, Event.space_id == space.id).first()
     if not event:
         raise HTTPException(status_code=404, detail="Event not found.")
-    if event.thumbnail_url:
-        old_rel = event.thumbnail_url.removeprefix("/api/uploads/")
-        delete_file(old_rel)
+    previous = event.thumbnail_url
     event.thumbnail_url = None
     db.commit()
+    if previous and not _is_media_library_asset(db, previous):
+        delete_file(previous.removeprefix("/api/uploads/"))
 
 
 @router.post("/spaces/{slug}/events/{event_id}/cancel", response_model=EventResponse)
