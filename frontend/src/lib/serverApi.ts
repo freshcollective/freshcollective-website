@@ -225,8 +225,18 @@ export const getSpacePathways = cache(async (slug: string) => {
 // backend/app/spaces/_series_member_routes.py.
 // ---------------------------------------------------------------------------
 
-export const getSpaceGatheringSeries = cache(async (slug: string) => {
-  const res = await fetchWithSession(`/api/spaces/${slug}/gathering-series`)
+/**
+ * ``scope`` mirrors ``getCreatorGatheringSeriesList``: ``upcoming``
+ * for scheduled and running Series, ``archive`` for Series that have
+ * naturally finished, omitted for every published Series unfiltered
+ * (the pre-``scope`` behaviour, kept for any other caller). The
+ * classification is the server's — see ``services/series_lifecycle``.
+ */
+export const getSpaceGatheringSeries = cache(async (
+  slug: string, scope?: 'upcoming' | 'archive',
+) => {
+  const query = scope ? `?scope=${scope}` : ''
+  const res = await fetchWithSession(`/api/spaces/${slug}/gathering-series${query}`)
   if (!res.ok) return []
   return res.json()
 })

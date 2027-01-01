@@ -1,5 +1,6 @@
 /**
- * Classifying Gathering Series and their occurrences for Creator Studio.
+ * Classifying Gathering Series and their occurrences, for Creator
+ * Studio and the member-facing Gatherings pages alike.
  *
  * The lifecycle itself is decided by the server — see
  * `backend/app/services/series_lifecycle.py`, which derives it at read
@@ -94,4 +95,47 @@ export function seriesOccurrenceCount(
   events: readonly PossibleOccurrence[],
 ): number {
   return events.filter((e) => !isStandaloneGathering(e)).length
+}
+
+/**
+ * The member-facing version of the same question, for a viewer who
+ * cannot necessarily reach every Series a Gathering names.
+ *
+ * Creator Studio can treat any `series_id` as "reachable through the
+ * Series card" because a creator's own Series list has no status
+ * gate — every Series they manage has a working detail page. A
+ * member does not get that for free: the member Series detail
+ * endpoint 404s on anything that is not `published`
+ * (`_get_published_series`), so a Gathering whose parent Series is a
+ * draft, or was explicitly archived, names a Series the member simply
+ * cannot open. Hiding that Gathering anyway would not de-duplicate it
+ * against a card shown elsewhere — it would make it vanish outright.
+ *
+ * `visibleSeriesIds` is the set of Series actually present in the
+ * list being rendered alongside these Gatherings (e.g. the Series
+ * returned for the same `?scope=archive` request) — only a Gathering
+ * whose Series is genuinely on the page gets folded into that card.
+ */
+export function isStandaloneAmong(
+  event: PossibleOccurrence,
+  visibleSeriesIds: ReadonlySet<string>,
+): boolean {
+  return !event.series_id || !visibleSeriesIds.has(event.series_id)
+}
+
+/** Split a list into what belongs outside the visible Series cards. */
+export function standaloneAmong<T extends PossibleOccurrence>(
+  events: readonly T[],
+  visibleSeriesIds: ReadonlySet<string>,
+): T[] {
+  return events.filter((e) => isStandaloneAmong(e, visibleSeriesIds))
+}
+
+/** How many of a list are occurrences reachable through one of the
+ *  visible Series cards. */
+export function occurrenceCountAmong(
+  events: readonly PossibleOccurrence[],
+  visibleSeriesIds: ReadonlySet<string>,
+): number {
+  return events.filter((e) => !isStandaloneAmong(e, visibleSeriesIds)).length
 }

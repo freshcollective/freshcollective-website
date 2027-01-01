@@ -48,7 +48,7 @@ export default async function SpaceEventsPage({ params }: Props) {
     getSpaceEvents(slug, 'archive'),
     getSpaceMembers(slug),
     getMySpaceAccess(slug),
-    getSpaceGatheringSeries(slug),
+    getSpaceGatheringSeries(slug, 'upcoming'),
   ]) as [
     SpaceResponse | null, EventSummary[], EventSummary[], MemberProfile[],
     SpaceAccessStatus | null, SeriesSummary[],

@@ -4,10 +4,13 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 
 import {
+  isStandaloneAmong,
   isStandaloneGathering,
+  occurrenceCountAmong,
   seriesLifecycleLabel,
   seriesLifecycleStyle,
   seriesOccurrenceCount,
+  standaloneAmong,
   standaloneGatherings,
 } from './seriesArchive.ts'
 
@@ -248,5 +251,53 @@ describe('one Series card, both views', () => {
         `${path} is not a responsive Series grid`,
       )
     }
+  })
+})
+
+describe('which Gatherings are standalone, for a member who cannot reach every Series', () => {
+  it('a Gathering whose Series is on the visible page is not standalone', () => {
+    const visible = new Set(['es_1'])
+    assert.equal(isStandaloneAmong({ series_id: 'es_1' }, visible), false)
+  })
+
+  it('a Gathering with no Series at all is standalone', () => {
+    const visible = new Set(['es_1'])
+    assert.equal(isStandaloneAmong({}, visible), true)
+  })
+
+  it('a Gathering whose Series is NOT on the visible page stays standalone', () => {
+    // The member-specific case: the parent Series is a draft, or was
+    // explicitly archived, so there is no card for this occurrence to
+    // be reached through. Hiding it would not de-duplicate it against
+    // anything — it would make it vanish.
+    const visible = new Set(['es_1'])
+    assert.equal(isStandaloneAmong({ series_id: 'es_unreachable' }, visible), true)
+  })
+
+  it('splits a mixed list against the visible set', () => {
+    const visible = new Set(['es_1'])
+    const events = [
+      { id: 'a' },
+      { id: 'b', series_id: 'es_1' },
+      { id: 'c', series_id: 'es_unreachable' },
+      { id: 'd', series_id: 'es_1' },
+    ]
+    assert.deepEqual(
+      standaloneAmong(events, visible).map((e) => e.id), ['a', 'c'],
+    )
+    assert.equal(occurrenceCountAmong(events, visible), 2)
+  })
+
+  it('an empty visible set hides nothing', () => {
+    const events = [{ id: 'a', series_id: 'es_1' }, { id: 'b' }]
+    assert.deepEqual(
+      standaloneAmong(events, new Set()).map((e) => e.id), ['a', 'b'],
+    )
+    assert.equal(occurrenceCountAmong(events, new Set()), 0)
+  })
+
+  it('handles an empty event list', () => {
+    assert.deepEqual(standaloneAmong([], new Set(['es_1'])), [])
+    assert.equal(occurrenceCountAmong([], new Set(['es_1'])), 0)
   })
 })

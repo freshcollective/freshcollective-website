@@ -30,7 +30,7 @@ interface SeriesAccessSummary {
   option_name: string | null
 }
 
-interface SeriesSummary {
+export interface SeriesSummary {
   id: string
   slug: string
   title: string
@@ -127,7 +127,10 @@ export default function MemberGatheringsGrid({
 // Series card — Pathway-sibling visual language, Series metadata
 // ---------------------------------------------------------------------------
 
-function SeriesCard({
+/** Exported so the Past Gatherings archive can present a finished
+ *  Series with the same card — cover, title, date range, link — that
+ *  the main landing uses for a current or upcoming one. */
+export function SeriesCard({
   spaceSlug, series,
 }: {
   spaceSlug: string
