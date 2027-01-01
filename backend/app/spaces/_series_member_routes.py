@@ -538,6 +538,7 @@ def _count_total(series_id: str, db: Session) -> int:
 @router.get("/{slug}/gathering-series", response_model=list[SeriesSummary])
 def list_member_gathering_series(
     slug: str,
+    scope: str | None = None,
     db: Session = Depends(get_db),
     current_user: User | None = Depends(get_optional_user),
 ) -> list[SeriesSummary]:
@@ -547,6 +548,25 @@ def list_member_gathering_series(
     scoped and inherit the Space's own visibility). Each row
     carries a compact access summary so the landing cards can
     render "You have Activate access" without a second call.
+
+    ``scope`` mirrors the creator-side list and ``list_events``:
+
+      ``upcoming`` — scheduled and running Series: what belongs on
+                     the member Gatherings landing.
+      ``archive``  — Series that have naturally finished (their
+                     calendar end date has passed in the Collective's
+                     own timezone), most recently finished first. This
+                     is presentation only — a finished Series' stored
+                     ``status`` stays ``published``.
+      omitted      — every published Series, unfiltered, which is
+                     what this endpoint returned before ``scope``
+                     existed and what other callers still get.
+
+    Explicitly ``archived`` Series never appear here in any scope —
+    the base query below only ever sees ``status == "published"``
+    rows, so an archived Series (put away by a creator, not merely
+    finished) keeps its existing member-invisible behaviour
+    unchanged, same as a draft.
 
     Weekly-usage count is deliberately omitted here to keep the
     list cheap when a Collective has many Series — it's only
@@ -567,6 +587,43 @@ def list_member_gathering_series(
     )
     if not series_rows:
         return []
+
+    if scope in ("upcoming", "archive"):
+        from app.services.series_lifecycle import (
+            COMPLETED,
+            archive_sort_key,
+            classify_series,
+        )
+
+        lifecycles = {
+            s.id: classify_series(
+                status=s.status, starts_at=s.starts_at, ends_at=s.ends_at,
+                now=now, timezone=space.timezone,
+            )
+            for s in series_rows
+        }
+        if scope == "upcoming":
+            series_rows = [
+                s for s in series_rows if lifecycles[s.id] != COMPLETED
+            ]
+        else:
+            # Only naturally-finished Series — never ``archived``,
+            # which the base query above has already excluded, but
+            # the explicit check here keeps this endpoint's own
+            # member-visibility rule from drifting if that query
+            # ever changes independently of this filter.
+            series_rows = [
+                s for s in series_rows if lifecycles[s.id] == COMPLETED
+            ]
+            series_rows.sort(
+                key=lambda s: archive_sort_key(
+                    lifecycle=lifecycles[s.id], ends_at=s.ends_at,
+                    starts_at=s.starts_at, updated_at=s.updated_at,
+                ),
+                reverse=True,
+            )
+        if not series_rows:
+            return []
 
     # Bulk-check purchasable options presence — one SELECT rather
     # than one per Series. Materialise `EXISTS` per series_id.

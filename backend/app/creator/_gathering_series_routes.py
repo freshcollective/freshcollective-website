@@ -216,7 +216,8 @@ def list_gathering_series(
     now = _dt.utcnow()
     lifecycles = {
         s.id: classify_series(
-            status=s.status, starts_at=s.starts_at, ends_at=s.ends_at, now=now,
+            status=s.status, starts_at=s.starts_at, ends_at=s.ends_at,
+            now=now, timezone=space.timezone,
         )
         for s in rows
     }

@@ -29,11 +29,35 @@ it never becomes completed on its own, and a creator who wants it out
 of the way archives it. That is also what keeps a Series with missing
 dates from disappearing: with nothing to compare, it stays in
 Upcoming, where it can be found and fixed.
+
+Local calendar dates, not UTC instants
+---------------------------------------
+``starts_at``/``ends_at`` are set from a bare ``<input type="date">``
+and stored as ``YYYY-MM-DDT00:00:00``/``YYYY-MM-DDT23:59:59`` with no
+zone of their own — a calendar marker, not an instant. (This is unlike
+``Event.starts_at``, which is a real instant stored as naive UTC.) A
+Series "finishes" at the end of its last calendar day *in the
+Collective's own timezone* — EMBODY's term ends at 23:59:59 in
+Melbourne, not in Greenwich. Comparing that marker against
+``datetime.utcnow()`` directly reads the wrong clock, and the error
+runs in different directions depending on the Collective's offset.
+For EMBODY, ahead of UTC, the bug runs *late*: Melbourne's 23:59:59 is
+already 12:59:59 UTC the same day, so the naive comparison keeps
+calling the term "running" for several more hours after it has
+genuinely finished on the Collective's own clock — which is exactly
+why Term 4 2026 was still showing as upcoming. A Collective behind
+UTC gets the opposite error, running *early*: its 23:59:59 falls on
+the *next* UTC day, so the naive comparison calls the term finished
+hours before it actually has. ``classify_series`` takes the
+Collective's ``timezone`` and reads ``now`` on that clock before
+comparing it against the calendar markers, so both sides of the
+comparison speak the same, local, language.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 #: Every value :func:`classify_series` can return.
 DRAFT = "draft"
@@ -56,18 +80,48 @@ ARCHIVE_LIFECYCLES = frozenset({COMPLETED, ARCHIVED})
 SCOPES = ("upcoming", "archive")
 
 
+def _local_now(now: datetime, timezone: str | None) -> datetime:
+    """``now`` — a UTC instant — as the Collective's naive wall clock.
+
+    Falls back to the platform default, then UTC, on a missing or bad
+    zone name: a Series list that cannot render is worse than one that
+    reads a handful of Series on the platform default clock. Mirrors
+    ``_space_tz``/``_local`` in ``app/creator/series_attendance.py``.
+    """
+    from app.core.config import settings
+
+    zone = None
+    for name in (timezone, getattr(settings, "platform_timezone", None)):
+        if not name:
+            continue
+        try:
+            zone = ZoneInfo(name)
+            break
+        except Exception:  # pragma: no cover — bad stored zone
+            continue
+    if zone is None:
+        zone = ZoneInfo("UTC")
+
+    aware = now.replace(tzinfo=ZoneInfo("UTC")) if now.tzinfo is None else now
+    return aware.astimezone(zone).replace(tzinfo=None)
+
+
 def classify_series(
     *,
     status: str | None,
     starts_at: datetime | None,
     ends_at: datetime | None,
     now: datetime,
+    timezone: str | None = None,
 ) -> str:
     """Which lifecycle a Series is in. See the module docstring.
 
     ``status`` wins over dates in both directions: an archived Series
     with future sessions is archived, and a draft with past dates is
-    still a draft. Only a *published* Series is classified by time.
+    still a draft. Only a *published* Series is classified by time —
+    and only once ``now`` has been read on the Collective's own clock
+    (``timezone``), since the dates being compared are calendar
+    markers in that same clock, not UTC instants.
     """
     stored = (status or "").strip().lower()
     if stored == ARCHIVED:
@@ -78,9 +132,10 @@ def classify_series(
     # Published. An unknown stored status is treated as published
     # rather than hidden — a row with a value this module has not met
     # must still be reachable.
-    if ends_at is not None and ends_at < now:
+    local_now = _local_now(now, timezone)
+    if ends_at is not None and ends_at < local_now:
         return COMPLETED
-    if starts_at is not None and starts_at > now:
+    if starts_at is not None and starts_at > local_now:
         return SCHEDULED
     return RUNNING
 
