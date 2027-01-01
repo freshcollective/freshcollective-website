@@ -34,7 +34,6 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
-from app.core.pool_telemetry import pool_context
 from app.models.platform import CommunityPost, ConversationChannel, Space
 from app.services.notification_service import trigger_mention, trigger_new_post
 
@@ -212,13 +211,7 @@ async def _loop() -> None:
     logger.info("scheduled_publisher loop starting (tick=%ss)", _TICK_SECONDS)
     while True:
         try:
-            # Labelled so the connections this tick takes are
-            # distinguishable from HTTP traffic in pool telemetry —
-            # this loop shares the web process's pool. The label
-            # propagates into the worker thread because
-            # ``asyncio.to_thread`` copies the context.
-            with pool_context("job:scheduled_publisher"):
-                await asyncio.to_thread(publish_due_posts_from_pool)
+            await asyncio.to_thread(publish_due_posts_from_pool)
         except Exception:
             logger.exception("scheduled_publisher loop iteration failed")
         await asyncio.sleep(_TICK_SECONDS)

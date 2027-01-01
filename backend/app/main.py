@@ -104,11 +104,6 @@ from app.comms.routes import (
 )
 from app.core.config import settings
 from app.core.observability import init_sentry
-from sqlalchemy.exc import TimeoutError as _SQLATimeoutError  # noqa: E402
-from app.core.pool_telemetry import (  # noqa: E402
-    record_pool_timeout as _record_pool_timeout,
-    set_pool_context as _set_pool_context,
-)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -219,94 +214,6 @@ app = FastAPI(
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
-
-
-# ---------------------------------------------------------------------------
-# FC-API-12 — pool timeout reporting
-# ---------------------------------------------------------------------------
-
-
-@app.exception_handler(_SQLATimeoutError)
-async def _pool_timeout_handler(request, exc: _SQLATimeoutError):
-    """Report pool state at the moment of refusal, then answer 503.
-
-    SQLAlchemy raises this when an acquisition waits out
-    ``pool_timeout``. Previously it surfaced as an unhandled 500 from
-    whichever query happened to be first on its request — which is how
-    FC-API-12 came to be filed against ``get_optional_user``, a frame
-    that holds nothing and merely asks first.
-
-    ``record_pool_timeout`` opens no connection, which is what makes it
-    safe to call here: the pool is by definition exhausted.
-
-    503 with ``Retry-After`` rather than 500: the request was valid and
-    would have succeeded moments earlier or later, and saying so lets
-    the BFF and any client distinguish overload from a defect.
-
-    ``Retry-After`` is sent on **safe methods only**. A pool timeout
-    usually means no connection was obtained and therefore nothing
-    happened — but not always: a handler that deliberately releases and
-    re-acquires mid-request (``_replace_stored_image`` is exactly that,
-    from the first FC-API-12 fix) can commit, return its connection,
-    and then be refused the second one. Retrying such a ``POST`` would
-    redo committed work. Nothing in this stack auto-retries today — the
-    BFF has no retry logic and ``fetch`` does not retry a 503 — so this
-    is insurance rather than a fix, and it makes the guarantee
-    structural instead of circumstantial.
-    """
-    # Reported once, inside ``record_pool_timeout``: one log line, one
-    # Sentry event (via the logging integration), the traceback
-    # preserved through ``exc``, and the snapshot attached as context.
-    # Deliberately not a second line here.
-    #
-    # The FULL path here, where the saturation and hold lines carry only
-    # a truncated prefix. A deliberate asymmetry, not an oversight: the
-    # high-frequency lines are grouped and must not accumulate content
-    # identifiers, while this one is rare, is the diagnostic line, and
-    # is useless without knowing which request was actually refused. The
-    # key it may contain is a filename under a Collective slug — not a
-    # credential, and already present in Render's own request log. The
-    # presigned URL is the sensitive artefact, and that is never logged.
-    _record_pool_timeout(
-        what=f"{request.method} {request.url.path}", exc=exc,
-    )
-    safe = request.method.upper() in ("GET", "HEAD", "OPTIONS")
-    return JSONResponse(
-        status_code=503,
-        headers={"Retry-After": "5"} if safe else {},
-        content={
-            "detail": (
-                "The service is briefly at capacity. Nothing has been "
-                "lost — please try again in a moment."
-            ),
-        },
-    )
-
-
-@app.middleware("http")
-async def label_pool_context(request, call_next):
-    """Name this request so any connection it takes is attributable.
-
-    Set *before* the endpoint runs, which is the only moment that is
-    any use — a label applied afterwards would arrive after every
-    checkout it was meant to describe.
-
-    Grouped to the first two path segments (``GET /api/uploads``)
-    rather than the full path. Two reasons, and the first is not
-    performance: the full path of a media request *is* the storage key,
-    so labelling with it would write content identifiers into every
-    saturation log line. Truncating keeps the label free of
-    identifiers. It also groups — twenty images on one page become
-    twenty observations of one label instead of twenty labels.
-
-    The route template would be the ideal label, but routing happens
-    inside ``call_next`` and is therefore not yet known here.
-    """
-    path = request.url.path
-    segments = [s for s in path.split("/") if s][:2]
-    grouped = "/" + "/".join(segments) if segments else "/"
-    _set_pool_context(f"{request.method} {grouped}")
-    return await call_next(request)
 
 # ---------------------------------------------------------------------------
 # CORS — must be configured before routes are registered

@@ -93,7 +93,6 @@ from sqlalchemy.orm import Session
 
 from app.core import storage
 from app.core.database import SessionLocal
-from app.core.pool_telemetry import pool_context
 from app.models.offering import (
     OfferingFile,
     OfferingFileValidationStatus as FVS,
@@ -555,8 +554,7 @@ async def _loop() -> None:
         try:
             # ``to_thread`` is what keeps inspection off the event loop.
             # Everything inside is synchronous and blocking by design.
-            with pool_context("job:offering_validation_worker"):
-                await asyncio.to_thread(sweep_once)
+            await asyncio.to_thread(sweep_once)
         except Exception:
             logger.exception("offering_validation_worker iteration failed")
         await asyncio.sleep(_TICK_SECONDS)
