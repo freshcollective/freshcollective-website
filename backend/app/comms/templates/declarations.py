@@ -911,6 +911,15 @@ _system(
     "A member whose plan never started",
     "States that nothing was charged and no access was granted.",
 )
+_system(
+    "purchase.collected_not_delivered.email_transactional",
+    "purchase.collected_not_delivered",
+    "Payment taken but purchase not completed",
+    "A member whose payment was collected and who received nothing",
+    "States that money was taken, nothing was delivered, and no "
+    "refund has been made. A creator rewording any of those three "
+    "would be rewording a financial fact they do not control.",
+)
 # ── Paid Collective membership ───────────────────────────────────────
 # System, not editable, and for the same reason as the creator
 # subscription family: every one of these states a money or access fact

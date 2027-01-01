@@ -334,6 +334,63 @@ def emit_first_payment_failed(
 
 
 @_safe_emit
+def emit_collected_not_delivered(
+    db: Session,
+    *,
+    user: User,
+    plan: PurchasePlan,
+    payment_option: PaymentOption | None,
+    amount_cents: int | None,
+    currency: str | None,
+    further_payments_stopped: bool,
+) -> "CommunicationEvent | None":
+    """F2 — the money was taken and the purchase delivered nothing.
+
+    Distinct from both neighbours, and neither could be reused:
+    ``first_payment_failed`` states that nothing was charged, and
+    ``collective.membership.purchase_undeliverable`` states that a
+    refund is on its way. Here the opposite of each is true.
+
+    ``further_payments_stopped`` must come from a **confirmed**
+    provider cancellation, never from having attempted one. The
+    template only reassures when it is True, because on a provider
+    failure the schedule really is still live and a promise that it
+    is not would be discovered to be false at the next instalment.
+
+    Dedupe is keyed on the plan, like ``first_payment_failed`` and for
+    a stronger reason here: a first invoice can be delivered more than
+    once, and if the schedule cancellation failed the plan stays live,
+    so a redelivery reaches this branch again. One plan that could not
+    be delivered is one message, however many times Stripe tells us
+    about it.
+
+    Carries no reason code. Why the member became ineligible is a
+    creator's moderation decision and is not a member's billing
+    correspondence.
+    """
+    from app.comms import Source, emit as comms_emit
+    ctx = resolve_context(db, user=user, payment_option=payment_option)
+    payload = {
+        "first_name":               ctx.first_name,
+        "experience_name":          ctx.experience_name,
+        "amount_cents":             amount_cents,
+        "currency":                 currency,
+        "further_payments_stopped": bool(further_payments_stopped),
+    }
+    return comms_emit(
+        db,
+        event_type="purchase.collected_not_delivered",
+        source_type=Source.FRESH_COLLECTIVE,
+        actor_user_id=user.id,
+        subject_type="purchase_plan",
+        subject_id=plan.id,
+        context={"plan_id": plan.id},
+        payload=payload,
+        dedupe_key=f"collected_not_delivered:{plan.id}",
+    )
+
+
+@_safe_emit
 def emit_access_suspended(
     db: Session,
     *,

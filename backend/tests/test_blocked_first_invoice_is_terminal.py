@@ -232,14 +232,86 @@ class TestTheTerminalStateHolds:
         db.refresh(primed_plan.plan)
         assert primed_plan.plan.status == PurchasePlanStatus.cancelled
 
-        before = len(_txns_for(db, primed_plan))
         _fire_first_invoice(db, primed_plan)      # a second, later invoice
         db.refresh(primed_plan.plan)
-
         assert primed_plan.plan.status == PurchasePlanStatus.cancelled
-        assert len(_txns_for(db, primed_plan)) == before, (
-            "a later invoice on a terminal plan created a new transaction"
+
+    def test_a_late_invoice_is_recorded_rather_than_discarded(
+        self, db, primed_plan,
+    ):
+        """Refusing to grant is not a reason to refuse to record.
+
+        An earlier draft of this file asserted the opposite — that a
+        late invoice created no transaction at all. That was the wrong
+        instinct: Stripe has the member's money either way, and a
+        payment that exists only in an ERROR log is a payment nobody
+        reconciles. It is written like any other instalment and marked
+        ``blocked``, which is already the state meaning "collected,
+        delivered nothing".
+        """
+        _make_ineligible(db, primed_plan)
+        with patch(CANCEL_TARGET):
+            _fire_first_invoice(db, primed_plan)
+        before = len(_txns_for(db, primed_plan))
+
+        _fire_first_invoice(db, primed_plan, amount=3300)
+
+        rows = _txns_for(db, primed_plan)
+        assert len(rows) == before + 1
+        late = max(rows, key=lambda r: r.created_at)
+        assert late.fulfilment_status == PaymentFulfilmentStatus.blocked
+        assert late.fulfilment_blocked_reason == "plan_cancelled_late_invoice"
+        assert late.gross_amount_cents == 3300
+        assert late.status == PaymentTransactionStatus.succeeded
+
+    def test_the_late_record_is_not_payable(self, db, primed_plan):
+        """The reason one word does all the work: ``blocked`` already
+        keeps a row out of the manual batch and out of Connect
+        transfers, so recording the money cannot leak it to a creator
+        for a purchase that delivered nothing."""
+        from app.services.payout_batch_orchestration import (
+            compute_payable_summary,
         )
+
+        _make_ineligible(db, primed_plan)
+        with patch(CANCEL_TARGET):
+            _fire_first_invoice(db, primed_plan)
+        _fire_first_invoice(db, primed_plan, amount=3300)
+
+        summary = compute_payable_summary(
+            db, creator_user_id=primed_plan.creator.id, currency="AUD",
+        )
+        assert summary["payable_cents"] == 0
+
+    def test_a_truly_duplicate_delivery_records_once(
+        self, db, primed_plan,
+    ):
+        """Same invoice id twice — a redelivery, not a new payment. The
+        recorder is keyed on the invoice for exactly this, because the
+        situation that produces a late invoice is by definition one
+        where Stripe retries.
+        """
+        _make_ineligible(db, primed_plan)
+        with patch(CANCEL_TARGET):
+            _fire_first_invoice(db, primed_plan)
+
+        late = _invoice(
+            invoice_id="in_the_same_one_twice",
+            subscription_id=primed_plan.subscription_id,
+            amount=3300,
+        )
+        for _ in range(2):
+            handle_invoice_payment_succeeded(
+                late, db,
+                provider_event_id=f"evt_{uuid.uuid4().hex}",
+                event_livemode=False,
+            )
+
+        matching = [
+            r for r in _txns_for(db, primed_plan)
+            if r.provider_invoice_id == "in_the_same_one_twice"
+        ]
+        assert len(matching) == 1
 
     def test_restored_eligibility_does_not_revive_it(self, db, primed_plan):
         """Approved explicitly: the cancelled schedule is not revived if
@@ -417,3 +489,197 @@ class TestEligiblePurchasesAreUnaffected:
             .filter(AccessPass.user_id == primed_plan.member.id)
             .count() == 1
         )
+
+
+# ---------------------------------------------------------------------------
+# The member is told — F2's last requirement
+# ---------------------------------------------------------------------------
+#
+# Split deliberately into two levels, because the test harness cannot
+# carry one end-to-end assertion honestly.
+#
+# Every backend test runs inside one transaction with savepoints. The
+# blocked branch commits the block *first* — on purpose, so the durable
+# record that the money bought nothing survives a provider failure a
+# line later — and that commit closes the harness's outer transaction
+# context. ``comms.emit`` then opens a SAVEPOINT for its dedupe insert
+# and raises ``Can't operate on closed transaction``. In production,
+# where the session is not wrapped that way, the same sequence is
+# ordinary.
+#
+# Rather than weaken the handler to suit the harness, or write one test
+# that passes for the wrong reason, the two halves are asserted where
+# each can be asserted truthfully:
+#
+#   1. **Wiring** — the handler calls the emitter, once, with the right
+#      arguments. This is where ``further_payments_stopped`` is pinned
+#      to a *confirmed* cancellation, which is the half that could tell
+#      a member a lie.
+#   2. **Content** — the resolver and template are run against a real
+#      event. This is where the forbidden sentences are pinned.
+
+
+EMIT_TARGET = (
+    "app.services.purchase_lifecycle_emit.emit_collected_not_delivered"
+)
+
+
+class TestTheHandlerNotifiesTheBuyer:
+    def test_it_emits_once(self, db, primed_plan):
+        _make_ineligible(db, primed_plan)
+        with patch(CANCEL_TARGET), patch(EMIT_TARGET, return_value=None) as emit:
+            _fire_first_invoice(db, primed_plan)
+        emit.assert_called_once()
+        kwargs = emit.call_args.kwargs
+        assert kwargs["user"].id == primed_plan.member.id
+        assert kwargs["plan"].id == primed_plan.plan.id
+
+    def test_it_reports_the_amount_actually_collected(
+        self, db, primed_plan,
+    ):
+        """The figure comes off the transaction just written, not off
+        the plan's nominal instalment — they are the same here because
+        the handler refuses an invoice whose total disagrees with the
+        plan, which is itself worth knowing: a mismatched amount never
+        reaches this branch at all.
+        """
+        _make_ineligible(db, primed_plan)
+        with patch(CANCEL_TARGET), patch(EMIT_TARGET, return_value=None) as emit:
+            _fire_first_invoice(db, primed_plan)
+        kwargs = emit.call_args.kwargs
+        assert kwargs["amount_cents"] == 2000
+        assert kwargs["currency"] == "AUD"
+
+    def test_stopped_is_true_only_on_a_confirmed_cancellation(
+        self, db, primed_plan,
+    ):
+        _make_ineligible(db, primed_plan)
+        with patch(CANCEL_TARGET), patch(EMIT_TARGET, return_value=None) as emit:
+            _fire_first_invoice(db, primed_plan)
+        assert emit.call_args.kwargs["further_payments_stopped"] is True
+
+    def test_stopped_is_false_when_the_provider_refused(
+        self, db, primed_plan,
+    ):
+        """The assertion that stops the member being told their
+        payments have stopped while Stripe is still collecting."""
+        _make_ineligible(db, primed_plan)
+        with patch(CANCEL_TARGET, side_effect=RuntimeError("stripe down")), \
+                patch(EMIT_TARGET, return_value=None) as emit:
+            _fire_first_invoice(db, primed_plan)
+        assert emit.call_args.kwargs["further_payments_stopped"] is False
+
+    def test_an_eligible_purchase_sends_no_such_message(
+        self, db, primed_plan,
+    ):
+        with patch(EMIT_TARGET, return_value=None) as emit:
+            _fire_first_invoice(db, primed_plan)
+        emit.assert_not_called()
+
+    def test_a_comms_failure_does_not_undo_the_financial_record(
+        self, db, primed_plan,
+    ):
+        """The block and the cancellation are the load-bearing parts.
+        A raised exception here would make Stripe retry a webhook whose
+        financial work was already done."""
+        _make_ineligible(db, primed_plan)
+        with patch(CANCEL_TARGET), patch(
+            EMIT_TARGET, side_effect=RuntimeError("comms down"),
+        ):
+            _fire_first_invoice(db, primed_plan)
+
+        db.refresh(primed_plan.plan)
+        assert primed_plan.plan.status == PurchasePlanStatus.cancelled
+        txn = max(_txns_for(db, primed_plan), key=lambda r: r.created_at)
+        assert txn.fulfilment_status == PaymentFulfilmentStatus.blocked
+
+
+def _rendered(db, *, stopped: bool, amount=2000):
+    """Run the real resolver and the real template over a real event.
+
+    Built directly rather than through the handler, for the harness
+    reason described above. The payload is the one
+    ``emit_collected_not_delivered`` constructs.
+    """
+    from app.comms.models import CommunicationEvent
+    from app.comms.routing.resolvers.purchases import (
+        CollectedNotDeliveredResolver,
+    )
+    from app.comms.templates.purchases import (
+        CollectedNotDeliveredEmailTemplate,
+    )
+
+    event = CommunicationEvent(
+        id=f"ce_{uuid.uuid4().hex[:16]}",
+        event_type="purchase.collected_not_delivered",
+        topic_key="purchases", category_key="transactional",
+        source_type="fresh_collective", priority_hint="immediate",
+        actor_user_id="u_buyer",
+        payload={
+            "first_name": "Sam",
+            "experience_name": "Morning Practice",
+            "amount_cents": amount, "currency": "AUD",
+            "further_payments_stopped": stopped,
+        },
+    )
+    recipients = CollectedNotDeliveredResolver().resolve(db, event)
+    assert len(recipients) == 1, "the buyer is the only recipient"
+    assert recipients[0].user_id == "u_buyer"
+    return CollectedNotDeliveredEmailTemplate().render(
+        db, event, recipients[0],
+    ).body_text.lower()
+
+
+class TestWhatTheMessageSays:
+    def test_it_states_the_five_required_facts(self, db):
+        body = _rendered(db, stopped=True)
+        assert "went through" in body          # payment was collected
+        assert "weren't able to complete" in body
+        assert "no access has been granted" in body
+        assert "will be in touch" in body
+        assert "don't try to buy it again" in body
+
+    def test_it_names_the_amount_collected(self, db):
+        assert "aud 45.00" in _rendered(db, stopped=True, amount=4500)
+
+    def test_it_never_claims_a_refund(self, db):
+        """The single most damaging thing this email could say, and the
+        precise reason the nearest existing event could not be reused:
+        ``collective.membership.purchase_undeliverable`` opens with
+        "we're returning your payment in full"."""
+        body = _rendered(db, stopped=True)
+        assert "hasn't been refunded" in body
+        assert "on its way" not in body
+        assert "returning your payment" not in body
+        assert "refund of" not in body
+
+    def test_it_promises_payments_stopped_only_when_they_did(self, db):
+        assert "no further payments will be taken" in _rendered(
+            db, stopped=True,
+        )
+
+    def test_it_stays_silent_when_the_cancellation_failed(self, db):
+        """The schedule genuinely is still live. Saying otherwise would
+        be discovered false at the next instalment, so the sentence is
+        omitted rather than softened — while the rest of the message,
+        which the member needs either way, is unchanged."""
+        body = _rendered(db, stopped=False)
+        assert "no further payments" not in body
+        assert "no access has been granted" in body
+        assert "will be in touch" in body
+
+    def test_it_discloses_no_moderation_reason(self, db):
+        """Why the member became ineligible is the creator's decision
+        to communicate, not a billing email's. The reason code never
+        enters the payload, so it cannot leak through a later template
+        change either."""
+        body = _rendered(db, stopped=True)
+        for leak in ("removed", "banned", "blocked", "ineligible", "rejoin"):
+            assert leak not in body, f"email leaks {leak!r}"
+
+    def test_the_event_cannot_be_silenced_by_a_preference(self):
+        """Somebody's money was taken for something they did not get.
+        The only person who would not know is the person who paid."""
+        from app.comms.registry import TRANSACTIONAL_EVENT_TYPES
+
+        assert "purchase.collected_not_delivered" in TRANSACTIONAL_EVENT_TYPES

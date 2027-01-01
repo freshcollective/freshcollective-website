@@ -87,3 +87,16 @@ __all__ = [
     "is_temporary",
     "needs_a_decision",
 ]
+
+
+#: A paid invoice arrived for a plan that had already been cancelled —
+#: a late or out-of-order delivery, or Stripe collecting once more
+#: before a cancellation took effect. Money was taken and the plan is
+#: terminal, so nothing is granted for it.
+#:
+#: Neither ``TEMPORARY_`` nor ``INELIGIBLE_``, and deliberately so: a
+#: replay will not fix it (the plan is still cancelled) and readmitting
+#: the buyer will not either (the arrangement has ended). It is purely
+#: a money question — refund it, or deliver something for it by hand —
+#: which is why the value names the situation and prescribes nothing.
+TERMINAL_PLAN_CANCELLED = "plan_cancelled_late_invoice"

@@ -1109,7 +1109,35 @@ def list_payments(
     if stripe_mode:
         q = q.filter(PaymentTransaction.stripe_mode == stripe_mode)
     rows = q.order_by(PaymentTransaction.created_at.desc()).all()
-    return [PaymentTransactionOut.model_validate(r) for r in rows]
+
+    # Join the plan status in. One query for the page rather than one
+    # per row — the blocked filter can return a long list, and this
+    # runs on every call to the payments surface.
+    from app.models.purchase_plan import LIVE_PLAN_STATUSES, PurchasePlan
+
+    plan_ids = {r.purchase_plan_id for r in rows if r.purchase_plan_id}
+    plan_status: dict[str, str] = {}
+    if plan_ids:
+        plan_status = {
+            pid: (st.value if hasattr(st, "value") else str(st))
+            for pid, st in db.query(
+                PurchasePlan.id, PurchasePlan.status,
+            ).filter(PurchasePlan.id.in_(plan_ids)).all()
+        }
+
+    out: list[PaymentTransactionOut] = []
+    for r in rows:
+        item = PaymentTransactionOut.model_validate(r)
+        st = plan_status.get(r.purchase_plan_id) if r.purchase_plan_id else None
+        item.purchase_plan_status = st
+        # ``None``, not ``False``, when there is no plan: "no further
+        # collection" and "this was never an instalment purchase" are
+        # different answers and a reader should not have to infer which.
+        item.further_collection_possible = (
+            (st in LIVE_PLAN_STATUSES) if st is not None else None
+        )
+        out.append(item)
+    return out
 
 
 @router.get("/payments/ledger", response_model=list[LedgerRow])

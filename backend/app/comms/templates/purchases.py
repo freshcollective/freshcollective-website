@@ -789,6 +789,123 @@ class PurchaseRefundedInAppTemplate:
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# purchase.collected_not_delivered — F2: paid, and got nothing
+# ---------------------------------------------------------------------------
+#
+# The hardest message in this file to get right, because three
+# plausible sentences are all forbidden:
+#
+#   "We've refunded you"        — no refund has been issued. A webhook
+#                                 does not move money back.
+#   "Nothing further will be
+#    charged"                   — only true when the provider confirmed
+#                                 the cancellation, which can fail.
+#   "You were removed from X"   — a creator's moderation decision,
+#                                 never disclosed in a billing email.
+#
+# What is left is narrow and that is the point: we have your money, you
+# have nothing, we know, and a person is dealing with it. The one
+# instruction is not to buy again — because a second payment would
+# land in the same place as the first.
+
+_EVENT_COLLECTED_NOT_DELIVERED = "purchase.collected_not_delivered"
+
+
+@template_for(_EVENT_COLLECTED_NOT_DELIVERED, CHANNEL_EMAIL_TRANSACTIONAL)
+class CollectedNotDeliveredEmailTemplate:
+    key = "purchase.collected_not_delivered.email_transactional"
+    version = "v1"
+
+    def render(
+        self, db: Session, event: CommunicationEvent, recipient: ResolvedRecipient,
+    ) -> RenderedPayload:
+        ctx        = recipient.template_context
+        greeting   = _greeting(ctx.get("first_name"))
+        experience = (
+            (ctx.get("experience_name") or "").strip() or "your purchase"
+        )
+        amount     = _fmt_amount(ctx.get("amount_cents"), ctx.get("currency"))
+
+        subject = "We need to sort out your payment"
+
+        opening = (
+            f"Your payment for {experience} went through, but we weren't "
+            "able to complete the purchase."
+        )
+        # The amount is included only when we have it. Stating a figure
+        # we are unsure of would be worse than stating none.
+        state = (
+            (
+                f"We've received {amount} and no access has been granted. "
+                "The payment hasn't been refunded."
+                if amount else
+                "We've received your payment and no access has been "
+                "granted. The payment hasn't been refunded."
+            )
+        )
+        # Conditional, and never softened. If the provider cancellation
+        # failed the schedule genuinely is still live, and the member is
+        # better served by silence on the point than by a promise that
+        # turns out to be false next week.
+        stopped = (
+            "No further payments will be taken."
+            if ctx.get("further_payments_stopped") else None
+        )
+        next_step = (
+            "We're reviewing this now and will be in touch with what "
+            "happens next. Please don't try to buy it again in the "
+            "meantime — it would run into the same problem, and we'd "
+            "then have two payments to sort out instead of one."
+        )
+
+        paragraphs = [p for p in (opening, state, stopped, next_step) if p]
+        body_text = greeting + "\n\n" + "\n\n".join(paragraphs)
+        body_html = render_email_shell(
+            db=db,
+            preheader=opening,
+            heading=subject,
+            greeting=greeting,
+            body_paragraphs=paragraphs,
+            action=None,
+            show_preferences_link=_SHOW_PREFS,
+        )
+        return RenderedPayload(
+            to="",
+            subject=subject,
+            body_html=body_html,
+            body_text=body_text,
+            metadata={"notification_type": "collected_not_delivered"},
+        )
+
+
+@template_for(_EVENT_COLLECTED_NOT_DELIVERED, CHANNEL_IN_APP)
+class CollectedNotDeliveredInAppTemplate:
+    key = "purchase.collected_not_delivered.in_app"
+    version = "v1"
+
+    def render(
+        self, db: Session, event: CommunicationEvent, recipient: ResolvedRecipient,
+    ) -> RenderedPayload:
+        ctx        = recipient.template_context
+        experience = (
+            (ctx.get("experience_name") or "").strip() or "your purchase"
+        )
+        return RenderedPayload(
+            to="",
+            subject=f"Payment needs sorting out — {experience}",
+            body_text=(
+                "Your payment went through but the purchase couldn't be "
+                "completed. No access has been granted and nothing has "
+                "been refunded yet. We're reviewing it and will be in "
+                "touch."
+            ),
+            metadata={
+                "notification_type": "collected_not_delivered",
+            },
+        )
+
+
 # purchase.first_payment_failed — the plan never started
 # ---------------------------------------------------------------------------
 #

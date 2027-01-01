@@ -258,15 +258,46 @@ class TestClassifyingTheReason:
 
     def test_nothing_cancels_a_plan_from_a_reason(self):
         """The rule the whole design rests on: the column informs a
-        human decision, it does not make one."""
-        import inspect
-        import re
+        human decision, it does not make one.
 
-        code = re.sub(
-            r'"""[\s\S]*?"""', "", inspect.getsource(fbr),
+        Checked over the parse tree rather than the text. The original
+        version searched the source for the substrings "cancel",
+        "stripe", "refund" and "PurchasePlan", which banned the *word*
+        instead of the act — and duly failed the moment a reason was
+        added for a late invoice on a cancelled plan
+        (``TERMINAL_PLAN_CANCELLED``), whose name describes a
+        situation and does nothing at all.
+
+        What must stay true is structural and is what is asserted: the
+        module imports nothing, so it cannot reach a provider or a
+        model, and it makes no call to anything that acts.
+        """
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(fbr))
+
+        imports = [
+            n for n in ast.walk(tree)
+            if isinstance(n, (ast.Import, ast.ImportFrom))
+        ]
+        assert imports == [], (
+            "fulfilment_block_reasons imports something; it is a "
+            "vocabulary module and must not be able to act"
         )
-        for forbidden in ("cancel", "stripe", "refund", "PurchasePlan"):
-            assert forbidden not in code.lower()
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            target = node.func
+            name = (
+                target.attr if isinstance(target, ast.Attribute)
+                else getattr(target, "id", "")
+            )
+            assert not any(
+                bad in name.lower()
+                for bad in ("cancel", "stripe", "refund")
+            ), f"the module calls {name!r}"
 
 
 # ---------------------------------------------------------------------------

@@ -971,6 +971,99 @@ def _attempt_instalment_transfer(db: Session, *, invoice: dict) -> None:
         )
 
 
+def _record_late_invoice_on_terminal_plan(
+    db, *, plan, invoice, invoice_id: str,
+) -> None:
+    """A paid invoice arrived for a plan that is already cancelled.
+
+    The terminal guard above refuses to grant anything for it, and that
+    part is not negotiable: reviving a cancelled plan from an
+    out-of-order webhook would hand back access that a blocked first
+    invoice or an operator had already refused.
+
+    But refusing to *grant* is not a reason to refuse to *record*.
+    Stripe has the member's money either way, and a payment that exists
+    only in an ERROR log is a payment nobody will reconcile. So the
+    transaction is written like any other — same amounts, same fee
+    arithmetic, same provider ids — and marked ``blocked``, which is
+    the state that already means "collected, delivered nothing". That
+    one word does the rest of the work: it keeps the row out of the
+    manual payout batch and out of Connect transfers, and puts it in
+    the admin surface's blocked filter beside every other payment
+    awaiting a human.
+
+    Idempotent on the invoice id, because the situation that produces
+    this is by definition a redelivery.
+    """
+    if not invoice_id:
+        return
+    existing = (
+        db.query(PaymentTransaction)
+        .filter(PaymentTransaction.provider_invoice_id == invoice_id)
+        .first()
+    )
+    if existing is not None:
+        logger.info(
+            "FIP2 invoice: late invoice=%s on cancelled plan=%s already "
+            "recorded as txn=%s; nothing to do.",
+            invoice_id, plan.id, existing.id,
+        )
+        return
+
+    now = datetime.utcnow()
+    gross = _sfield(invoice, "total") or 0
+    bps = plan.platform_fee_basis_points or 0
+    platform_fee = round(gross * bps / 10000)
+    txn = PaymentTransaction(
+        id=str(uuid.uuid4()),
+        transaction_type=PaymentTransactionType.member_payment_option_purchase,
+        status=PaymentTransactionStatus.succeeded,
+        payment_provider=PaymentProvider.stripe,
+        # The whole point of the row. Collected, nothing delivered.
+        fulfilment_status=PaymentFulfilmentStatus.blocked,
+        fulfilment_blocked_reason=_fbr.TERMINAL_PLAN_CANCELLED,
+        payer_user_id=plan.member_user_id,
+        creator_user_id=plan.creator_user_id,
+        space_id=plan.space_id,
+        creator_plan_id=plan.creator_plan_id,
+        currency=plan.currency,
+        gross_amount_cents=gross,
+        platform_fee_basis_points=bps,
+        platform_fee_cents=platform_fee,
+        net_creator_amount_cents=gross - platform_fee,
+        net_platform_amount_cents=platform_fee,
+        provider_invoice_id=invoice_id,
+        provider_subscription_id=_sfield(invoice, "subscription"),
+        provider_charge_id=_sfield(invoice, "charge"),
+        provider_payment_intent_id=_sfield(invoice, "payment_intent"),
+        payment_option_id=plan.payment_option_id,
+        payment_option_schedule_id=plan.payment_option_schedule_id,
+        purchase_plan_id=plan.id,
+        stripe_mode=plan.stripe_mode,
+        # Inherited from the plan like every other instalment. The row
+        # will not be paid out while it is blocked, but if an operator
+        # resolves it by delivering something, it must settle the way
+        # its siblings did rather than by today's Connect state.
+        **finite_plan_lifecycle.plan_payout_fields(plan),
+        notes=(
+            f"Invoice {invoice_id} paid after plan {plan.id} was "
+            "cancelled. No access granted; awaiting financial "
+            "resolution."
+        ),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(txn)
+    db.commit()
+    logger.error(
+        "FIP2 invoice: plan=%s is CANCELLED but Stripe reports invoice=%s "
+        "paid. Granted nothing and left the plan terminal. Recorded as "
+        "txn=%s fulfilment_status=blocked for financial resolution — if "
+        "Stripe is still collecting, cancel the schedule there.",
+        plan.id, invoice_id, txn.id,
+    )
+
+
 def _do_invoice_succeeded(
     db: Session, *, invoice: dict, event_livemode: bool,
 ) -> None:
@@ -1027,12 +1120,8 @@ def _do_invoice_succeeded(
     # plan is still running, which is the impression this guard exists
     # to prevent.
     if plan.status == PurchasePlanStatus.cancelled:
-        logger.error(
-            "FIP2 invoice: plan=%s is CANCELLED but Stripe reports invoice=%s "
-            "paid. Granting nothing and leaving the plan terminal. The "
-            "schedule should already be cancelled — if Stripe is still "
-            "collecting, cancel it there and reconcile this payment.",
-            plan.id, invoice_id,
+        _record_late_invoice_on_terminal_plan(
+            db, plan=plan, invoice=invoice, invoice_id=invoice_id,
         )
         return
 
@@ -1331,8 +1420,67 @@ def _do_invoice_succeeded(
                 f"first_invoice_blocked:{_ineligible}"
             )[:250]
             plan.updated_at = now
-            db.commit()
             _stopped = True
+
+        # F2 — tell the member.
+        #
+        # Emitted *before* the commit, with the plan transition, so the
+        # two land together: an event promising "no further payments
+        # will be taken" must not survive a failed write of the
+        # cancellation that makes it true. ``emit`` opens a SAVEPOINT,
+        # which requires a live transaction — committing first and
+        # emitting after raises ``Can't operate on closed transaction``
+        # and the message is silently lost.
+        #
+        # ``_stopped`` is a *confirmed* provider cancellation, never an
+        # attempted one: the template only reassures when it is True.
+        #
+        # Never blocks the handler. A comms failure must not turn a
+        # recorded, contained financial state into an unhandled webhook
+        # that Stripe retries — the block is already committed above,
+        # and the admin surface reads the row, not this email.
+        _ev = None
+        try:
+            from app.models.user import User as _User
+            from app.services import purchase_lifecycle_emit as _ple
+
+            _member = (
+                db.query(_User).filter(_User.id == plan.member_user_id).first()
+            )
+            # Aliased: ``PaymentOption`` is bound locally elsewhere
+            # in this function, which makes the bare name local for
+            # the whole scope and unbound here.
+            from app.models.payment_option import (
+                PaymentOption as _PO,
+            )
+            _opt = (
+                db.query(_PO)
+                .filter(_PO.id == plan.payment_option_id)
+                .first()
+            )
+            if _member is not None:
+                _ev = _ple.emit_collected_not_delivered(
+                    db, user=_member, plan=plan, payment_option=_opt,
+                    amount_cents=txn.gross_amount_cents,
+                    currency=txn.currency,
+                    further_payments_stopped=_stopped,
+                )
+        except Exception:
+            logger.exception(
+                "FIP2 invoice: could not build the member notification "
+                "for blocked plan=%s. The block is already committed; "
+                "the cancellation below is unaffected and only the "
+                "message is missing.",
+                plan.id,
+            )
+
+        # One commit for the cancellation and the event together.
+        db.commit()
+        if _ev is not None:
+            from app.comms.rollout import schedule_routing_if_needed
+            schedule_routing_if_needed(
+                None, _ev, "purchase.collected_not_delivered",
+            )
 
         # Two genuinely different operational situations, so they get two
         # different sentences. Reporting "stopped" when the cancellation

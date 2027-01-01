@@ -240,6 +240,25 @@ _EVENT_DEFINITIONS: tuple[EventDefinition, ...] = (
     # helper so both the synchronous card-decline and the asynchronous
     # ``invoice.payment_failed`` path are covered.
     EventDefinition("purchase.first_payment_failed",      TOPIC_PURCHASES,          PRIORITY_IMMEDIATE),
+    # F2 — Stripe collected, and Fresh Collective could not deliver.
+    #
+    # The member became ineligible between starting a payment plan and
+    # its first invoice clearing, so the money was taken and no grants
+    # were written at all. Deliberately its own event, because both
+    # neighbours would be false here:
+    #
+    # * ``purchase.first_payment_failed`` says nothing was charged —
+    #   the opposite of what happened;
+    # * ``collective.membership.purchase_undeliverable`` says a refund
+    #   is on its way, and no refund is issued automatically. A webhook
+    #   does not get to move money back; an operator decides.
+    #
+    # So this one says only what is true: we took the payment, we could
+    # not complete the purchase, nobody has been given access, and a
+    # human will be in touch. It never names *why* the member became
+    # ineligible — that is a creator's moderation decision and not
+    # something a billing email discloses.
+    EventDefinition("purchase.collected_not_delivered",   TOPIC_PURCHASES,          PRIORITY_IMMEDIATE),
     # Creator platform-plan activation (Fresh Collective Creator /
     # Creator Portfolio tiers). Registered under TOPIC_ACCOUNT rather
     # than TOPIC_SUBSCRIPTIONS because this is a transactional
@@ -446,6 +465,11 @@ TRANSACTIONAL_EVENT_TYPES: frozenset[str] = frozenset({
     # Somebody's money was taken for something they did not get. A
     # preference must never be able to silence that.
     "collective.membership.purchase_undeliverable",
+    # The same principle on the payment-plan side (F2): collected, not
+    # delivered, and a human still has to resolve the money. If a
+    # preference could silence this, the only person who does not know
+    # their payment is stuck would be the person who made it.
+    "purchase.collected_not_delivered",
     "collective.membership.voluntary_departure",
     "collective.membership.departure_billing_stopped",
 })

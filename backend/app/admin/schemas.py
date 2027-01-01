@@ -106,6 +106,35 @@ class PaymentTransactionOut(BaseModel):
     #: existed and the payload did not carry it, so a blocked instalment
     #: was visible and its plan was not addressable.
     purchase_plan_id: str | None = None
+    #: The plan's own lifecycle status, resolved for this row. The
+    #: column is not on ``payment_transactions`` — it is joined in by
+    #: the route, because without it a blocked instalment is
+    #: unactionable in the one way that matters.
+    #:
+    #: F2 made the distinction urgent. When a first invoice is blocked
+    #: the handler tries to cancel the schedule, and that attempt can
+    #: fail. The two outcomes look identical on the transaction:
+    #:
+    #: * ``cancelled`` — the cancellation was confirmed. No further
+    #:   instalments will be taken. What remains is the money already
+    #:   collected.
+    #: * a live status (see ``LIVE_PLAN_STATUSES``) — the cancellation
+    #:   did not happen and **Stripe is still collecting**. This one
+    #:   needs acting on before the next instalment, not after.
+    #:
+    #: An administrator must not have to guess which they are looking
+    #: at, and before this they had to: the plan id was exposed and
+    #: there is no admin endpoint that reads a plan.
+    purchase_plan_status: str | None = None
+    #: Derived from the status above, and the question an operator is
+    #: actually asking. ``True`` means more money may still be taken
+    #: for this purchase. ``None`` when the row has no plan.
+    further_collection_possible: bool | None = None
+    #: So "financially resolved" is visible on the row. A blocked
+    #: payment is resolved when it has been refunded or when what it
+    #: bought was delivered after all — the first shows here, the
+    #: second in ``fulfilment_status``.
+    refunded_amount_cents: int = 0
     payment_provider: str
 
     payer_user_id: str | None

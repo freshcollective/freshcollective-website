@@ -218,6 +218,55 @@ class PurchaseRefundedResolver:
         ]
 
 
+@resolver_for("purchase.collected_not_delivered")
+class CollectedNotDeliveredResolver:
+    """F2 — the buyer, and only the buyer.
+
+    Not the creator. The creator's own action is usually what made the
+    member ineligible, and telling them "your removal left somebody
+    paying" is an operations problem, not a notification. Nor is this
+    routed to an operator by email: the durable signal is the blocked
+    transaction itself, which the admin surface filters for.
+
+    The template context deliberately carries no reason code. What the
+    member needs is that their money is accounted for and a person is
+    looking at it; *why* they became ineligible is a creator's
+    moderation decision and is never disclosed here.
+    """
+
+    event_type = "purchase.collected_not_delivered"
+
+    def resolve(
+        self, db: Session, event: CommunicationEvent,
+    ) -> list[ResolvedRecipient]:
+        if not event.actor_user_id:
+            return []
+        p = event.payload or {}
+        return [
+            ResolvedRecipient(
+                user_id=event.actor_user_id,
+                role_in_event="buyer",
+                human_reason=(
+                    "A payment you made could not be completed, and we "
+                    "are reviewing it."
+                ),
+                template_context={
+                    "first_name":      p.get("first_name") or "",
+                    "experience_name": p.get("experience_name") or "",
+                    "amount_cents":    p.get("amount_cents"),
+                    "currency":        (p.get("currency") or "").upper(),
+                    # Only ever True when the provider confirmed the
+                    # cancellation. On a provider failure the schedule
+                    # really is still live, and promising otherwise
+                    # would be the one reassurance we cannot give.
+                    "further_payments_stopped": bool(
+                        p.get("further_payments_stopped")
+                    ),
+                },
+            ),
+        ]
+
+
 @resolver_for("purchase.first_payment_failed")
 class FirstPaymentFailedResolver:
     """The would-be buyer is the single recipient. Their plan never
