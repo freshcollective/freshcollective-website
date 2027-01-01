@@ -31,6 +31,7 @@ from app.community_care.shared import (
 from app.core.config import settings
 from app.core.public_url import public_app_url
 from app.core.database import get_db
+from app.services import finite_plan_lifecycle
 from app.services import membership_removal
 from app.services import membership_grant
 from app.services import collective_membership_access
@@ -7411,42 +7412,68 @@ def remove_member_with_reason(
     except membership_removal.RemovalDecisionError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    live_plans = membership_removal.live_payment_plan_count(
-        db, user_id=user_id, space_id=space.id,
+    # F1 — the creator is consenting to a cancellation, not being
+    # warned about a defect.
+    #
+    # Until this changed, removal was *refused* outright unless the
+    # reason was an urgent behaviour case, and the acknowledgement said
+    # Stripe would keep collecting. Both existed because it was true:
+    # nothing stopped the instalments. Now ``end_membership`` cancels
+    # them, so the refusal has lost its reason to exist — an ordinary
+    # tidy-up no longer leaves anybody paying for access they lost —
+    # and the old wording would be a false statement about money.
+    #
+    # The acknowledgement stays, because what replaced the defect is
+    # still a financial decision the creator is making on somebody
+    # else's behalf: instalments stop, and money already taken is not
+    # refunded automatically. Telling them that is not ceremony.
+    #
+    # The count is of **affected** plans only, from the same function
+    # the cancellation itself uses. A plan buying only Offerings keeps
+    # delivering through a removal and is not cancelled, so warning
+    # about it would ask the creator to consent to something that will
+    # not happen — and the number they approve has to be the number
+    # that stops.
+    _affected, _unaffected, _unknown = (
+        finite_plan_lifecycle.affected_live_plans_for_member(
+            db, user_id=user_id, space_id=space.id,
+        )
     )
+    live_plans = len(_affected)
     payment_action_required = False
     if live_plans:
-        if not decision.may_override_live_plan:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "active_payment_plan",
-                    "message": (
-                        "This person has a payment plan still collecting for "
-                        "this collective. Resolve the payment arrangement "
-                        "first, or — if this is urgent and about behaviour — "
-                        "remove them with that reason and acknowledge that "
-                        "billing will continue."
-                    ),
-                    "live_payment_plans": live_plans,
-                },
-            )
         if not body.acknowledge_active_payment_plan:
+            _plural = live_plans > 1
             raise HTTPException(
                 status_code=409,
                 detail={
                     "code": "acknowledgement_required",
                     "message": (
-                        "Removing this person will NOT stop their payment "
-                        "plan. Stripe will keep collecting the remaining "
-                        "instalments for access they no longer have, and "
-                        "Fresh Collective will not cancel or refund it "
-                        "automatically. Confirm you understand before "
-                        "continuing."
+                        "This member has "
+                        + (
+                            f"{live_plans} outstanding payment plans."
+                            if _plural else
+                            "an outstanding payment plan."
+                        )
+                        + " Removing them will cancel the remaining "
+                        "payments for "
+                        + ("the plans" if _plural else "the plan")
+                        + " associated with access being withdrawn. "
+                        "Payments already made will not be automatically "
+                        "refunded."
+                    ),
+                    "acknowledgement": (
+                        "I understand that removing this member will "
+                        "cancel the remaining payments for the affected "
+                        + ("plans." if _plural else "plan.")
                     ),
                     "live_payment_plans": live_plans,
                 },
             )
+        # Audit, and unchanged in meaning: a removal was taken while
+        # money was outstanding. It stays true afterwards whether the
+        # cancellation succeeded or not — ``end_membership`` sets it
+        # again on failure, which is the case an operator must find.
         payment_action_required = True
 
     now = datetime.utcnow()

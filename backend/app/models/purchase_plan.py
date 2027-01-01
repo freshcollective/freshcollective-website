@@ -110,6 +110,21 @@ class PurchasePlanStatus(str, enum.Enum):
     suspended = "suspended"
 
 
+
+#: The statuses in which Stripe may still charge the member. The
+#: complement of the terminal set (``completed`` / ``cancelled`` /
+#: ``failed``), and the answer to "is there money still to come?".
+#:
+#: Defined beside the enum rather than in any one service because
+#: three now ask the question for different reasons — membership
+#: removal, the F1 cancellation sweep, and departure validation — and
+#: a second copy of this tuple that drifted would silently either
+#: keep charging a removed member or block a departure for a plan
+#: that had already ended.
+LIVE_PLAN_STATUSES: tuple[str, ...] = (
+    "pending_setup", "active", "payment_problem", "suspended",
+)
+
 class PurchasePlan(Base):
     """One member's agreement to a finite Payment Option plan.
 

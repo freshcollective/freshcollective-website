@@ -110,6 +110,7 @@ from app.models.offering import OfferingEntitlement, OfferingEntitlementStatus
 from app.spaces import retained_reservations as _retained
 from app.services import business_events
 from app.services import collective_membership_lifecycle as _cmem_lifecycle
+from app.services import finite_plan_lifecycle as _fpl
 from app.models.platform import (
     BookingStatus,
     EntitlementSource,
@@ -136,9 +137,12 @@ logger = logging.getLogger(__name__)
 #: provider-live" — so a suspended plan is a schedule that can wake up.
 #: For refusing to take somebody's access away, "might still charge" is
 #: the question, not "is charging right now".
-LIVE_PLAN_STATUSES: tuple[str, ...] = (
-    "pending_setup", "active", "payment_problem", "suspended",
-)
+#: Re-exported from the model, which is where it now lives — three
+#: callers ask this question and a drifting second copy would either
+#: keep charging a removed member or block a departure for a plan that
+#: had already ended. Kept importable from here because existing
+#: callers and tests reference this name.
+from app.models.purchase_plan import LIVE_PLAN_STATUSES  # noqa: E402
 
 #: Why a membership ended. Written to
 #: ``space_memberships.removal_kind`` (migration 166) and read by
@@ -183,10 +187,18 @@ REMOVAL_REASONS: tuple[str, ...] = (
     REASON_OTHER,
 )
 
-#: The only reason that may proceed past a live instalment plan. Urgent
-#: behaviour removals cannot be made to wait on billing; everything
-#: else can and must. See ``RemovalDecision.may_override_live_plan``.
-URGENT_REASONS: frozenset[str] = frozenset({REASON_INAPPROPRIATE_BEHAVIOUR})
+#: Removed with F1 (2 Jan 2027): ``URGENT_REASONS`` /
+#: ``may_override_live_plan``.
+#:
+#: They existed for one job — deciding which removals were allowed to
+#: proceed past a live instalment plan — and that question only had to
+#: be asked because removal left the plan collecting. An ordinary
+#: tidy-up was refused outright; an urgent behaviour case could
+#: override. Now the plan is cancelled, so there is nothing to
+#: override and no reason to refuse, and keeping a property whose
+#: docstring described the old behaviour would be worse than deleting
+#: it. The acknowledgement in ``remove_member_with_reason`` carries
+#: what remains: the creator is consenting to stopping the payments.
 
 #: Ledger actions for ``MembershipRestrictionEvent``.
 RESTRICTION_BLOCKED = "blocked"
@@ -240,19 +252,6 @@ class RemovalDecision:
                     "blocking rejoining requires a written explanation",
                 )
 
-    @property
-    def may_override_live_plan(self) -> bool:
-        """Whether this removal may proceed while Stripe is still
-        collecting instalments.
-
-        True only for an urgent behaviour removal. Everything else is
-        refused until the payment arrangement is resolved, because an
-        ordinary tidy-up is never worth leaving somebody paying for
-        access they no longer have. Safety is: a creator must be able
-        to act on behaviour immediately, and billing must not be the
-        thing that stops them.
-        """
-        return self.reason in URGENT_REASONS
 
 #: Entitlement sources that represent a creator's gift rather than a
 #: purchase. Revoked on self-departure; everything else is kept.
@@ -597,6 +596,39 @@ def end_membership(
     if _sweep.failed:
         payment_action_required = True
 
+    # F1 — stop the instalments whose access this removal withdraws.
+    #
+    # Hooked beside the subscription sweep above, and for the same
+    # reason: this is the one point every ending passes through. The
+    # two are separate calls because they stop different things — that
+    # one ends an indefinite membership agreement, this one ends finite
+    # purchase plans — and a Collective can have both.
+    #
+    # Only where the removal actually takes access away. A member
+    # leaving of their own accord keeps what they bought (the table in
+    # this module's docstring), so cancelling their plans would be
+    # taking a payment arrangement away from somebody whose purchase is
+    # intact. ``revoke_purchased_access`` is the caller's own statement
+    # of which kind of ending this is, so the condition reads off the
+    # same switch the rest of the function does rather than
+    # re-deriving it from the actor.
+    #
+    # Never raises, and deliberately not atomic across plans: each is
+    # its own Stripe call, and no local rollback can undo a
+    # cancellation Stripe has already accepted. A partial outcome is
+    # reported as a partial outcome.
+    if revoke_purchased_access and actor_user_id is not None:
+        _plans = _fpl.cancel_affected_plans_for_member(
+            db,
+            user_id=membership.user_id,
+            space_id=space.id,
+            actor_user_id=actor_user_id,
+            reason=f"membership_ended:{decision.kind}",
+            now=now,
+        )
+        if _plans.needs_attention:
+            payment_action_required = True
+
     # Only the member's own departure, and only where there was a paid
     # membership to end. A creator removal or a ban reaches this same
     # function and must not produce "you've left" — and a free
@@ -812,7 +844,6 @@ __all__ = [
     "RESTRICTION_UNBLOCKED",
     "RemovalDecision",
     "RemovalDecisionError",
-    "URGENT_REASONS",
     "DepartureConsequences",
     "GRANTED_SOURCES",
     "LIVE_PLAN_STATUSES",

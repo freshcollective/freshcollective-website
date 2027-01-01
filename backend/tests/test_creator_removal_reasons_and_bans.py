@@ -769,8 +769,22 @@ class TestLiftingABan:
 
 
 class TestRemovalWithALivePaymentPlan:
-    """Ordinary removal waits for the money; urgent behaviour removal
-    does not, and says so."""
+    """Removal stops the instalments, and the creator agrees to it
+    first.
+
+    Rewritten for F1 (2 Jan 2027). The previous version of this class
+    asserted the opposite on every point — that an ordinary removal was
+    *refused* while a plan was live, that only an urgent behaviour case
+    could push past, and that the warning said Stripe would keep
+    collecting. All three were accurate descriptions of a defect: the
+    removal withdrew the member's access and left the plan charging
+    them for it. The refusal existed only to contain that, so with the
+    plan now cancelled it has nothing left to protect.
+
+    What survives is the acknowledgement, because stopping somebody's
+    payments without refunding what they already paid is still a
+    decision the creator should make knowingly rather than discover.
+    """
 
     def _plan(self, db, space, member, status="active"):
         from app.models.payment_option import (
@@ -807,9 +821,15 @@ class TestRemovalWithALivePaymentPlan:
             installments_expected=4, installments_paid=1,
             total_expected_cents=10000, stripe_interval="week",
             stripe_interval_count=1, stripe_mode="test",
+            # Grants an AccessPass, which a creator removal cancels —
+            # so this plan is "affected" and its instalments stop.
+            # Must be a real grant: F1 reads what the plan delivers,
+            # and a snapshot granting nothing is classified unknown
+            # rather than silently treated as harmless.
             snapshot_grants_json={
-                "version": 1, "entitlements": [], "access_passes": [],
-                "bookings": [],
+                "version": 1, "entitlements": [],
+                "access_passes": [{"pass_type": "term"}],
+                "bookings": [], "offerings": [],
             },
             created_at=now, updated_at=now,
         ))
@@ -818,23 +838,37 @@ class TestRemovalWithALivePaymentPlan:
     @pytest.mark.parametrize("reason", [
         "member_requested", "no_longer_required", "payment_issues", "other",
     ])
-    def test_an_ordinary_removal_is_blocked(
+    def test_an_ordinary_removal_needs_acknowledgement_not_permission(
         self, db, space, member, owner, reason,
     ):
+        """Every reason now reaches the same door.
+
+        This replaces ``test_an_ordinary_removal_is_blocked``. The
+        distinction it drew — urgent behaviour may proceed, everything
+        else is refused — existed because proceeding meant leaving
+        somebody paying. It no longer does, so an ordinary tidy-up is
+        not made to wait on billing either.
+        """
         self._plan(db, space, member)
         with pytest.raises(HTTPException) as exc:
             _remove(db, space, member, owner, reason=reason)
         assert exc.value.status_code == 409
-        assert exc.value.detail["code"] == "active_payment_plan"
+        assert exc.value.detail["code"] == "acknowledgement_required"
 
-    def test_the_member_stays_while_the_money_is_unresolved(
+    def test_an_ordinary_removal_then_proceeds_once_acknowledged(
         self, db, space, member, owner,
     ):
+        """The replacement for "the member stays while the money is
+        unresolved". The money is no longer unresolved by the removal —
+        it is resolved *by* it, which is the whole change."""
         self._plan(db, space, member)
-        with pytest.raises(HTTPException):
-            _remove(db, space, member, owner)
+        result = _remove(
+            db, space, member, owner, reason="no_longer_required",
+            acknowledge_active_payment_plan=True,
+        )
+        assert result.removed is True
         assert _row(db, space, member).status == (
-            SpaceMembershipStatus.active
+            SpaceMembershipStatus.removed
         )
 
     def test_an_urgent_behaviour_removal_needs_acknowledgement(
@@ -851,9 +885,36 @@ class TestRemovalWithALivePaymentPlan:
         assert exc.value.status_code == 409
         assert exc.value.detail["code"] == "acknowledgement_required"
 
-    def test_the_warning_says_billing_continues(
+    def test_the_warning_describes_the_cancellation_and_the_refund(
         self, db, space, member, owner,
     ):
+        """Replaces ``test_the_warning_says_billing_continues``, which
+        pinned wording that F1 makes false.
+
+        Three things have to be in it, and the third is the one a
+        creator is most likely to assume the other way round: payments
+        stop, but money already taken does not come back on its own.
+        """
+        self._plan(db, space, member)
+        with pytest.raises(HTTPException) as exc:
+            _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+            )
+        detail = exc.value.detail
+        message = detail["message"].lower()
+        assert "outstanding payment plan" in message
+        assert "cancel the remaining payments" in message
+        assert "not be automatically refunded" in message
+        assert detail["live_payment_plans"] == 1
+        assert "cancel the remaining payments" in (
+            detail["acknowledgement"].lower()
+        )
+
+    def test_the_old_wording_is_gone(self, db, space, member, owner):
+        """Named so it cannot be mistaken for a style preference: these
+        phrases are now false statements about money, and a creator
+        acting on either would be misled about what their click does."""
         self._plan(db, space, member)
         with pytest.raises(HTTPException) as exc:
             _remove(
@@ -861,8 +922,24 @@ class TestRemovalWithALivePaymentPlan:
                 reason="inappropriate_behaviour", note="Abuse.",
             )
         message = exc.value.detail["message"].lower()
-        assert "keep collecting" in message
-        assert "not cancel or refund" in message
+        assert "keep collecting" not in message
+        assert "not cancel or refund" not in message
+        assert "will not stop" not in message
+
+    def test_the_count_is_of_affected_plans_and_is_pluralised(
+        self, db, space, member, owner,
+    ):
+        """Two plans, one message. The number has to be the number that
+        actually stops, which is why it comes from the same function
+        the cancellation uses."""
+        self._plan(db, space, member)
+        self._plan(db, space, member)
+        with pytest.raises(HTTPException) as exc:
+            _remove(db, space, member, owner, reason="no_longer_required")
+        detail = exc.value.detail
+        assert detail["live_payment_plans"] == 2
+        assert "2 outstanding payment plans" in detail["message"].lower()
+        assert "affected plans" in detail["acknowledgement"].lower()
 
     def test_acknowledged_it_proceeds(self, db, space, member, owner):
         self._plan(db, space, member)
@@ -899,7 +976,39 @@ class TestRemovalWithALivePaymentPlan:
         )
         assert result.payment_action_required is True
 
-    def test_no_stripe_schedule_is_touched(self, db, space, member, owner):
+    def test_the_affected_plan_is_cancelled(self, db, space, member, owner):
+        """Replaces ``test_no_stripe_schedule_is_touched``, which
+        asserted exactly the defect F1 fixes — that the plan came
+        through a removal untouched and still collecting.
+
+        Note what is asserted: the plan's own state, not that some
+        function was called. Cancelled, stamped, and carrying a reason
+        that says where the cancellation came from.
+        """
+        from app.models.purchase_plan import PurchasePlan, PurchasePlanStatus
+
+        self._plan(db, space, member)
+        _remove(
+            db, space, member, owner, reason="inappropriate_behaviour",
+            note="Abuse.", acknowledge_active_payment_plan=True,
+        )
+        plan = db.query(PurchasePlan).filter(
+            PurchasePlan.member_user_id == member.id,
+        ).first()
+        assert plan.status == PurchasePlanStatus.cancelled
+        assert plan.cancelled_at is not None
+        assert "membership_ended" in (plan.cancelled_reason or "")
+
+    def test_the_removal_still_issues_no_refund(
+        self, db, space, member, owner,
+    ):
+        """The half of the old test that survives F1 unchanged.
+
+        Stopping future payments and returning past ones are different
+        decisions, and only the first is automatic. The source check is
+        kept for the refund token alone — ``stripe`` now legitimately
+        appears, because cancelling the schedule is the point.
+        """
         import inspect
         import re
 
@@ -908,24 +1017,11 @@ class TestRemovalWithALivePaymentPlan:
             db, space, member, owner, reason="inappropriate_behaviour",
             note="Abuse.", acknowledge_active_payment_plan=True,
         )
-        # The plan is untouched in the database...
-        from app.models.purchase_plan import PurchasePlan, PurchasePlanStatus
-
-        plan = db.query(PurchasePlan).filter(
-            PurchasePlan.member_user_id == member.id,
-        ).first()
-        assert plan.status == PurchasePlanStatus.active
-        assert plan.cancelled_at is None
-        # ...and the endpoint makes no provider call. String literals
-        # are stripped before the check: the warning deliberately names
-        # Stripe, because telling the creator that billing continues is
-        # the whole point of it. What must not exist is a call.
         src = inspect.getsource(remove_member_with_reason)
         code = re.sub(r'"""[\s\S]*?"""', "", src)
         code = re.sub(r"#.*$", "", code, flags=re.M)
         code = re.sub(r'"[^"\n]*"', '""', code)
         code = re.sub(r"'[^'\n]*'", "''", code)
-        assert "stripe" not in code.lower()
         assert "refund" not in code.lower()
 
     def test_a_settled_plan_does_not_block(

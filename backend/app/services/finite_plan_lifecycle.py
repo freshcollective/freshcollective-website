@@ -65,7 +65,11 @@ from app.models.platform import (
     EventBooking,
     PathwayEntitlement,
 )
-from app.models.purchase_plan import PurchasePlan, PurchasePlanStatus
+from app.models.purchase_plan import (
+    LIVE_PLAN_STATUSES,
+    PurchasePlan,
+    PurchasePlanStatus,
+)
 from app.models.user import User
 from app.services import access_grant_records as _agr
 from app.services import business_events
@@ -1501,3 +1505,208 @@ def _reconcile_end(
     return reconcile_finite_plan_end(
         db, plan=plan, now=now, invoice_fetcher=invoice_fetcher,
     )
+
+
+# ---------------------------------------------------------------------------
+# F1 — creator removal cancels the plans whose access it withdraws
+# ---------------------------------------------------------------------------
+#
+# Until this existed, removing a member left every one of their payment
+# plans collecting. The creator was warned — a 409 said so in terms —
+# but being told about a defect is not the same as not having one, and
+# the member went on paying for access that had already been revoked.
+#
+# Two things make this narrower than "cancel their plans".
+#
+# **Affectedness.** Removal does not withdraw everything. Offering
+# entitlements survive it (see the table in ``membership_removal``), so
+# a plan buying *only* Offerings is still delivering exactly what the
+# member agreed to pay for, and cancelling it would take a payment
+# arrangement away from somebody whose purchase is intact. The test is
+# therefore what the plan *grants*, not that a plan exists.
+#
+# **Not atomic, and not described as though it were.** Each plan is a
+# separate Stripe call. Three plans can end as two cancelled and one
+# not, and no database transaction can undo a cancellation Stripe has
+# already accepted. So this reports counts rather than success, leaves
+# every plan it could not cancel in a live status — because it *is*
+# live at Stripe — and hands the caller a signal to persist.
+
+
+#: Snapshot keys whose grants a creator removal takes back. Mirrors the
+#: table in ``membership_removal``: bought Pathway entitlements are
+#: revoked, AccessPasses cancelled, future bookings released. The key
+#: deliberately absent is ``offerings`` — untouched by removal, which is
+#: the whole reason this is a list and not "is the snapshot non-empty".
+WITHDRAWN_GRANT_KEYS: tuple[str, ...] = (
+    "entitlements", "access_passes", "bookings",
+)
+
+
+@dataclass
+class PlanCancellationSweep:
+    """What one member's removal did to their payment plans.
+
+    ``failed`` and ``unknown`` are both reasons to set
+    ``payment_action_required``, but they are different situations and
+    are counted apart so an operator reading the log can tell them
+    apart: ``failed`` means Stripe refused, ``unknown`` means we could
+    not tell whether the plan should have been cancelled at all.
+    """
+    cancelled: int = 0
+    failed: int = 0
+    #: Live plans deliberately left alone because removal withdraws
+    #: nothing they grant. Not a problem, and not an operator signal.
+    unaffected: int = 0
+    #: Plans whose snapshot could not be read. Left collecting, because
+    #: cancelling is irreversible and guessing would risk doing it to a
+    #: purchase that is still being delivered.
+    unknown: int = 0
+    cancelled_plan_ids: list[str] = field(default_factory=list)
+    failed_plan_ids: list[str] = field(default_factory=list)
+
+    @property
+    def needs_attention(self) -> bool:
+        return bool(self.failed or self.unknown)
+
+
+def plan_grants_withdrawn_access(plan: PurchasePlan) -> bool | None:
+    """Does a creator removal take back anything this plan bought?
+
+    ``True`` withdraw something · ``False`` withdraw nothing ·
+    ``None`` cannot tell.
+
+    The third answer is not hedging. ``snapshot_grants_json`` is
+    nullable and a legacy row may have none, and the two ways of
+    guessing are not equally bad: declining to cancel leaves the
+    original defect in place, which an operator can still fix, while
+    cancelling wrongly destroys a payment arrangement for a purchase
+    that is still being delivered and cannot be undone at Stripe. So
+    ``None`` is surfaced and the caller leaves the plan alone —
+    loudly.
+    """
+    snapshot = plan.snapshot_grants_json
+    if not isinstance(snapshot, dict):
+        return None
+    if snapshot.get("version") != 1:
+        return None
+    if any(snapshot.get(key) for key in WITHDRAWN_GRANT_KEYS):
+        return True
+    # Nothing withdrawn, but check there is something here at all. A
+    # snapshot granting *nothing* — not even an Offering — is not an
+    # Offerings-only purchase, it is a plan that collects money and
+    # delivers nothing, which no configuration should produce. Calling
+    # it "unaffected" would be the wrong kind of confident: it would
+    # leave the member paying, and say so in a count the creator reads
+    # as "nothing to worry about". Unknown leaves it alone *and* says
+    # so.
+    if not snapshot.get("offerings"):
+        return None
+    return False
+
+
+def affected_live_plans_for_member(
+    db: Session, *, user_id: str, space_id: str,
+) -> tuple[list[PurchasePlan], int, int]:
+    """``(affected, unaffected_count, unknown_count)`` for one member.
+
+    The single definition of "affected". The warning the creator sees,
+    the count in that warning and the cancellation itself all call
+    this, so the number they are shown is the number of plans that will
+    actually stop — a three-way agreement that is easy to lose by
+    having each surface compute its own.
+
+    Ordered by ``created_at`` so a partial failure is reproducible: a
+    retry processes the same plans in the same order.
+    """
+    live = (
+        db.query(PurchasePlan)
+        .filter(
+            PurchasePlan.member_user_id == user_id,
+            PurchasePlan.space_id == space_id,
+            PurchasePlan.status.in_(sorted(LIVE_PLAN_STATUSES)),
+        )
+        .order_by(PurchasePlan.created_at)
+        .all()
+    )
+    affected: list[PurchasePlan] = []
+    unaffected = unknown = 0
+    for plan in live:
+        verdict = plan_grants_withdrawn_access(plan)
+        if verdict is None:
+            unknown += 1
+            logger.error(
+                "F1 affectedness: plan=%s user=%s space=%s has a grant "
+                "snapshot that is missing, an unknown version, or "
+                "empty, so what it delivers cannot be established and "
+                "it is NOT being cancelled. It may be collecting for "
+                "access the removal just withdrew, or for nothing at "
+                "all — check it by hand.",
+                plan.id, user_id, space_id,
+            )
+        elif verdict:
+            affected.append(plan)
+        else:
+            unaffected += 1
+    return affected, unaffected, unknown
+
+
+def cancel_affected_plans_for_member(
+    db: Session, *,
+    user_id: str,
+    space_id: str,
+    actor_user_id: str,
+    reason: str,
+    now: datetime,
+) -> PlanCancellationSweep:
+    """Stop the instalments whose access this removal withdraws.
+
+    Sibling of
+    ``collective_membership_lifecycle.cancel_live_subscriptions_for_member``
+    and hooked at the same seam for the same reason: every ending goes
+    through ``membership_removal.end_membership``, so a path added later
+    cannot forget.
+
+    **Never raises.** A removal is often a safety decision and must not
+    be blocked by Stripe being unreachable. But nothing is swallowed
+    either — a plan that could not be cancelled is left in a live
+    status, because that is the truth about what Stripe will do next,
+    and the caller sets ``payment_action_required`` from
+    ``needs_attention``.
+
+    **Per plan, not across plans.** Each iteration is its own provider
+    call and its own commit-ready local state. Two cancelled and one
+    failed is a real outcome, reported as such.
+    """
+    affected, unaffected, unknown = affected_live_plans_for_member(
+        db, user_id=user_id, space_id=space_id,
+    )
+    sweep = PlanCancellationSweep(unaffected=unaffected, unknown=unknown)
+    for plan in affected:
+        try:
+            cancel_plan_by_admin(
+                db, plan=plan, admin_user_id=actor_user_id,
+                reason=reason, note=None, now=now,
+            )
+        except Exception:
+            sweep.failed += 1
+            sweep.failed_plan_ids.append(plan.id)
+            logger.exception(
+                "F1: COULD NOT STOP plan=%s user=%s space=%s — the "
+                "member is being removed and Stripe may still charge "
+                "them for access they no longer have. Left live "
+                "locally so the row says what Stripe will do; cancel "
+                "it through the admin plan-cancel endpoint.",
+                plan.id, user_id, space_id,
+            )
+        else:
+            sweep.cancelled += 1
+            sweep.cancelled_plan_ids.append(plan.id)
+    if affected or unknown:
+        logger.info(
+            "F1 removal sweep: user=%s space=%s cancelled=%d failed=%d "
+            "unaffected=%d unknown=%d",
+            user_id, space_id, sweep.cancelled, sweep.failed,
+            unaffected, unknown,
+        )
+    return sweep
