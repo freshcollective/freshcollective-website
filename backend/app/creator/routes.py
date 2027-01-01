@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi.responses import StreamingResponse
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel
-from sqlalchemy import false as sa_false, func, text
+from sqlalchemy import false as sa_false, func, or_, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.auth.dependencies import get_creator_user, get_verified_creator_user
@@ -2696,13 +2696,52 @@ def _replace_stored_image(
     db.commit()
     db.refresh(record)
     # Only now, with the replacement safely committed, is the previous
-    # file removed — best-effort, exactly as every other caller of
-    # ``delete_file`` treats it. A storage hiccup here leaves one
-    # orphaned object in R2, never a Collective, Pathway or Gathering
-    # pointing at bytes that do not exist.
-    if previous:
+    # file considered for removal — best-effort, exactly as every
+    # other caller of ``delete_file`` treats it. A storage hiccup here
+    # leaves one orphaned object in R2, never a Collective, Pathway or
+    # Gathering pointing at bytes that do not exist.
+    #
+    # Unless the previous file is a Media Library asset. Three of
+    # these four columns can be pointed at one: the general Pathway
+    # field-update handler accepts ``cover_image_url`` as a plain
+    # string, which is exactly how "choose an existing image" writes
+    # it — a ``media/{slug}/…`` key a ``CreatorMediaAsset`` row also
+    # owns, reusable across covers, step images and anywhere else a
+    # creator has put it. This handler only ever knows about *this*
+    # column's previous value, not every other place that key might
+    # still be in use, so it must never be the thing that deletes a
+    # Library asset's bytes out from under the rest of the Collective.
+    # A file this endpoint itself wrote — the normal case, under its
+    # own dedicated, UUID-prefixed namespace — has no such row and is
+    # removed exactly as before.
+    if previous and not _is_media_library_asset(db, previous):
         delete_file(previous.removeprefix("/api/uploads/"))
     return record
+
+
+def _is_media_library_asset(db: Session, url: str) -> bool:
+    """Does a stored ``/api/uploads/...`` URL belong to a Media Library
+    asset — something a creator can reuse elsewhere — rather than a
+    file this upload endpoint wrote for its own exclusive use?
+
+    Matched the same way ``_pathways_using_media_in_content`` matches a
+    reference: on ``storage_path`` (the key itself) or ``file_url``
+    (the constructed form), since a row can be written in either shape.
+    A match here means *some* ``CreatorMediaAsset`` still claims this
+    key — not that any particular content currently uses it — which is
+    the right, conservative question: a Library asset a creator has
+    stopped using anywhere is still theirs to keep, not this
+    function's to decide is now safe to delete.
+    """
+    from app.models.platform import CreatorMediaAsset
+
+    rel_path = url.removeprefix("/api/uploads/")
+    return db.query(CreatorMediaAsset.id).filter(
+        or_(
+            CreatorMediaAsset.storage_path == rel_path,
+            CreatorMediaAsset.file_url == url,
+        )
+    ).first() is not None
 
 
 @router.post("/spaces/{slug}/cover", response_model=SpaceDetail)

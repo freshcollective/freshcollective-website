@@ -285,8 +285,49 @@ def client(db, owner):
     real_app.dependency_overrides.clear()
 
 
+@pytest.fixture
+def live_client(db, owner):
+    """The same overrides as ``client``, but entered as a context
+    manager.
+
+    This is not cosmetic. ``starlette.testclient.TestClient`` opens a
+    fresh, throwaway event loop for every call made outside a ``with``
+    block — confirmed directly: a genuinely blocking ``async def``
+    handler, called through a bare ``TestClient`` from two threads,
+    showed *no* delay on the second call, because the two calls never
+    shared a loop to contend over. Entered as ``with TestClient(...):``,
+    one loop persists for the client's lifetime and concurrent calls
+    are dispatched onto it exactly as production's single uvicorn
+    worker would. Every test below that claims "this does not block
+    unrelated requests" uses this fixture, not ``client``, because only
+    this one can actually observe that.
+    """
+    real_app.dependency_overrides[get_db] = lambda: db
+    real_app.dependency_overrides[get_current_user] = lambda: owner
+    real_app.dependency_overrides[get_creator_user] = lambda: owner
+    real_app.dependency_overrides[get_verified_creator_user] = lambda: owner
+    with TestClient(real_app) as c:
+        yield c
+    real_app.dependency_overrides.clear()
+
+
 def upload(client: TestClient, url: str, name: str, data: bytes, mime: str):
     return client.post(url, files={"file": (name, io.BytesIO(data), mime)})
+
+
+def _stored_file_exists(url: str | None) -> bool:
+    """Whether the bytes behind a ``/api/uploads/...`` URL are present
+    on disk. Filesystem-mode only, matching local/test storage — see
+    the identical helper and rationale in
+    ``test_collective_banner_upload.py``."""
+    from app.core import storage
+
+    if not url:
+        return False
+    if storage.settings.is_r2_enabled:  # pragma: no cover - not in tests
+        return True
+    rel = url.removeprefix("/api/uploads/")
+    return (storage.UPLOAD_DIR / rel).exists()
 
 
 @pytest.fixture
@@ -341,7 +382,8 @@ def _endpoints(space, pathway, event):
 
 class TestTheFourEndpointsDoNotBlockTheLoop:
     """Same proof as :class:`TestTheGeneralMechanism`, now against the
-    actual production handlers. Storage is mocked to be slow rather
+    actual production handlers, via ``live_client`` so the two calls
+    genuinely share one event loop. Storage is mocked to be slow rather
     than genuinely network-dependent — per the investigation's
     instruction, no real R2 credentials are used or needed.
 
@@ -356,7 +398,7 @@ class TestTheFourEndpointsDoNotBlockTheLoop:
         "kind", ["cover", "logo", "pathway-cover", "event-thumbnail"],
     )
     def test_a_slow_upload_does_not_delay_an_unrelated_request(
-        self, client, db, space, pathway, event, monkeypatch, kind,
+        self, live_client, db, space, pathway, event, monkeypatch, kind,
     ):
         from app.creator import routes
 
@@ -371,10 +413,10 @@ class TestTheFourEndpointsDoNotBlockTheLoop:
         url, filename = _endpoints(space, pathway, event)[kind]
 
         with ThreadPoolExecutor(max_workers=2) as ex:
-            slow = ex.submit(upload, client, url, filename, PNG, "image/png")
+            slow = ex.submit(upload, live_client, url, filename, PNG, "image/png")
             time.sleep(0.05)
             t0 = time.monotonic()
-            fast_response = ex.submit(client.get, "/health").result()
+            fast_response = ex.submit(live_client.get, "/health").result()
             fast_elapsed = time.monotonic() - t0
             slow_response = slow.result()
 
@@ -383,6 +425,106 @@ class TestTheFourEndpointsDoNotBlockTheLoop:
         assert fast_elapsed < 0.3, (
             f"/health was delayed {fast_elapsed:.3f}s by a concurrent "
             f"{kind} upload — the handler is blocking the event loop"
+        )
+
+    def test_the_bare_client_fixture_would_not_have_caught_this(self):
+        """The methodology check, pinned as a test in its own right.
+
+        A bare ``TestClient`` — no ``with`` block — opens a fresh event
+        loop per call, so two calls never contend for anything
+        regardless of what either handler does. Confirmed here against
+        a deliberately blocking ``async def`` handler so a future change
+        that quietly goes back to the ``client`` fixture for a
+        responsiveness assertion fails loudly instead of always
+        passing.
+        """
+        app = FastAPI()
+
+        @app.get("/slow-blocking")
+        async def slow_blocking():
+            time.sleep(0.4)
+            return {"ok": True}
+
+        @app.get("/fast")
+        def fast():
+            return {"ok": True}
+
+        bare_client = TestClient(app)  # deliberately not entered via `with`
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            slow = ex.submit(bare_client.get, "/slow-blocking")
+            time.sleep(0.05)
+            t0 = time.monotonic()
+            ex.submit(bare_client.get, "/fast").result()
+            fast_elapsed = time.monotonic() - t0
+            slow.result()
+
+        assert fast_elapsed < 0.2, (
+            "a bare TestClient unexpectedly showed contention between "
+            "two calls — if this starts failing, the isolation this "
+            "suite relies on to avoid false confidence has changed, "
+            "and every test using `live_client` should be re-read"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2B. A concurrent request that genuinely touches the database.
+# ---------------------------------------------------------------------------
+
+class TestADatabaseRequiringRequestStaysResponsive:
+    """``/health`` proves the event loop is free; it does not prove a
+    request that actually needs the database gets served promptly too
+    — a separate, slightly stronger claim, asked for directly on
+    review.
+
+    The probe runs its query through its own dedicated engine/session,
+    not the shared ``db`` fixture: that fixture's session is one
+    non-thread-safe Python object, and the fixture's data lives inside
+    a SAVEPOINT this test's own transaction holds, invisible to any
+    other connection until it commits. A second real connection against
+    the same test database sidesteps both problems by reading rows that
+    are genuinely, permanently committed — here, a row this fixture
+    just committed itself for that exact purpose.
+    """
+
+    def test_a_concurrent_db_query_is_not_starved_by_a_slow_upload(
+        self, live_client, db, space, monkeypatch,
+    ):
+        from app.core.database import SessionLocal
+        from app.creator import routes
+
+        hold = 0.6
+
+        def slow_save(*a, **kw):
+            time.sleep(hold)
+            return (f"covers/{space.slug}/{uuid.uuid4().hex}_x.png", "image", 16)
+
+        monkeypatch.setattr(routes, "save_file_streaming", slow_save)
+
+        def probe_query() -> float:
+            # A fresh session from the real pool — the same mechanism
+            # every production request uses, never the shared fixture
+            # session.
+            time.sleep(0.05)
+            probe = SessionLocal()
+            try:
+                t0 = time.monotonic()
+                probe.execute(text("SELECT 1")).scalar()
+                return time.monotonic() - t0
+            finally:
+                probe.close()
+
+        url = f"/api/creator/spaces/{space.slug}/cover"
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            slow = ex.submit(upload, live_client, url, "x.png", PNG, "image/png")
+            probe_elapsed = ex.submit(probe_query).result()
+            slow_response = slow.result()
+
+        assert slow_response.status_code == 200, slow_response.text
+        assert probe_elapsed < 0.3, (
+            f"a concurrent database query took {probe_elapsed:.3f}s "
+            f"while a slow upload was in flight — either the event "
+            f"loop or the connection pool is starving unrelated "
+            f"database work"
         )
 
 
@@ -542,3 +684,217 @@ class TestAuthorisationIsUnchanged:
         url = f"/api/creator/spaces/{space.slug}/events/no-such-event/thumbnail"
         r = upload(client, url, "one.png", PNG, "image/png")
         assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# 6. Shared Media Library assets survive a replacement.
+# ---------------------------------------------------------------------------
+
+class TestSharedMediaLibraryAssetsAreNotDeleted:
+    """Raised on review: a Pathway cover can be set to a Media Library
+    key via the general field-update endpoint — the "choose an
+    existing image" flow, which writes ``media/{slug}/...`` straight
+    onto ``cover_image_url`` rather than going through this upload
+    endpoint at all. Replacing it with a fresh direct upload must not
+    delete that Library asset's bytes: other content may still point
+    at the same key, and the Library asset's own row would be left
+    referencing nothing.
+
+    Collective cover and logo have no such path — nothing in this
+    codebase lets a creator set them to an arbitrary URL, so their
+    "previous" value can only ever be a file this same endpoint wrote.
+    Asserted explicitly below so that guarantee is not merely assumed.
+    """
+
+    def test_a_pathway_cover_set_from_the_library_is_not_deleted_on_replace(
+        self, client, db, space, pathway, owner,
+    ):
+        from app.core.storage import UPLOAD_DIR
+        from app.models.platform import CreatorMediaAsset
+
+        key = f"media/{space.slug}/{uuid.uuid4().hex}_library.png"
+        (UPLOAD_DIR / "media" / space.slug).mkdir(parents=True, exist_ok=True)
+        (UPLOAD_DIR / key).write_bytes(PNG)
+        asset = CreatorMediaAsset(
+            id=_uid("ma"), space_id=space.id, uploaded_by_user_id=owner.id,
+            title="Library image", original_filename="library.png",
+            stored_filename="library.png", storage_path=key,
+            file_url=f"/api/uploads/{key}", mime_type="image/png",
+            media_type="image", file_size_bytes=len(PNG), extension="png",
+            status="active",
+        )
+        db.add(asset)
+        db.flush()
+
+        # The "choose from the Library" flow: a plain field update,
+        # not this upload endpoint.
+        r = client.patch(
+            f"/api/creator/spaces/{space.slug}/pathways/{pathway.slug}",
+            json={"cover_image_url": f"/api/uploads/{key}"},
+        )
+        assert r.status_code == 200, r.text
+        db.expire_all()
+        assert db.get(Pathway, pathway.id).cover_image_url == f"/api/uploads/{key}"
+
+        # Now replace it with a freshly uploaded file.
+        url = f"/api/creator/spaces/{space.slug}/pathways/{pathway.slug}/cover"
+        r2 = upload(client, url, "new.png", PNG, "image/png")
+        assert r2.status_code == 200, r2.text
+
+        # The Library asset's bytes, and its row, both survive.
+        assert (UPLOAD_DIR / key).exists(), (
+            "a Media Library asset's file was deleted by an unrelated "
+            "Pathway cover replacement"
+        )
+        db.expire_all()
+        assert db.get(CreatorMediaAsset, asset.id) is not None
+        assert db.get(CreatorMediaAsset, asset.id).storage_path == key
+
+    def test_collective_cover_has_no_library_selection_path_to_risk(
+        self, client, space,
+    ):
+        """Documents the guarantee rather than merely relying on it:
+        the general Space field-update endpoint does not accept
+        ``cover_image_url``, so there is no way to point it at a
+        Library asset in the first place."""
+        r = client.patch(
+            f"/api/creator/spaces/{space.slug}",
+            json={"cover_image_url": "/api/uploads/media/x/y.png"},
+        )
+        assert r.status_code in (200, 422)
+        if r.status_code == 200:
+            assert r.json().get("cover_image_url") != "/api/uploads/media/x/y.png"
+
+
+# ---------------------------------------------------------------------------
+# 7. Concurrent replacements never leave a record pointing at a
+#    deleted file.
+# ---------------------------------------------------------------------------
+
+class TestConcurrentReplacementsStayConsistent:
+    """The worst-case interleaving, forced deterministically rather
+    than hoped for from real thread timing: request B's *entire*
+    replacement — re-authorise, upload, write, commit, delete-old —
+    runs to completion while request A's own slow upload is still
+    "in flight", sandwiched inside it. That is the one ordering that
+    would expose a mistake in the two-phase design: if A trusted the
+    ``previous`` value it read *before* its own upload rather than
+    re-reading it fresh afterwards, A would delete B's brand-new file
+    instead of the one it actually superseded.
+
+    Run single-threaded and nested — not with real OS threads — so
+    the interleaving order is exact rather than probable, and so the
+    one shared ``db`` fixture session is never touched from two
+    threads at once.
+    """
+
+    def test_a_sandwiched_concurrent_replacement_leaves_no_dangling_pointer(
+        self, client, db, space, monkeypatch,
+    ):
+        from app.creator import routes
+
+        url = f"/api/creator/spaces/{space.slug}/cover"
+        first = upload(client, url, "first.png", PNG, "image/png").json()
+        first_url = first["cover_image_url"]
+
+        real_save = routes.save_file_streaming
+        state = {"calls": 0, "b_url": None}
+
+        def interleaving_save(*a, **kw):
+            state["calls"] += 1
+            if state["calls"] == 1:
+                # Request B, run to completion entirely inside
+                # request A's slow part.
+                b = upload(client, url, "b.png", PNG, "image/png")
+                assert b.status_code == 200, b.text
+                state["b_url"] = b.json()["cover_image_url"]
+            return real_save(*a, **kw)
+
+        monkeypatch.setattr(routes, "save_file_streaming", interleaving_save)
+
+        a = upload(client, url, "a.png", PNG, "image/png")
+        assert a.status_code == 200, a.text
+        a_url = a.json()["cover_image_url"]
+
+        assert state["b_url"] is not None
+        assert len({first_url, state["b_url"], a_url}) == 3, (
+            "expected three distinct files across the original upload "
+            "and the two replacements"
+        )
+
+        db.expire_all()
+        final_url = db.get(Space, space.id).cover_image_url
+        # A's commit is outermost, so it wins — but the property under
+        # test does not depend on who wins: whichever URL the record
+        # holds must point at a file that still exists.
+        assert final_url == a_url
+        assert _stored_file_exists(final_url), (
+            "the record points at a file that was deleted"
+        )
+        # And B's file — superseded by A before A had ever seen it
+        # committed — was correctly identified as A's own "previous"
+        # and removed. The first, original file was already removed
+        # when B superseded it.
+        assert not _stored_file_exists(first_url)
+        assert not _stored_file_exists(state["b_url"])
+
+
+# ---------------------------------------------------------------------------
+# 8. A failed final commit cannot corrupt the record or lose the old
+#    image.
+# ---------------------------------------------------------------------------
+
+class TestAFailedFinalCommit:
+    """The commit that actually points the record at the new file can
+    itself fail — a constraint violation, a dropped connection. If it
+    does, nothing written in memory before the failed commit was ever
+    persisted: the record still holds its original value, and since
+    ``delete_file`` only ever runs *after* that commit succeeds (see
+    ``_replace_stored_image``), the old file was never touched either.
+    The newly-uploaded file becomes an orphan — wasted storage, not a
+    correctness problem — which is the same trade the October fix
+    already accepted for every other best-effort cleanup in this path.
+    """
+
+    def test_a_failed_commit_leaves_the_old_image_intact(
+        self, client, db, space, monkeypatch,
+    ):
+        from app.creator import routes
+
+        url = f"/api/creator/spaces/{space.slug}/cover"
+        before = upload(client, url, "before.png", PNG, "image/png").json()
+        before_url = before["cover_image_url"]
+
+        real_commit = db.commit
+        state = {"n": 0}
+
+        def failing_commit(*a, **kw):
+            state["n"] += 1
+            # Let the *first* commit (releasing the connection before
+            # the upload) through; fail the *second* one (the write
+            # that would point the record at the new file).
+            if state["n"] == 2:
+                raise RuntimeError("simulated commit failure")
+            return real_commit(*a, **kw)
+
+        monkeypatch.setattr(db, "commit", failing_commit)
+
+        with pytest.raises(RuntimeError):
+            upload(client, url, "after.png", PNG, "image/png")
+
+        # Mirrors the established pattern in
+        # ``test_a_storage_failure_leaves_the_banner_intact``: restore
+        # the real ``commit`` (monkeypatch would do this at teardown
+        # anyway, but the session is reused below) and re-read rather
+        # than rolling back by hand — ``get_db``'s own ``finally:
+        # db.close()`` has already run once for the failed request, and
+        # a second, manual rollback on top of that is what actually
+        # disturbed the fixture's SAVEPOINT here rather than the
+        # production code under test.
+        monkeypatch.setattr(db, "commit", real_commit)
+        db.expire_all()
+        assert db.get(Space, space.id).cover_image_url == before_url
+        assert _stored_file_exists(before_url), (
+            "the working image was removed even though the commit "
+            "that should have replaced it failed"
+        )
