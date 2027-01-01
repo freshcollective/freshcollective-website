@@ -67,6 +67,7 @@ from sqlalchemy.orm import Session
 from app.checkout.stripe_client import get_stripe
 from app.models.payment import (
     ConnectTransferStatus,
+    PaymentFulfilmentStatus,
     PaymentTransaction,
     PaymentTransactionStatus,
     PayoutModel,
@@ -341,6 +342,33 @@ def execute_transfer(
             detail=(
                 f"connect_transfer_status={txn.connect_transfer_status!r}: "
                 "only an owed transfer is sent"
+            ),
+        )
+    if txn.fulfilment_status == PaymentFulfilmentStatus.blocked:
+        # F2. Stripe took the money and Fresh Collective wrote no grants
+        # at all — the buyer received nothing. Paying the creator for it
+        # would pay for an undelivered purchase, which is the same
+        # reasoning ``payout_batch_orchestration`` already applies to the
+        # manual payout queue. That guard existed only on the manual
+        # side; this is the Connect side of the identical rule.
+        #
+        # It has to be re-checked *here* rather than relied on upstream:
+        # on the finite-plan first invoice, ``mark_transfer_owed`` runs
+        # before eligibility is tested, so a row can legitimately be
+        # ``pending`` (owed) and only afterwards become ``blocked``. This
+        # function re-reads under the row lock, so it sees the committed
+        # outcome either way.
+        #
+        # ``SKIPPED``, deliberately, not a failure: the transfer stays
+        # owed rather than being written off. If an operator resolves the
+        # block and fulfilment is applied, the row becomes sendable again
+        # with no clearing step — the same self-healing property the
+        # manual queue gets from expressing this as a query condition.
+        return TransferOutcome(
+            status=SKIPPED,
+            detail=(
+                "fulfilment_status='blocked': money collected but nothing "
+                "delivered, so no creator transfer is owed yet"
             ),
         )
     if not txn.connect_destination_account_id:

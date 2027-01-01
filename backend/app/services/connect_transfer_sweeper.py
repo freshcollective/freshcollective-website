@@ -126,6 +126,23 @@ def _claim_ids(db: Session, *, limit: int) -> list[str]:
               -- in FC's favour. Counted separately below so a held row is
               -- reported rather than silently stalled.
               AND connect_dispute_opened_at IS NULL
+              -- F2. Nor does a purchase that delivered nothing. Money was
+              -- collected and no grants were written, so there is nothing
+              -- for the creator to be paid for yet.
+              --
+              -- Written as a query condition, exactly as
+              -- ``payout_batch_orchestration`` writes it for the manual
+              -- queue, rather than by flipping the row out of ``pending``:
+              -- if an operator resolves the block and fulfilment is
+              -- applied, the row becomes claimable again by itself, with
+              -- no clearing step to forget.
+              --
+              -- ``execute_transfer`` re-checks this under the row lock, so
+              -- the two inline callers that bypass this query are covered
+              -- too. Excluding it here as well keeps a permanently blocked
+              -- row from being claimed every tick and inflating its
+              -- attempt count into a false "transfer needs attention".
+              AND fulfilment_status IS DISTINCT FROM 'blocked'
             ORDER BY created_at ASC
             LIMIT :limit
             """
