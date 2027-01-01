@@ -538,9 +538,9 @@ export default function EventForm({
               helperText={
                 thumbnailSaving
                   ? 'Saving…'
-                  : 'Upload a new image, choose one from your Media Library, or paste a URL. ' +
-                    'Choosing a Library image reuses it — nothing is re-uploaded, so the same ' +
-                    'cover can be used across every Gathering in a Series at no extra cost.'
+                  : 'Upload a new image, choose one from your Media Library, or paste an ' +
+                    'image URL. You can reuse the same image across multiple Gatherings ' +
+                    'without uploading it again.'
               }
             />
             {thumbnailError && <p className="mt-1.5 text-xs text-red-500">{thumbnailError}</p>}
