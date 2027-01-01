@@ -104,6 +104,11 @@ from app.comms.routes import (
 )
 from app.core.config import settings
 from app.core.observability import init_sentry
+from sqlalchemy.exc import TimeoutError as _SQLATimeoutError  # noqa: E402
+from app.core.pool_telemetry import (  # noqa: E402
+    record_pool_timeout as _record_pool_timeout,
+    set_pool_context as _set_pool_context,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -214,6 +219,71 @@ app = FastAPI(
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+# ---------------------------------------------------------------------------
+# FC-API-12 — pool timeout reporting
+# ---------------------------------------------------------------------------
+
+
+@app.exception_handler(_SQLATimeoutError)
+async def _pool_timeout_handler(request, exc: _SQLATimeoutError):
+    """Report pool state at the moment of refusal, then answer 503.
+
+    SQLAlchemy raises this when an acquisition waits out
+    ``pool_timeout``. Previously it surfaced as an unhandled 500 from
+    whichever query happened to be first on its request — which is how
+    FC-API-12 came to be filed against ``get_optional_user``, a frame
+    that holds nothing and merely asks first.
+
+    ``record_pool_timeout`` opens no connection, which is what makes it
+    safe to call here: the pool is by definition exhausted.
+
+    503 with ``Retry-After`` rather than 500: the request was valid and
+    would have succeeded moments earlier or later, and saying so lets
+    the BFF and any client distinguish overload from a defect.
+    """
+    # Logs once, inside ``record_pool_timeout`` — deliberately not a
+    # second line here. Timeouts arrive in bursts, and doubling the
+    # lines would halve the readability of exactly the minutes that
+    # matter.
+    _record_pool_timeout(what=f"{request.method} {request.url.path}")
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "5"},
+        content={
+            "detail": (
+                "The service is briefly at capacity. Nothing has been "
+                "lost — please try again in a moment."
+            ),
+        },
+    )
+
+
+@app.middleware("http")
+async def label_pool_context(request, call_next):
+    """Name this request so any connection it takes is attributable.
+
+    Set *before* the endpoint runs, which is the only moment that is
+    any use — a label applied afterwards would arrive after every
+    checkout it was meant to describe.
+
+    Grouped to the first two path segments (``GET /api/uploads``)
+    rather than the full path. Two reasons, and the first is not
+    performance: the full path of a media request *is* the storage key,
+    so labelling with it would write content identifiers into every
+    saturation log line. Truncating keeps the label free of
+    identifiers. It also groups — twenty images on one page become
+    twenty observations of one label instead of twenty labels.
+
+    The route template would be the ideal label, but routing happens
+    inside ``call_next`` and is therefore not yet known here.
+    """
+    path = request.url.path
+    segments = [s for s in path.split("/") if s][:2]
+    grouped = "/" + "/".join(segments) if segments else "/"
+    _set_pool_context(f"{request.method} {grouped}")
+    return await call_next(request)
 
 # ---------------------------------------------------------------------------
 # CORS — must be configured before routes are registered

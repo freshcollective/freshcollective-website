@@ -45,6 +45,60 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 
+#: Set once per process, not per send — swapping the client on every
+#: message would allocate a new one for no benefit.
+_timeout_configured = False
+
+
+def _configure_timeout(resend_module: Any) -> None:
+    """Bound the outbound socket timeout below the DB pool's own.
+
+    FC-API-12. The SDK ships a 30-second default and applies it, but
+    30 is also ``pool_timeout``, and ``notification_service`` sends
+    email while holding a database session — so a stalled send could
+    occupy a connection for precisely as long as another request was
+    prepared to wait for one.
+
+    ``default_http_client`` is the SDK's documented extension point and
+    ``RequestsClient`` takes the timeout in its constructor, so this
+    needs no monkey-patching and no fork.
+
+    Failure to configure is logged and swallowed. A send that goes out
+    on the SDK's own 30-second default is strictly better than a send
+    that does not go out at all, and this runs on the delivery path.
+    """
+    global _timeout_configured
+    if _timeout_configured:
+        return
+    try:
+        from resend.http_client_requests import (  # type: ignore[import-untyped]
+            RequestsClient,
+        )
+
+        resend_module.default_http_client = RequestsClient(
+            timeout=settings.resend_timeout_seconds,
+        )
+        _timeout_configured = True
+        logger.info(
+            "Resend outbound timeout set to %ss",
+            settings.resend_timeout_seconds,
+        )
+    except Exception:  # noqa: BLE001 — never block delivery over telemetry
+        logger.warning(
+            "Could not set the Resend outbound timeout; the SDK default "
+            "applies. Sends continue.",
+            exc_info=True,
+        )
+        # Not marked configured: a later send retries the configuration
+        # rather than silently running unbounded for the process's life.
+
+
+def reset_timeout_configuration_for_tests() -> None:
+    """Force the next send to reconfigure. Tests only."""
+    global _timeout_configured
+    _timeout_configured = False
+
+
 # Resend event type → normalised Fresh Collective event type.
 _RESEND_EVENT_TYPE_MAP = {
     "email.sent":              "sent",
@@ -161,6 +215,7 @@ class ResendProvider:
         try:
             import resend  # type: ignore[import-untyped]
             resend.api_key = settings.resend_api_key
+            _configure_timeout(resend)
             if options:
                 result = resend.Emails.send(request, options)  # type: ignore[arg-type]
             else:

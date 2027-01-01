@@ -358,6 +358,30 @@ class Settings(BaseSettings):
     # state in development.
     resend_webhook_secret: str | None = None
 
+    # FC-API-12 — the outbound Resend socket timeout, in seconds.
+    #
+    # The SDK already defaults to 30, and that default IS applied. The
+    # problem is the number, not its absence: the database pool's own
+    # timeout is also 30 seconds, and `notification_service` sends
+    # email *inside an open session*. So one stalled send can hold a
+    # connection for exactly as long as a waiting request is willing to
+    # queue for one — which is how an email provider hiccup becomes a
+    # QueuePool exhaustion.
+    #
+    # 10 seconds puts a clear ceiling well inside the pool's window: a
+    # stalled send now fails and releases its connection with 20
+    # seconds to spare, instead of racing the pool timeout. Resend
+    # normally answers in well under a second, so this trades no real
+    # deliverability for a bounded hold.
+    #
+    # Note `requests` treats this as a per-socket-operation timeout
+    # (connect, then read between bytes) rather than a deadline for the
+    # whole call, so a server dribbling bytes can still exceed it. It
+    # is a bound on stalls, not a guarantee of total duration — which is
+    # why Phase 3 moving the send out of the session remains the real
+    # fix, and this is only the immediate safeguard.
+    resend_timeout_seconds: int = 10
+
     # Platform owner — the founder / operator of Fresh Collective. Surfaces
     # as the "Owner" role badge in World Management. Only one person ever
     # holds this. Platform staff without founder status get the "admin"

@@ -20,6 +20,7 @@ import logging
 from datetime import datetime
 
 from app.core.database import SessionLocal
+from app.core.pool_telemetry import pool_context
 from app.services.finite_plan_lifecycle import sweep_expired_grace_plans
 
 
@@ -49,7 +50,8 @@ async def _loop() -> None:
     logger.info("finite_plan_reconciler loop starting (tick=%ss)", _TICK_SECONDS)
     while True:
         try:
-            count = await asyncio.to_thread(sweep_once)
+            with pool_context("job:finite_plan_reconciler"):
+                count = await asyncio.to_thread(sweep_once)
             if count:
                 logger.info("finite_plan_reconciler: suspended %d plan(s)", count)
         except Exception:
