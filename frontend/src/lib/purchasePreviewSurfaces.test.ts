@@ -121,8 +121,12 @@ describe('the Gathering editor shows the preview', () => {
     // went on being displayed because nothing asked. Both branches are
     // asserted so neither can quietly become the only one.
     const src = read(EVENT_FORM)
-    const i = src.indexOf('helperText=')
-    const helper = src.slice(i, i + 700)
+    // Anchored on ``PurchasePreviewSection`` rather than a bare
+    // ``indexOf('helperText=')`` — the Gathering cover picker (added
+    // for Media Library selection) introduced an earlier, unrelated
+    // ``helperText=`` prop of its own.
+    const sectionAt = src.indexOf('<PurchasePreviewSection')
+    const helper = src.slice(sectionAt, sectionAt + 900)
     assert.match(helper, /paymentOptionGatheringsEnabled/)
     assert.match(helper, /Payment Options cover Pathways and Gathering Series/)
     assert.match(helper, /a Payment Option can also include it/)

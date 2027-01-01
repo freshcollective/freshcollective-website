@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { apiUrl } from '@/lib/api'
 import { extractApiErrorFromResponse } from '@/lib/apiError'
+import ImagePickerField from '@/components/creator/ImagePickerField'
 import type { CreatorEvent, CreatorGatheringSeriesSummary, CreatorPathway } from '@/types/platform'
 import { Switch } from '@/components/platform'
 import AboutRichTextEditor from '@/components/ui/AboutRichTextEditor'
@@ -232,9 +233,14 @@ export default function EventForm({
   const [endAfterN, setEndAfterN] = useState<string>('4')
   const [repeatUntil, setRepeatUntil] = useState<string>('')
 
-  // Thumbnail (edit mode only)
+  // Thumbnail (edit mode only). Persisted immediately on change,
+  // the same way it always has been — ``ImagePickerField`` only
+  // supplies the picker UI; saving still happens right away rather
+  // than waiting for the form's own Save button, so a creator who
+  // picks a cover and leaves without touching anything else still
+  // sees it take effect.
   const [thumbnailUrl, setThumbnailUrl] = useState<string | null>(event?.thumbnail_url ?? null)
-  const [thumbnailUploading, setThumbnailUploading] = useState(false)
+  const [thumbnailSaving, setThumbnailSaving] = useState(false)
   const [thumbnailError, setThumbnailError] = useState<string | null>(null)
 
   const [saving, setSaving] = useState(false)
@@ -268,41 +274,42 @@ export default function EventForm({
     )
   }
 
-  async function handleThumbnailUpload(file: File) {
-    setThumbnailUploading(true)
+  /**
+   * ``ImagePickerField``'s single callback shape — a new URL (freshly
+   * uploaded to the Media Library, picked from it, or pasted), or
+   * ``null`` for Remove. One endpoint handles every case:
+   * ``PATCH .../thumbnail`` only ever changes which URL the Gathering
+   * points at and never performs a storage upload itself — picking an
+   * existing image, including reusing the same cover across every
+   * session of a Series, costs nothing more than this one request.
+   *
+   * A brand-new file is handled by the picker's own "Upload" tab
+   * before this is ever called — it POSTs to the Media Library
+   * directly and hands back that asset's URL, the same as every other
+   * ``ImagePickerField`` field in Creator Studio.
+   */
+  async function handleThumbnailChange(next: string | null) {
+    setThumbnailSaving(true)
     setThumbnailError(null)
+    const previous = thumbnailUrl
+    setThumbnailUrl(next)
     try {
-      const formData = new FormData()
-      formData.append('file', file)
       const res = await fetch(apiUrl(`/api/creator/spaces/${spaceSlug}/events/${event!.id}/thumbnail`), {
-        method: 'POST',
+        method: 'PATCH',
         credentials: 'include',
-        body: formData,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ thumbnail_url: next }),
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.ok) {
+        throw new Error(await extractApiErrorFromResponse(res))
+      }
       const data = await res.json()
       setThumbnailUrl(data.thumbnail_url)
-    } catch {
-      setThumbnailError('Upload failed. Please try again.')
+    } catch (err) {
+      setThumbnailUrl(previous)
+      setThumbnailError(err instanceof Error ? err.message : 'Could not update the cover image.')
     } finally {
-      setThumbnailUploading(false)
-    }
-  }
-
-  async function handleThumbnailRemove() {
-    setThumbnailUploading(true)
-    setThumbnailError(null)
-    try {
-      const res = await fetch(apiUrl(`/api/creator/spaces/${spaceSlug}/events/${event!.id}/thumbnail`), {
-        method: 'DELETE',
-        credentials: 'include',
-      })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      setThumbnailUrl(null)
-    } catch {
-      setThumbnailError('Could not remove image.')
-    } finally {
-      setThumbnailUploading(false)
+      setThumbnailSaving(false)
     }
   }
 
@@ -523,66 +530,20 @@ export default function EventForm({
         {isEdit && (
           <div>
             <label className="mb-1.5 block text-sm font-medium text-navy-800">Cover image</label>
-            {thumbnailUrl ? (
-              <div className="flex flex-col gap-3">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={thumbnailUrl}
-                  alt="Gathering cover"
-                  className="h-36 w-full rounded-lg object-cover"
-                />
-                <div className="flex gap-3">
-                  <label className={[
-                    'cursor-pointer rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-black transition-colors hover:border-slate-400',
-                    thumbnailUploading ? 'opacity-50 cursor-not-allowed' : '',
-                  ].join(' ')}>
-                    Replace
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="sr-only"
-                      disabled={thumbnailUploading}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0]
-                        if (f) handleThumbnailUpload(f)
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    disabled={thumbnailUploading}
-                    onClick={handleThumbnailRemove}
-                    className="rounded-lg border border-red-200 px-3 py-1.5 text-xs font-medium text-red-600 transition-colors hover:border-red-300 disabled:opacity-50"
-                  >
-                    Remove
-                  </button>
-                </div>
-                {thumbnailError && <p className="text-xs text-red-500">{thumbnailError}</p>}
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2">
-                <label className={[
-                  'flex cursor-pointer flex-col items-center gap-2 rounded-lg border border-dashed border-border bg-white px-4 py-6 text-center transition-colors hover:border-slate-400',
-                  thumbnailUploading ? 'opacity-50 cursor-not-allowed' : '',
-                ].join(' ')}>
-                  <span className="text-sm text-black">
-                    {thumbnailUploading ? 'Uploading…' : 'Click to upload an image'}
-                  </span>
-                  <span className="text-xs text-black">JPG, PNG, WebP — max 5 MB</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="sr-only"
-                    disabled={thumbnailUploading}
-                    onChange={(e) => {
-                      const f = e.target.files?.[0]
-                      if (f) handleThumbnailUpload(f)
-                    }}
-                  />
-                </label>
-                {thumbnailError && <p className="text-xs text-red-500">{thumbnailError}</p>}
-              </div>
-            )}
+            <ImagePickerField
+              spaceSlug={spaceSlug}
+              value={thumbnailUrl}
+              onChange={handleThumbnailChange}
+              aspectRatio="16/9"
+              helperText={
+                thumbnailSaving
+                  ? 'Saving…'
+                  : 'Upload a new image, choose one from your Media Library, or paste a URL. ' +
+                    'Choosing a Library image reuses it — nothing is re-uploaded, so the same ' +
+                    'cover can be used across every Gathering in a Series at no extra cost.'
+              }
+            />
+            {thumbnailError && <p className="mt-1.5 text-xs text-red-500">{thumbnailError}</p>}
           </div>
         )}
       </Section>
