@@ -135,10 +135,26 @@ def main() -> int:
         #   a) no rows at all  — ``trigger_new_post`` died before
         #      creating any, i.e. the pool refused it at its very first
         #      ``SessionLocal()``.
-        #   b) rows with ``email_sent_at IS NULL`` — the in-app
-        #      notifications exist but the per-member email loop stopped
-        #      partway. This is the partial-delivery case, and it is the
-        #      one a human would never notice.
+        #   b) rows created, but fewer than expected — the loop stopped
+        #      partway.
+        #
+        # **What ``email_sent_at`` does and does not mean.** Two things
+        # make it a weaker signal than it looks, both verified in
+        # ``notification_service.trigger_new_post``:
+        #
+        #   * ``email_service.send`` swallows every provider failure
+        #     ("Callers never see an exception") and ``email_sent_at`` is
+        #     stamped immediately after it returns. So it records *an
+        #     attempt*, not an acceptance by Resend.
+        #   * The ``new_post_email`` preference **defaults to False**, so
+        #     most members are legitimately never emailed and NULL is the
+        #     normal case, not a fault.
+        #
+        # Taken together, a naive "n of m emailed" reading would flag
+        # almost every healthy post as partial. This section therefore
+        # reports the counts and refuses to classify on them — the only
+        # unambiguous signal available here is a post stamped as
+        # processed with **zero** notification rows.
         print("\n[3] Notification outcome per published post")
         print("    (legacy `notifications` table — the path the publisher uses)")
         outcome = db.execute(text("""
@@ -166,30 +182,38 @@ def main() -> int:
             print("    none — no scheduled post published in this window.")
         flagged = 0
         for r in outcome:
-            rows, sent = r["notif_rows"], r["emails_sent"]
+            rows, attempted = r["notif_rows"], r["emails_sent"]
             stamped = r["notifications_processed_at"] is not None
             if stamped and rows == 0:
-                verdict, flagged = "LOST (no notification rows)", flagged + 1
-            elif stamped and sent < rows:
-                verdict, flagged = f"PARTIAL ({sent}/{rows} emailed)", flagged + 1
+                verdict = "NO NOTIFICATION ROWS — investigate"
+                flagged += 1
             elif not stamped:
                 verdict = "not yet dispatched (still retryable)"
             else:
-                verdict = f"ok ({sent}/{rows} emailed)"
+                verdict = f"{rows} rows, {attempted} email attempt(s)"
             print(
                 f"    {r['published_at']}  {r['space_slug'] or '?':<20} "
                 f"{verdict}"
             )
 
+        print(
+            "\n    Reading this honestly:\n"
+            "      * `email attempt(s)` counts calls to the provider, NOT\n"
+            "        deliveries — the send path swallows provider failures and\n"
+            "        stamps `email_sent_at` regardless.\n"
+            "      * A low attempt count is usually CORRECT: the\n"
+            "        `new_post_email` preference defaults to False, so most\n"
+            "        members are deliberately not emailed.\n"
+            "      * Only `NO NOTIFICATION ROWS` is an unambiguous signal, and\n"
+            "        even then a Collective with no other members legitimately\n"
+            "        produces none — check the member count before concluding."
+        )
         if flagged:
             print(
-                f"\n    {flagged} post(s) flagged. These are candidates, not "
-                "proof: a Collective\n    with no eligible recipients "
-                "legitimately produces no rows, and a member\n    who has "
-                "email notifications off legitimately has no "
-                "`email_sent_at`.\n    Cross-check against member count and "
-                "preferences before concluding\n    anything was lost. "
-                "**Do not re-send from here** — this script only reads."
+                f"\n    {flagged} post(s) need a look. **Do not re-send from "
+                "here** — this script only reads, and reversing\n    "
+                "`notifications_processed_at` would re-send historical email "
+                "to real members."
             )
 
         # ── 4. Scheduled posts still waiting ─────────────────────────
