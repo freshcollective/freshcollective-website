@@ -293,7 +293,17 @@ def _note_levels(pool: Any) -> None:
 
 
 def _on_checkin(dbapi_conn: Any, connection_record: Any) -> None:
-    """Hold duration, attributed to whoever checked the connection out."""
+    """Hold duration, attributed to whoever checked the connection out.
+
+    The ``try`` here is load-bearing rather than defensive habit.
+    **SQLAlchemy does not swallow a checkin listener's exception**, and
+    ``pool._return_conn()`` runs *after* ``dispatch.checkin`` — so a
+    listener that raises stops the connection going back to the pool
+    at all. Unguarded, this function would cause the exact exhaustion
+    it exists to measure, one connection per checkin. Pinned by a test
+    that demonstrates the hazard with an unguarded listener and then
+    the guarantee with this one.
+    """
     try:
         info = getattr(connection_record, "info", None)
         if info is None:
@@ -391,25 +401,65 @@ def pool_snapshot(engine: Any | None = None) -> dict[str, Any]:
     return out
 
 
+def _attach_sentry_context(snap: dict[str, Any]) -> None:
+    """Put the pool figures on the Sentry event the log line produces.
+
+    Sentry's logging integration turns the ``logger.error`` below into
+    an event, grouped on the format string — so a recurring exhaustion
+    is one issue with a rising count rather than a stream of
+    near-duplicates. The message alone, though, carries only the few
+    numbers that fit in a sentence. This attaches the whole snapshot as
+    structured context so peak, wait and hold are readable in Sentry
+    without parsing prose out of the Render log.
+
+    Counts only, matching ``capture_job_summary``'s rule: the label is
+    deliberately left out, because it is in the Render log and Sentry
+    context is for the aggregate a person needs in order to decide to
+    go and look.
+
+    Never raises. Reporting failure must not change the response.
+    """
+    try:
+        import sentry_sdk
+
+        if not sentry_sdk.get_client().is_active():
+            return
+        numeric = {
+            k: v for k, v in snap.items() if isinstance(v, (int, float))
+        }
+        sentry_sdk.get_current_scope().set_context("db_pool", numeric)
+    except Exception:  # pragma: no cover — reporting is never load-bearing
+        logger.debug("pool telemetry: Sentry context failed", exc_info=True)
+
+
 def record_pool_timeout(
     engine: Any | None = None, *, what: str | None = None,
+    exc: BaseException | None = None,
 ) -> dict[str, Any]:
-    """Note a pool timeout, log it once, and return the snapshot.
+    """Note a pool timeout, report it once, and return the snapshot.
 
     The snapshot is taken at the moment of refusal, which is the one
     moment the pool's own counters describe the incident rather than
     its aftermath.
 
-    **One line per timeout, emitted here.** Callers get the snapshot
-    back to attach elsewhere (a Sentry context, a response) but must
-    not log it again: a pool timeout arrives in bursts, and two lines
-    per event doubles the noise in precisely the minutes when the log
-    most needs to be readable. ``what`` is the caller's description of
-    the refused work, folded into this one line.
+    **One report per timeout, emitted here.** Callers get the snapshot
+    back to attach to a response, but must not log it again: timeouts
+    arrive in bursts, and two lines per event halves the readability of
+    precisely the minutes that matter. ``what`` is the caller's
+    description of the refused work, folded into this one line.
+
+    ``exc`` preserves the traceback. This matters more than it looks:
+    handling the exception stops Sentry's FastAPI integration reporting
+    it, and the traceback is what named ``get_optional_user:97`` in the
+    original incident. That frame is the victim rather than the cause,
+    but it still identifies which dependency was refused — so the
+    traceback is passed through deliberately rather than traded away
+    for a tidier response.
     """
     with _counters.lock:
         _counters.timeouts += 1
     snap = pool_snapshot(engine)
+    _attach_sentry_context(snap)
     logger.error(
         "db pool timeout%s: %s/%s checked out, overflow=%s, context=%s, "
         "peak=%s, longest hold %.2fs by %s",
@@ -417,6 +467,7 @@ def record_pool_timeout(
         snap.get("checked_out"), snap.get("capacity"), snap.get("overflow"),
         current_pool_context(), snap.get("peak_checked_out"),
         snap.get("hold_max") or 0.0, snap.get("hold_max_label"),
+        exc_info=exc,
     )
     return snap
 

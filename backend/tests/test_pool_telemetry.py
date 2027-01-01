@@ -234,6 +234,120 @@ class TestTheTimeoutHandler:
         assert "__test_pool_timeout_probe" in rendered
         assert "GET" in rendered
 
+    def test_the_handler_is_specific_to_pool_acquisition(self):
+        """``sqlalchemy.exc.TimeoutError`` means one thing — "a
+        connection pool timed out on getting a connection" — and is
+        **not** a subclass of the builtin ``TimeoutError``, which since
+        Python 3.11 is also ``asyncio.TimeoutError``.
+
+        Pinned rather than reasoned about: if a future SQLAlchemy
+        reparented it under the builtin, this handler would silently
+        start converting every unrelated network timeout — Stripe, R2,
+        Resend — into a 503 claiming the database was at capacity.
+        """
+        assert not issubclass(SQLATimeoutError, TimeoutError)
+        assert SQLATimeoutError.__mro__[1].__name__ == "SQLAlchemyError"
+
+    def test_an_unrelated_timeout_is_not_caught_by_the_handler(self):
+        """The other half of the same guarantee, from the outside."""
+        from fastapi import Depends
+        from fastapi.testclient import TestClient
+
+        import app.main as m
+
+        def _unrelated():
+            raise TimeoutError("an R2 read timed out")
+
+        route = "/__test_unrelated_timeout_probe"
+        if not any(getattr(r, "path", None) == route for r in m.app.routes):
+            @m.app.get(route)
+            def _probe(_=Depends(_unrelated)):  # pragma: no cover
+                return {"ok": True}
+
+        client = TestClient(m.app, raise_server_exceptions=False)
+        before = pt.pool_snapshot()["timeouts"]
+        res = client.get(route)
+        assert res.status_code == 500          # not converted to 503
+        assert pt.pool_snapshot()["timeouts"] == before
+
+    def test_the_traceback_is_preserved_for_sentry(self):
+        """Handling the exception stops Sentry's FastAPI integration
+        reporting it, so the traceback has to be passed through
+        deliberately — it is what named the refused dependency in the
+        original incident."""
+        from unittest.mock import patch
+
+        client, route = self._app_with_failing_dependency()
+        with patch.object(pt, "logger") as log:
+            client.get(route)
+
+        assert log.error.call_args.kwargs.get("exc_info") is not None
+
+    def test_the_pool_figures_are_attached_as_sentry_context(self):
+        """The log message carries only the numbers that fit in a
+        sentence; peak, wait and hold should be readable in Sentry
+        without parsing prose out of the Render log."""
+        from unittest.mock import MagicMock, patch
+
+        client, route = self._app_with_failing_dependency()
+        scope = MagicMock()
+        fake = MagicMock()
+        fake.get_client.return_value.is_active.return_value = True
+        fake.get_current_scope.return_value = scope
+        with patch.dict("sys.modules", {"sentry_sdk": fake}):
+            client.get(route)
+
+        scope.set_context.assert_called_once()
+        name, payload = scope.set_context.call_args.args
+        assert name == "db_pool"
+        assert payload["capacity"] == 15
+        # Counts only — the label belongs in the Render log, matching
+        # ``capture_job_summary``'s rule.
+        assert all(isinstance(v, (int, float)) for v in payload.values())
+        assert "hold_max_label" not in payload
+
+    def test_sentry_reporting_failure_does_not_change_the_response(self):
+        from unittest.mock import MagicMock, patch
+
+        client, route = self._app_with_failing_dependency()
+        fake = MagicMock()
+        fake.get_client.side_effect = RuntimeError("sentry is broken")
+        with patch.dict("sys.modules", {"sentry_sdk": fake}):
+            res = client.get(route)
+        assert res.status_code == 503
+
+    def test_retry_after_is_sent_on_safe_methods_only(self):
+        """A pool timeout usually means nothing happened — but a handler
+        that releases and re-acquires mid-request can commit, return its
+        connection, and then be refused the second one. Retrying such a
+        POST would redo committed work."""
+        from fastapi import Depends
+        from fastapi.testclient import TestClient
+
+        import app.main as m
+
+        def _timeout():
+            raise SQLATimeoutError("QueuePool limit reached", None, None)
+
+        route = "/__test_pool_timeout_methods"
+        if not any(getattr(r, "path", None) == route for r in m.app.routes):
+            @m.app.get(route)
+            def _g(_=Depends(_timeout)):  # pragma: no cover
+                return {}
+
+            @m.app.post(route)
+            def _p(_=Depends(_timeout)):  # pragma: no cover
+                return {}
+
+        client = TestClient(m.app, raise_server_exceptions=False)
+        get_res = client.get(route)
+        post_res = client.post(route)
+
+        assert get_res.status_code == 503
+        assert get_res.headers.get("retry-after") == "5"
+        assert post_res.status_code == 503
+        assert post_res.headers.get("retry-after") is None
+
     def test_a_timeout_logs_exactly_one_line(self):
         """Timeouts arrive in bursts. Two lines per event would halve the
         readability of precisely the minutes that matter, so the handler
@@ -306,6 +420,58 @@ class TestItNeverBreaksTheRequest:
             raise RuntimeError("telemetry is broken")
 
         monkeypatch.setattr(pt, "_record_wait", boom)
+        with tiny_engine.connect() as conn:
+            assert conn.execute(text("SELECT 1")).scalar() == 1
+
+    def test_a_raising_checkin_listener_would_leak_the_connection(
+        self, tiny_engine,
+    ):
+        """Why the try/except inside ``_on_checkin`` is load-bearing.
+
+        **SQLAlchemy does not swallow a checkin listener's exception**,
+        and ``pool._return_conn()`` runs *after* ``dispatch.checkin``
+        — so a listener that raises prevents the connection going back
+        to the pool at all. Telemetry would then cause the exact
+        exhaustion it exists to measure, one connection at a time.
+
+        This demonstrates the hazard with a deliberately unguarded
+        listener, so the guarantee in the next test is read as a
+        property rather than an accident.
+        """
+        from sqlalchemy import event
+
+        def unguarded(*_a, **_k):
+            raise RuntimeError("an unguarded listener")
+
+        event.listen(tiny_engine, "checkin", unguarded)
+        try:
+            with pytest.raises(RuntimeError):
+                with tiny_engine.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+            # The hazard, demonstrated: it never came back.
+            assert tiny_engine.pool.checkedout() == 1
+        finally:
+            event.remove(tiny_engine, "checkin", unguarded)
+
+    def test_our_checkin_listener_returns_the_connection_even_when_it_fails(
+        self, tiny_engine,
+    ):
+        """The guarantee. With the real listener, an internal failure
+        costs a debug line and nothing else — the connection returns and
+        the pool stays usable."""
+        from unittest.mock import MagicMock
+
+        broken = MagicMock()
+        broken.lock.__enter__.side_effect = RuntimeError("counters broken")
+        original = pt._counters
+        pt._counters = broken
+        try:
+            with tiny_engine.connect() as conn:
+                assert conn.execute(text("SELECT 1")).scalar() == 1
+        finally:
+            pt._counters = original
+
+        assert tiny_engine.pool.checkedout() == 0
         with tiny_engine.connect() as conn:
             assert conn.execute(text("SELECT 1")).scalar() == 1
 

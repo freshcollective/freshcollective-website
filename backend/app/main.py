@@ -242,15 +242,38 @@ async def _pool_timeout_handler(request, exc: _SQLATimeoutError):
     503 with ``Retry-After`` rather than 500: the request was valid and
     would have succeeded moments earlier or later, and saying so lets
     the BFF and any client distinguish overload from a defect.
+
+    ``Retry-After`` is sent on **safe methods only**. A pool timeout
+    usually means no connection was obtained and therefore nothing
+    happened — but not always: a handler that deliberately releases and
+    re-acquires mid-request (``_replace_stored_image`` is exactly that,
+    from the first FC-API-12 fix) can commit, return its connection,
+    and then be refused the second one. Retrying such a ``POST`` would
+    redo committed work. Nothing in this stack auto-retries today — the
+    BFF has no retry logic and ``fetch`` does not retry a 503 — so this
+    is insurance rather than a fix, and it makes the guarantee
+    structural instead of circumstantial.
     """
-    # Logs once, inside ``record_pool_timeout`` — deliberately not a
-    # second line here. Timeouts arrive in bursts, and doubling the
-    # lines would halve the readability of exactly the minutes that
-    # matter.
-    _record_pool_timeout(what=f"{request.method} {request.url.path}")
+    # Reported once, inside ``record_pool_timeout``: one log line, one
+    # Sentry event (via the logging integration), the traceback
+    # preserved through ``exc``, and the snapshot attached as context.
+    # Deliberately not a second line here.
+    #
+    # The FULL path here, where the saturation and hold lines carry only
+    # a truncated prefix. A deliberate asymmetry, not an oversight: the
+    # high-frequency lines are grouped and must not accumulate content
+    # identifiers, while this one is rare, is the diagnostic line, and
+    # is useless without knowing which request was actually refused. The
+    # key it may contain is a filename under a Collective slug — not a
+    # credential, and already present in Render's own request log. The
+    # presigned URL is the sensitive artefact, and that is never logged.
+    _record_pool_timeout(
+        what=f"{request.method} {request.url.path}", exc=exc,
+    )
+    safe = request.method.upper() in ("GET", "HEAD", "OPTIONS")
     return JSONResponse(
         status_code=503,
-        headers={"Retry-After": "5"},
+        headers={"Retry-After": "5"} if safe else {},
         content={
             "detail": (
                 "The service is briefly at capacity. Nothing has been "
