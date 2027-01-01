@@ -16,6 +16,7 @@ import CollectiveSidebarPanel from '@/components/spaces/CollectiveSidebarPanel'
 import type { EventSummary, MemberProfile, SpaceResponse, SpaceAccessStatus, AccessPassSummary } from '@/types/platform'
 import { collectiveTimezone } from '@/lib/collectiveTimezone'
 import { parseServerDatetime } from '@/lib/dateTime'
+import { standaloneAmong } from '@/lib/seriesArchive'
 
 interface SeriesSummary {
   id: string
@@ -92,11 +93,21 @@ export default async function SpaceEventsPage({ params }: Props) {
   const activePasses = passes.filter((p) => p.status === 'active' && p.pass_type === 'term_pass')
 
   // Standalone Gatherings only on the landing — Series children
-  // live inside their Series page per the U1 information model.
-  // (Backend already filters events cleanly; the client-side
-  // filter here is deliberate insurance against Series children
-  // ever slipping through the upcoming feed.)
-  const standaloneEvents = events.filter((e) => !e.series_id)
+  // live inside their Series page per the U1 information model,
+  // reached through the Series card rendered alongside them here.
+  //
+  // But only when that card is actually here: `series` is now
+  // scoped to `upcoming`, so a Gathering scheduled past its own
+  // Series' end date — nothing validates against this — outlives
+  // its Series' card once that Series is classified completed and
+  // moves to Past Gatherings. Hiding such a Gathering anyway would
+  // not de-duplicate it against anything on this page; it would
+  // make a genuinely upcoming Gathering disappear. `standaloneAmong`
+  // only folds an occurrence into a Series card when that Series is
+  // actually in the list being rendered — the same member-safe rule
+  // Past Gatherings uses.
+  const visibleSeriesIds = new Set(series.map((s) => s.id))
+  const standaloneEvents = standaloneAmong(events, visibleSeriesIds)
 
   // Authoritative counts — the members list is privacy-filtered for
   // learner-role viewers (see spaces.get_space + members.list_members).

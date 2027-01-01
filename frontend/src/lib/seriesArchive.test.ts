@@ -301,3 +301,42 @@ describe('which Gatherings are standalone, for a member who cannot reach every S
     assert.equal(occurrenceCountAmong([], new Set(['es_1'])), 0)
   })
 })
+
+describe('the member Gatherings landing uses the member-safe rule', () => {
+  const MEMBER_LANDING = join(
+    SRC, 'app', 'spaces', '[slug]', 'events', 'page.tsx',
+  )
+  const MEMBER_ARCHIVE = join(
+    SRC, 'app', 'spaces', '[slug]', 'events', 'archive', 'page.tsx',
+  )
+
+  it('does not hide a Gathering just because it has a series_id', () => {
+    // The bug this closes: a Gathering scheduled past its own
+    // Series' end date outlives that Series' card once the Series is
+    // classified completed and moves to Past Gatherings. The old
+    // inline `!e.series_id` filter hid it unconditionally; only
+    // `standaloneAmong`, checked against the Series actually on this
+    // page, tells the two cases apart.
+    const source = readFileSync(MEMBER_LANDING, 'utf8')
+    assert.ok(
+      !/events\.filter\(\(e\) => !e\.series_id\)/.test(source),
+      'the unconditional series_id filter is back',
+    )
+    assert.ok(/standaloneAmong\(events, visibleSeriesIds\)/.test(source))
+  })
+
+  it('builds the visible set from the Series actually fetched for this page', () => {
+    const source = readFileSync(MEMBER_LANDING, 'utf8')
+    assert.ok(/new Set\(series\.map\(\(s\) => s\.id\)\)/.test(source))
+    // That fetch must itself be scoped — an unscoped list would put
+    // a completed Series' card back on the landing it was removed
+    // from, which would make this de-duplication rule moot.
+    assert.ok(/getSpaceGatheringSeries\(slug, 'upcoming'\)/.test(source))
+  })
+
+  it('the archive page applies the same rule against its own archive Series', () => {
+    const source = readFileSync(MEMBER_ARCHIVE, 'utf8')
+    assert.ok(/standaloneAmong\(events, visibleSeriesIds\)/.test(source))
+    assert.ok(/getSpaceGatheringSeries\(slug, 'archive'\)/.test(source))
+  })
+})
