@@ -219,6 +219,27 @@ billing as a side effect of another feature. Background:
 `docs/stripe-implementation-plan.md`, `docs/connect-go-live.md`,
 `docs/finite-payment-plans-lifecycle.md`.
 
+**Commerce changes.** Any change touching payments, memberships, entitlements,
+refunds or payouts follows `docs/commerce-integrity-checklist.md` and checks
+`docs/deferred-commerce-risks.md` — the register of accepted and open
+commerce-integrity risks, seeded from the 2 Jan 2027 Commerce Integrity
+Review. Two rules bind:
+
+- **A deferred financial risk goes in the register, never only in a code
+  comment.** A comment is invisible to every process that reads code later
+  without reading it.
+- **Never pin a deferral with a passing test.** A test asserting the system
+  does *not* do something we intend to do later must say so in its name —
+  `test_schedule_cancellation_deferred_see_F1`, not
+  `test_removal_never_calls_stripe`. The second reads as a requirement and
+  blocks the eventual fix from landing cleanly.
+
+**A commerce feature flag flip is a release**, with no commit and no diff,
+and can expose more behaviour than a month of merges. Work through the
+flag's own `render.yaml` note, re-verify it against current code rather than
+trusting it blindly, and re-check the register for any entry the flag newly
+makes reachable.
+
 **CSV exports.** Escape any leading `=`, `+`, `-`, `@`, tab or carriage return
 against spreadsheet formula injection, emit a UTF-8 BOM so Excel opens the file
 correctly, and never include credentials, payment details or account internals.

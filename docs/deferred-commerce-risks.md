@@ -1,0 +1,544 @@
+# Deferred Commerce Risks — Register
+
+> Companion to `docs/commerce-integrity-checklist.md`. One entry per
+> accepted or open commerce-integrity risk. Seeded 2 January 2027 from
+> the Commerce Integrity Review, conducted after every commerce
+> feature flag was enabled in production. No known customer financial
+> loss or impact at time of writing — this is preventative work.
+>
+> **How to use this file:** before a commerce-relevant release, read
+> every entry whose Status is not `closed`. Before flipping a
+> commerce feature flag, re-check every entry's Production
+> reachability against what the flag newly exposes (Gate B in the
+> checklist).
+>
+> Statuses: `reachable` (blocks a commerce release touching the same
+> area) · `deferred (accepted)` (documented, not release-blocking,
+> approver and date recorded) · `in remediation` (actively being
+> fixed) · `closed` (evidence recorded below).
+
+---
+
+## F1 — Creator-initiated removal does not stop a live payment plan
+
+- **Description.** A creator removing a member part-way through a
+  finite instalment plan revokes their access and cancels their
+  bookings while the Stripe `SubscriptionSchedule` keeps collecting
+  the remaining instalments.
+- **Intended business rule (approved 2 Jan 2027).** A creator-initiated
+  removal that withdraws the purchased access must cancel every
+  relevant active finite payment plan. Instalments already collected
+  are not automatically refunded. Historical financial records are
+  preserved. The creator is clearly informed. A provider cancellation
+  failure must never be reported as success. Independently purchased
+  access and entitlements are respected. Member-initiated departure
+  is a separate policy and is already correctly guarded (refused
+  outright on a live plan).
+- **Actual behaviour.** `creator.routes.remove_member` has never
+  consulted `purchase_plans`. Mitigated but not closed: removal is
+  refused with **409** unless the reason is behavioural *and* the
+  creator passes `acknowledge_active_payment_plan=True`
+  (`creator/routes.py:7414-7440`), and a derived
+  `payment_action_required` warning is raised. So the creator is
+  stopped and told — the gap is that proceeding does not stop Stripe.
+- **Potential impact.** Financial — a removed member continues to be
+  charged for access they no longer hold.
+- **Production reachability.** Reachable wherever a creator-owned
+  Collective sells a finite payment plan and a creator removes a
+  member mid-plan. Not dependent on any feature flag.
+- **Approved deferral.** Not deferred as "accepted" — scheduled for
+  **Phase 1 remediation**. Implementation requires resolving the
+  multiple-live-plans gap below before proceeding (see Outstanding
+  questions).
+- **Release restrictions.** Any change to `remove_member`,
+  `membership_removal.py`, or the finite-plan cancellation path is
+  blocked pending this entry's closure, except the approved Phase 1
+  remediation itself.
+- **Closure evidence required.**
+  - A test exercising a real removal against a member holding **two**
+    live plans in the same Collective, asserting both are cancelled
+    or the whole removal aborts with local state unchanged.
+  - The two defect-locking tests below replaced with outcome-based
+    tests in the same commit as the fix.
+  - Reconciliation check 4 (candidates list) returns no *new* rows
+    after the fix ships, checked against the same window before and
+    after.
+- **Defect-locking tests to replace (not delete) during remediation.**
+  - `tests/test_payment_integrity_followup.py:489` —
+    `test_removal_never_calls_stripe`
+  - `tests/test_creator_removal_reasons_and_bans.py:901` —
+    `test_no_stripe_schedule_is_touched`
+- **Status.** `reachable`.
+- **Commit references.** Identified in the Commerce Integrity Review,
+  2 Jan 2027 (no fix commit yet).
+- **Outstanding product decision.** Confirmed approach is **all the
+  member's live plans in the Collective, provider-first, per plan**.
+  Per explicit instruction, this must not be described as atomic —
+  a database transaction cannot reverse a Stripe cancellation that has
+  already succeeded. Before implementation, the mechanism must
+  demonstrably handle: partial provider success across multiple
+  plans; accurate local records surviving a partial failure (a plan
+  Stripe confirmed cancelled must not be left looking live, and vice
+  versa); an aborted removal leaving no inconsistent partial state;
+  safe retry of a removal that partially succeeded; a plan that
+  changes state concurrently (e.g. completes naturally mid-removal);
+  and that independently purchased access/entitlements are
+  unaffected throughout. `live_plans_by_member` (`membership_removal.py:354`)
+  is documented as returning **at most one plan id per member** and
+  cannot be the basis for this — a new enumeration is needed.
+
+---
+
+## F2 — A blocked first invoice leaves the Stripe schedule collecting
+
+- **Description.** If eligibility fails at the first invoice (e.g. the
+  creator banned the member between starting the plan and the invoice
+  clearing), the member gets no access, the transaction is marked
+  `blocked`, and the Stripe schedule continues collecting every
+  remaining instalment.
+- **Intended business rule (approved 2 Jan 2027).** A blocked first
+  invoice is **terminal** for that payment plan. Remaining instalments
+  are cancelled automatically; the cancelled schedule is never revived
+  even if eligibility is later restored. No automatic webhook-issued
+  refund. Money already collected but undelivered requires prompt,
+  visible administrator resolution — excluded from **every** payout
+  and transfer mechanism, Stripe Connect included, not only manual
+  batches. A failed cancellation attempt or a duplicate webhook must
+  not leave the schedule collecting indefinitely without a durable
+  recovery path. The member must be told their purchase failed. The
+  original payment must be resolved before any fresh purchase is
+  encouraged. Broader notification design is a separate workstream.
+- **Actual behaviour.** Explicitly documented in code
+  (`finite_plan_handlers.py:1234-1240`): *"the Stripe SubscriptionSchedule
+  keeps collecting the remaining instalments — cancelling it is the
+  payment-integrity work held for the next batch."* Contrast: a card
+  **decline** on the first payment *does* cancel the schedule
+  (`test_fip4a_first_payment.py:411`); only an *eligibility* block does
+  not.
+- **Partially verified already.** Money collected on a blocked
+  invoice is excluded from the **manual payout batch** query
+  (`payout_batch_orchestration.py:145-168`, condition
+  `fulfilment_status IS DISTINCT FROM 'blocked'`). **Not yet verified**
+  for the Stripe Connect transfer path — closure requires confirming
+  `connect_payout_model.py` / `connect_transfers.py` carry the same
+  exclusion, since the review only checked the manual-batch query.
+- **Potential impact.** Financial (money collected, nothing
+  delivered, no access) and administrative (no visible ageing signal
+  today — the row is findable but nothing flags its age).
+- **Production reachability.** Reachable wherever a finite payment
+  plan is sold and a member's eligibility can change between purchase
+  and first-invoice clearing (a ban, a removal). Not feature-flag
+  gated.
+- **Approved deferral.** Not deferred — scheduled for **Phase 1
+  remediation**, alongside F1 (same provider-cancellation mechanism).
+- **Release restrictions.** Any change to `finite_plan_handlers.py`'s
+  eligibility-check branch is blocked pending this entry's closure,
+  except the approved remediation itself.
+- **Closure evidence required.**
+  - Confirmation, by reading `connect_payout_model.py` and
+    `connect_transfers.py` (or by test), that a `blocked` transaction
+    is excluded from Connect transfers as well as manual batches.
+  - A test that a blocked first invoice results in no collectable
+    schedule, and that the block is terminal (eligibility being
+    restored afterward does not revive it).
+  - A test that a duplicate webhook delivery and a failed
+    cancellation attempt both leave the row recoverable on retry,
+    never silently abandoned.
+  - An ageing signal (age of `blocked` rows) visible to an operator.
+  - Confirmation the member is notified (policy only here; the
+    notification mechanism itself is the separate workstream).
+  - New reconciliation check (below) returns no *new* aged rows after
+    the fix, on the same comparison window.
+- **Defect-locking test to replace (not delete) during remediation.**
+  - `tests/test_checkout_membership_safeguard.py:690` —
+    `test_neither_handler_calls_stripe_in_that_branch`
+- **Status.** `reachable`.
+- **Commit references.** Identified in the Commerce Integrity Review,
+  2 Jan 2027 (no fix commit yet).
+
+---
+
+## F3 — Refunding a bundle does not release its Gathering seat
+
+- **Description.** A fully refunded Payment Option bundle that
+  includes a standalone Gathering leaves the booking `confirmed` and
+  the seat occupied.
+- **Intended business rule.** A fully refunded purchase of any kind
+  that included a bookable seat should release that seat. (Partial
+  refunds deliberately do not — see F7.)
+- **Actual behaviour.** `gathering_refund_reconciliation.py` filters
+  on `transaction_type == 'gathering_ticket_purchase'`. A bundle
+  purchase records `member_payment_option_purchase`, a different
+  type, so it is never considered.
+- **Correction recorded during review.** The `render.yaml` note for
+  `STANDALONE_GATHERING_PAYMENT_OPTIONS_ENABLED` warns that *"the
+  lifecycle branches for a failed later instalment and for partial
+  refunds of a bundle are not implemented."* On inspection this is
+  half stale: the **failed-later-instalment** branch **is**
+  implemented (`_release_future_plan_bookings` anchors on
+  `EventBooking.purchase_plan_id`, added by migration 184 "for exactly
+  this") but is **untested in either direction** — the booking-release
+  test suite exercises only `access_pass_id`-linked bookings. The
+  **partial-refund** branch is a deliberately pinned no-op
+  (`test_standalone_gathering_payment_options.py:1500`,
+  `skipped_reason == "not_fully_refunded"`) — that is F7, not a
+  defect.
+- **Potential impact.** Access/entitlement inconsistency. No money is
+  wrong; a refunded seat cannot be resold.
+- **Production reachability.** Reachable now that
+  `STANDALONE_GATHERING_PAYMENT_OPTIONS_ENABLED` is enabled. Was not
+  reachable before — this is the worked example for Gate B.
+- **Approved deferral.** Not deferred — scheduled for **Phase 2**.
+- **Release restrictions.** None beyond the general gate; no test
+  currently locks this defect in.
+- **Closure evidence required.**
+  - A test that fully refunding a bundle containing a Gathering
+    releases the seat to capacity.
+  - A test (currently absent) that a **failed later instalment** on a
+    bundle releases its Gathering bookings, exercising the
+    `purchase_plan_id` anchor directly rather than only the
+    `access_pass_id` path.
+  - Reconciliation check 3 (refunded bundles, future events only)
+    returns zero after the fix, on rows created after the fix ships.
+- **Status.** `reachable`.
+- **Commit references.** Identified in the Commerce Integrity Review,
+  2 Jan 2027.
+
+---
+
+## F4 — Gathering ticket platform fee floors where every other path rounds
+
+- **Description.** `gathering_tickets.py:558` computes
+  `gross * fee_bps // 10_000` (floor). Pathway checkout
+  (`checkout/routes.py:1441`), instalments
+  (`finite_plan_handlers.py:1134`, `finite_plan_lifecycle.py:348`) and
+  membership (`collective_membership_lifecycle.py:170`) all use
+  `round()`. Six implementations of one rule, two rounding behaviours.
+- **Intended business rule.** `docs/stripe-implementation-plan.md:827-829`
+  (6 June 2026, predates the code): mandates `round()` and states
+  *"Never use `floor()`."*
+- **Actual behaviour.** Introduced in `e97c4ee` (22 July 2026).
+  Floor yields a platform fee up to 1 cent lower than round, on
+  **48%** of prices between A$1 and A$200 at both 8% and 4% — always
+  1 cent, always in the creator's favour, the member's gross
+  unaffected.
+- **Why it survived testing.** Every gathering ticket price in the
+  test suite is a multiple of 25 cents, which divides exactly at 800
+  bps and 400 bps — floor and round agree by construction. Exactly one
+  assertion in the suite (`test_stage5a4b_webhook_commit.py:161`,
+  599¢ → 48¢) uses a price that would distinguish them, and it is on
+  the membership path, which already rounds.
+- **Potential impact.** Financial, minor — Fresh Collective
+  under-collects its own commission. No member is overcharged.
+- **Production reachability. Currently NONE**, verified: at 0 bps
+  (Founding Creator, the only plan presently selling), `floor` and
+  `round` are numerically identical for any gross amount — there is
+  nothing to round. Becomes reachable the first time a creator on
+  **Creator (800 bps)** or **Pro (400 bps)** sells a standalone
+  Gathering ticket.
+- **Approved deferral.** Not deferred — scheduled for **Phase 2**,
+  deliberately last within that phase given zero current exposure.
+- **Release restrictions.** None currently reachable; becomes
+  `reachable` the day a non-Founding-Creator plan sells a ticket —
+  re-check this entry's status at that point.
+- **Closure evidence required.**
+  - One canonical `platform_fee_cents(gross, bps)` function, called
+    from all six current sites.
+  - A parametrised test at a price that does **not** divide evenly at
+    the configured rates (e.g. A$19.99, not a multiple of 25 cents),
+    asserting all purchase paths agree.
+  - Reconciliation check 1, run once before the fix ships (to record
+    any historical under-collection at the rates that were actually
+    live) and once after (expecting `under_collected_cents = 0` for
+    all transactions from the fix onward).
+- **Status.** `deferred (accepted)` — approved 2 Jan 2027 by Lindsey,
+  on the basis of zero current production reachability. Re-opens to
+  `reachable` automatically the first time a ticket sells on a
+  non-zero-fee plan; this is a standing instruction, not something
+  that needs re-approving each time it is checked.
+- **Commit references.** Defect introduced `e97c4ee` (22 Jul 2026);
+  identified in the Commerce Integrity Review, 2 Jan 2027.
+
+---
+
+## F5 — Manual/complimentary grants are filed as test-mode regardless of environment
+
+- **Description.** `_space_payment_options_routes.py:1694` hardcodes
+  `stripe_mode="test"` on every manual/complimentary grant
+  transaction.
+- **Intended business rule.** `docs/deferred-record-offline-payment.md:54-58`
+  names this exact defect for a sibling feature and says it *"must not
+  repeat."*
+- **Actual behaviour.** It repeated. `PaymentTransaction.stripe_mode`
+  is a filter in six admin routes (`admin/routes.py:915,1110,1158,
+  3147,3547,3691`) and in `reporting/eligibility.py:149`. In a
+  live-mode platform, every grant made this way is invisible to live
+  reporting, admin payment views and payout eligibility — the row
+  exists specifically as "a $0 audit anchor" and is filed where the
+  audit cannot see it.
+- **Potential impact.** Administrative/reporting only. Gross is A$0,
+  fee is 0, payout is `not_applicable` — no money is wrong.
+- **Production reachability.** Reachable on every manual grant made
+  while the platform runs in live mode. Not feature-flag gated.
+- **Approved deferral.** Not deferred — scheduled for **Phase 3**,
+  sequenced **after F9** (see below).
+- **Release restrictions.** None beyond the general gate.
+- **Closure evidence required.**
+  - The one-line fix: `stripe_mode=settings.stripe_mode`.
+  - A test (new, via F9's fixture) asserting a grant's `stripe_mode`
+    matches the environment.
+  - Reconciliation check 2 returns no *new* `test`-mode $0 rows after
+    the fix ships; existing mislabelled rows are a separate,
+    explicitly-approved backfill decision, not part of this fix.
+- **Status.** `reachable`.
+- **Commit references.** Identified in the Commerce Integrity Review,
+  2 Jan 2027.
+
+---
+
+## F6 — A configurable deposit is never collected
+
+- **Description.** `PaymentOptionSchedule.upfront_amount_cents` is
+  accepted by the creator API and stored; nothing ever charges it.
+- **Intended business rule.** A field a creator can set should either
+  be honoured or rejected; it should not silently do nothing.
+- **Actual behaviour, and why severity is downgraded.** The creator UI
+  exposes no field for it (only direct API callers or legacy rows can
+  set it), and the purchase preview already warns in plain language:
+  *"upfront amount set, but it is not collected… Remove the upfront…"*
+  (`lib/purchasePreview.ts:148-156`). The arrangement resolver reports
+  it honestly as `unsupported_upfront_amount_cents` rather than
+  echoing it back as fact.
+- **Potential impact.** Misleading control only; no member is
+  mischarged, because they are charged exactly what the schedule's
+  instalments say.
+- **Production reachability.** Low — requires a direct API call or a
+  legacy row; not reachable through any current UI.
+- **Approved deferral.** `deferred (accepted)` — approved 2 Jan 2027,
+  lowest priority, scheduled for **Phase 3** after F9 → F5.
+- **Release restrictions.** None.
+- **Closure evidence required.** The creator API refuses a non-zero
+  `upfront_amount_cents` with a 422 naming the reason, so the value
+  cannot enter the system at all; a count of existing non-zero rows
+  recorded (expected zero or a small handful) before the refusal
+  ships.
+- **Status.** `deferred (accepted)`.
+- **Commit references.** Identified in the Commerce Integrity Review,
+  2 Jan 2027.
+
+---
+
+## F7 — Partial refunds never change booking or access state
+
+- **Description.** A partially refunded Gathering ticket keeps the
+  booking, the seat, and the access.
+- **Assessment.** **Intentional business rule, not a defect.**
+  Documented at `gathering_refund_reconciliation.py:24-30`: *"the
+  member is still coming, and the creator has made a goodwill
+  adjustment, not a cancellation."* Explicitly tested and pinned —
+  `test_standalone_gathering_payment_options.py:1500`.
+- **Action.** None. Recorded here only so a future review does not
+  re-discover this as a defect. Worth stating explicitly in the World
+  Builders Payments guide so creators understand a partial refund is a
+  money-only act.
+- **Status.** `closed` (by design — never open).
+- **Commit references.** N/A — pre-existing, deliberate design.
+
+---
+
+## F8 — The bundle checkout webhook never reconciles the amount Stripe actually collected
+
+- **Description.** `_handle_checkout_completed`
+  (`webhooks/routes.py:736`) reads `metadata`, `payment_status` and
+  `payment_intent` from the webhook payload and never reads
+  `amount_total`. Every downstream figure (fee, earnings, transfer,
+  reporting) is computed from the amount decided at session-create,
+  never checked against what Stripe reports collecting.
+- **Intended business rule.** Invariant 1: members are charged the
+  correct amount, and the system should know it, not assume it.
+- **Actual behaviour, by contrast.** The **gathering ticket** path
+  does check — `webhooks/routes.py:579,610-612` raises
+  `FulfilmentTerminal` when "the amount disagrees." The Payment Option
+  path has no equivalent guard.
+- **Why missed.** The test certifying this path end-to-end
+  (`test_checkout_unified.py:783-791`) constructs the webhook payload
+  with **no `amount_total` key at all**, so it cannot distinguish
+  "verified" from "never looked."
+- **Potential impact.** Financial — any drift between the session-create
+  amount and the amount Stripe actually collects (a dashboard coupon,
+  automatic tax, currency settlement) is silently absorbed into every
+  downstream figure with no record that it happened.
+  `processing_fee_reconciliation.py` is explicitly scoped to the
+  processing fee only and cannot catch this.
+- **Production reachability.** Reachable on every Payment Option
+  (bundle) purchase. Not feature-flag gated.
+- **Approved deferral.** Not deferred — scheduled for **Phase 2**,
+  first in that phase (it mis-records money on every bundle purchase
+  going forward, unlike F3 and F4 which are narrower).
+- **Release restrictions.** None beyond the general gate; no test
+  currently locks this in.
+- **Closure evidence required.**
+  - The Payment Option webhook applies the same `amount_total` guard
+    the gathering path already uses.
+  - `test_checkout_unified.py`'s end-to-end test updated to include
+    `amount_total` and to assert a mismatch is refused.
+  - Forms part of the Phase 4 end-to-end chain test design.
+- **Status.** `reachable`.
+- **Commit references.** Identified in the Commerce Integrity Review,
+  2 Jan 2027.
+
+---
+
+## F9 — The manual-grant endpoint has zero backend tests
+
+- **Description.** `POST /api/creator/spaces/{slug}/commerce/manual-grant`
+  and its siblings (`edit_manual_grant_metadata`,
+  `cancel_manual_grant`) have no backend tests at all — confirmed by
+  grep across the entire test suite for the route, its handlers and
+  its request/response schemas.
+- **Intended business rule.** Invariant 7: every creator-facing
+  payment mechanism should have test coverage proportionate to being
+  a production, money-adjacent endpoint.
+- **Actual behaviour.** The endpoint is live — Creator Studio's Access
+  page calls it directly — with no test exercising it. This is *why*
+  F5 exists: the `stripe_mode="test"` literal sits two lines below
+  `payout_status=not_applicable` in a constructor no test has ever
+  run.
+- **Potential impact.** Coverage gap, not a financial defect in
+  itself — but it is the reason F5 went unnoticed and the reason any
+  future change to this endpoint ships unverified.
+- **Production reachability.** N/A — this is a test-coverage finding.
+- **Approved deferral.** Not deferred — scheduled for **Phase 3**,
+  immediately **before** F5, since its fixture is the vehicle that
+  proves F5's fix.
+- **Release restrictions.** Any change to the manual-grant route
+  should not ship without at least the baseline test below.
+- **Closure evidence required.** Route-level tests covering: a
+  successful grant and its ledger row shape (including
+  `assert txn.stripe_mode == settings.stripe_mode`, closing F5 in the
+  same pass); duplicate-grant refusal; archived-Option refusal; the
+  edit and cancel siblings.
+- **Status.** `reachable`.
+- **Commit references.** Identified in the Commerce Integrity Review,
+  2 Jan 2027.
+
+---
+
+## Reconciliation checks
+
+Read-only. Every query returns counts, aggregates, or row identifiers
+only — no personal data (no names, no emails, no per-member amounts
+beyond what is needed to locate the row). Run by hand at each
+commerce-relevant release; proportionate to one selling creator. All
+six validated against the local schema for syntax and shape; **local
+results are never evidence about production.**
+
+### Check 5 — commercially eligible Creator Plan (run first; F1/F2 precondition)
+
+Checks eligibility, not merely the presence of a subscription row —
+both `community` (forbids paid offers by code, not by database value)
+and a missing/lapsed subscription are surfaced.
+
+```sql
+SELECT s.slug AS collective,
+       COALESCE(cp.slug, '(none)')                    AS plan_slug,
+       COALESCE(cs.status::text, '(no subscription)') AS sub_status,
+       CASE
+         WHEN cs.id IS NULL         THEN 'BLOCKED 409 - no active subscription'
+         WHEN cp.slug = 'community' THEN 'BLOCKED 403 - plan forbids paid offers'
+         ELSE 'eligible'
+       END AS paid_checkout
+  FROM spaces s
+  LEFT JOIN creator_subscriptions cs
+         ON cs.user_id = s.creator_id
+        AND cs.status IN ('active','trialing','past_due')
+  LEFT JOIN creator_plans cp ON cp.id = cs.creator_plan_id
+ WHERE s.creator_id IS NOT NULL
+ ORDER BY 4, 1;
+```
+
+### Check 1 — fee rounding, self-validating against F4
+
+Counts, rather than assumes, whether a rounding tie is even reachable
+at the rates actually in use (ties are impossible at 0/400/800 bps;
+reachable at 250/750/1000/1250 bps). `rounding_ties_present = 0`
+means the comparison below it is exact; non-zero means a new fee rate
+has been introduced that this check needs to be revisited for.
+
+```sql
+WITH t AS (
+  SELECT gross_amount_cents g, platform_fee_basis_points b, platform_fee_cents f
+    FROM payment_transactions
+   WHERE transaction_type = 'gathering_ticket_purchase'
+     AND status IN ('succeeded','partially_refunded')
+)
+SELECT count(*)                                           AS txns,
+       count(*) FILTER (WHERE (g*b) % 10000 = 5000)       AS rounding_ties_present,
+       COALESCE(sum(f),0)                                 AS fee_charged,
+       COALESCE(sum(round(g*b/10000.0)),0)                AS fee_if_rounded,
+       COALESCE(sum(round(g*b/10000.0)),0) - COALESCE(sum(f),0) AS under_collected_cents
+  FROM t;
+```
+
+### Check 2 — manual grants filed in the wrong mode (F5)
+
+```sql
+SELECT stripe_mode, count(*) AS n
+  FROM payment_transactions
+ WHERE gross_amount_cents = 0 AND payout_status = 'not_applicable'
+ GROUP BY stripe_mode;
+```
+
+### Check 3 — fully refunded bundles still holding a seat (F3)
+
+Restricted to **full** refunds only — `refunded_amount_cents >=
+gross_amount_cents` — and future events only, so a partially refunded
+booking (F7, intentional) never appears here.
+
+```sql
+SELECT count(DISTINCT b.id) AS stuck_seats
+  FROM payment_transactions t
+  JOIN event_bookings b ON b.payment_transaction_id = t.id
+  JOIN events e ON e.id = b.event_id
+ WHERE t.transaction_type = 'member_payment_option_purchase'
+   AND t.status = 'refunded'
+   AND t.refunded_amount_cents >= t.gross_amount_cents
+   AND b.status = 'confirmed'
+   AND e.starts_at > now();
+```
+
+### Check 4 — removal/live-plan candidates (F1)
+
+Returns **candidates to investigate**, not a count of confirmed harm —
+a local plan status does not by itself prove Stripe is still charging
+(the schedule may have completed or been cancelled directly in the
+Dashboard). Carries the fields needed to check Stripe by hand.
+
+```sql
+SELECT p.id AS plan_id, p.status AS local_plan_status,
+       (p.provider_subscription_schedule_id IS NOT NULL) AS has_provider_schedule,
+       p.installments_paid, p.installments_expected,
+       m.status AS membership_status
+  FROM purchase_plans p
+  JOIN space_memberships m
+    ON m.user_id = p.member_user_id AND m.space_id = p.space_id
+ WHERE p.status IN ('pending_setup','active','payment_problem','suspended')
+   AND m.status = 'removed'
+ ORDER BY p.created_at;
+```
+
+### Check F2 — money collected, access never delivered
+
+New check, added for F2. Every row is money taken with nothing
+delivered; `created_at` is the ageing signal and `plan_status` shows
+whether the schedule is still live.
+
+```sql
+SELECT t.id, t.transaction_type, t.gross_amount_cents, t.created_at,
+       p.id AS plan_id, p.status AS plan_status
+  FROM payment_transactions t
+  LEFT JOIN purchase_plans p ON p.id = t.purchase_plan_id
+ WHERE t.fulfilment_status = 'blocked'
+   AND t.status IN ('succeeded','partially_refunded')
+ ORDER BY t.created_at;
+```
