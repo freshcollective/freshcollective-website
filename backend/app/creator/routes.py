@@ -49,7 +49,6 @@ from app.core.storage import (
     StorageDeleteError,
     delete_file,
     delete_keys,
-    save_file,
     save_file_streaming,
     save_media_file,
     save_media_file_streaming,
@@ -2578,59 +2577,175 @@ def update_home_config(
     return _home_config_out(space)
 
 
+# ---------------------------------------------------------------------------
+# Replacing a single stored image — shared by cover / logo / pathway
+# cover / Gathering thumbnail.
+# ---------------------------------------------------------------------------
+#
+# FC-API-12 (31 Dec 2026): a burst of QueuePool timeouts traced to these
+# four handlers. Two faults, addressed together because fixing one
+# without the other leaves the real exposure standing.
+#
+# 1. Event-loop blocking. Each handler was ``async def`` calling
+#    ``save_file``/``delete_file`` directly — a synchronous, blocking
+#    R2 network call made *on the event loop*. The established fix for
+#    exactly this (``f6d3bac``, 20 Oct 2026) is already live for the
+#    Media Library, step resources and Collective resources: declare
+#    the handler ``def`` so FastAPI dispatches it to its threadpool,
+#    and stream the body through ``stream_to_temp`` /
+#    ``save_file_streaming`` rather than ``await file.read()`` — a
+#    plain ``def`` cannot ``await``, and by the time a sync handler
+#    runs, Starlette has already received the full multipart body onto
+#    ``UploadFile.file``, which is exactly what ``stream_to_temp`` reads
+#    from. These four now follow that same, pre-existing pattern rather
+#    than a new one.
+#
+# 2. Connection lifecycle. Declaring ``def`` stops one slow upload from
+#    blocking *every* request in the process, but the DB connection
+#    opened by the authorisation lookup was still held, idle, for the
+#    whole transfer. ``_replace_stored_image`` ends that transaction
+#    with a commit (a no-op — nothing has been written yet) before the
+#    slow part, so the connection returns to the pool for the duration
+#    of the upload, and re-authorises and re-fetches the record
+#    afterwards rather than trusting a decision made against
+#    now-possibly-stale state.
+#
+# Image-replacement integrity, the same question asked once rather than
+# four times: the new file is saved and committed *before* the old one
+# is removed, so a failed upload leaves the working image standing and
+# a failed write never points at a file that was never written. If the
+# record disappears while the upload is in flight — deleted, or the
+# creator's access revoked — the newly-written file is an orphan with
+# nothing to attach to, so it is deleted rather than left stranded.
+def _replace_stored_image(
+    db: Session,
+    *,
+    refetch,
+    get_url,
+    set_url,
+    file: UploadFile,
+    allowed_extensions: tuple[str, ...],
+    bad_extension_detail: str,
+    default_filename: str,
+    default_content_type: str,
+    storage_subdir: str,
+):
+    """Safely replace the one stored image ``refetch`` resolves to.
+
+    ``refetch()`` re-runs the caller's authorisation and lookup from
+    scratch (e.g. ``_get_managed_space`` + a row query) and raises the
+    same ``HTTPException`` an unauthorised or missing-record request
+    would always raise. Calling it twice — before the upload and again
+    after — is what makes the second half of this function a decision
+    about current state rather than a replay of a moment-old one.
+
+    ``get_url`` / ``set_url`` read and write the one column that holds
+    this image's URL on whatever row ``refetch`` returns. Everything
+    else about the row (and the response built from it) is the
+    caller's business once this returns the freshly-committed record.
+    """
+    record = refetch()
+    filename = file.filename or default_filename
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in allowed_extensions:
+        raise HTTPException(status_code=400, detail=bad_extension_detail)
+
+    # Nothing has been written yet, so this commit is purely about
+    # ending the transaction: it returns the connection ``refetch()``
+    # checked out back to the pool before the slow network call below,
+    # rather than holding it — idle — for the whole transfer.
+    db.commit()
+
+    try:
+        with stream_to_temp(file, max_bytes=MAX_UPLOAD_BYTES) as spooled:
+            rel_path, _, _ = save_file_streaming(
+                spooled.path,
+                original_name=filename,
+                mime_type=file.content_type or default_content_type,
+                subdir=storage_subdir,
+            )
+    except UploadTooLarge:
+        raise HTTPException(
+            status_code=400, detail="File exceeds the 200 MB size limit.",
+        )
+    except EmptyUpload:
+        raise HTTPException(status_code=400, detail="That file is empty.")
+    except ValueError as exc:
+        # ``save_file_streaming`` raises for an extension it does not
+        # permit — unreachable today since ``allowed_extensions`` above
+        # is always a subset of its own list, but a future caller
+        # loosening that list without updating storage should get a
+        # clear 400, not a 500.
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Re-authorise and re-fetch. The upload just spent real time off
+    # the event loop and off this connection; what it returns to is
+    # asked fresh rather than assumed unchanged.
+    try:
+        record = refetch()
+    except HTTPException:
+        # The record (or the creator's access to it) is gone. The file
+        # that was just written has nothing to attach to — it is an
+        # orphan the moment it lands, so it is removed rather than
+        # left behind for nobody to ever reference or clean up.
+        delete_file(rel_path)
+        raise
+
+    previous = get_url(record)
+    set_url(record, f"/api/uploads/{rel_path}")
+    db.commit()
+    db.refresh(record)
+    # Only now, with the replacement safely committed, is the previous
+    # file removed — best-effort, exactly as every other caller of
+    # ``delete_file`` treats it. A storage hiccup here leaves one
+    # orphaned object in R2, never a Collective, Pathway or Gathering
+    # pointing at bytes that do not exist.
+    if previous:
+        delete_file(previous.removeprefix("/api/uploads/"))
+    return record
+
+
 @router.post("/spaces/{slug}/cover", response_model=SpaceDetail)
-async def upload_cover_image(
+def upload_cover_image(
     slug: str,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_verified_creator_user),
 ) -> Space:
-    space = _get_managed_space(slug, current_user, db)
-    filename = file.filename or "cover.jpg"
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if ext not in ("jpg", "jpeg", "png"):
-        raise HTTPException(status_code=400, detail="Only JPG and PNG images are allowed.")
-    data = await file.read()
+    """Namespaced per Collective, like logos. ``covers/`` was flat and
+    shared; the uuid prefix made collisions impossible, but a path that
+    says which Collective owns a file is the arrangement the rest of
+    the uploads already use. Existing URLs are stored absolute and
+    keep resolving — nothing is moved.
 
-    # The replacement is stored before the old one is removed.
-    #
-    # It was the other way round, which meant a ``save_file`` that
-    # raised — a storage error, a rejected extension this endpoint
-    # allows but the storage layer does not — left the Collective with
-    # no banner file and a column still pointing at it: a broken image
-    # the creator could not undo, from an upload they were told had
-    # failed. ``delete_file`` is best-effort by design, so the worst
-    # case now is an orphaned file rather than a missing one.
-    #
-    # Namespaced per Collective, like logos. ``covers/`` was flat and
-    # shared; the uuid prefix made collisions impossible, but a path
-    # that says which Collective owns a file is the arrangement the
-    # rest of the uploads already use. Existing URLs are stored
-    # absolute and keep resolving — nothing is moved.
-    try:
-        rel_path, _, _ = save_file(
-            data, filename, file.content_type or "image/jpeg",
-            f"covers/{space.slug}",
-        )
-    except ValueError as exc:
-        # ``save_file`` raises for an extension it does not permit and
-        # for a file over its ceiling. Unhandled, that reached the
-        # creator as a 500 and an opaque "Upload failed (500)" — its
-        # message names the actual limit, so it is worth passing on.
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    previous = space.cover_image_url
-    space.cover_image_url = f"/api/uploads/{rel_path}"
-    # Uploading a banner selects it. A creator who has just chosen an
-    # image for their Collective wants to see it; asking them to upload
-    # and then select would be a second step for a decision already
-    # made. Switching back is one press away and keeps the file.
+    Uploading a banner selects it as the header preference — see
+    ``preference_after_upload`` below — applied on the same commit
+    that writes the new URL, never on its own.
+    """
     from app.services.collective_header_image import preference_after_upload
 
-    space.header_image_preference = preference_after_upload()
-    db.commit()
-    db.refresh(space)
-    if previous:
-        delete_file(previous.removeprefix("/api/uploads/"))
+    def _refetch() -> Space:
+        return _get_managed_space(slug, current_user, db)
+
+    def _get_url(sp: Space) -> str | None:
+        return sp.cover_image_url
+
+    def _set_url(sp: Space, url: str) -> None:
+        sp.cover_image_url = url
+        sp.header_image_preference = preference_after_upload()
+
+    space = _replace_stored_image(
+        db,
+        refetch=_refetch,
+        get_url=_get_url,
+        set_url=_set_url,
+        file=file,
+        allowed_extensions=("jpg", "jpeg", "png"),
+        bad_extension_detail="Only JPG and PNG images are allowed.",
+        default_filename="cover.jpg",
+        default_content_type="image/jpeg",
+        storage_subdir=f"covers/{slug}",
+    )
     return _space_detail_response(space, db)
 
 
@@ -2670,7 +2785,7 @@ def clear_cover_image(
 
 
 @router.post("/spaces/{slug}/logo", response_model=SpaceDetail)
-async def upload_logo(
+def upload_logo(
     slug: str,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
@@ -2679,27 +2794,21 @@ async def upload_logo(
     """Upload an optional Collective Logo — the "hosted by" mark shown
     subtly beside the collective name. Location artwork remains the
     primary visual identity."""
-    space = _get_managed_space(slug, current_user, db)
-    filename = file.filename or "logo.png"
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if ext not in ("jpg", "jpeg", "png", "webp"):
-        raise HTTPException(status_code=400, detail="Only JPG, PNG, and WebP images are allowed.")
-    data = await file.read()
-    # Store first, then remove the old one — see the cover endpoint for
-    # why. The same ordering bug was here.
-    try:
-        rel_path, _, _ = save_file(
-            data, filename, file.content_type or "image/png",
-            f"logos/{space.slug}",
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    previous = space.logo_url
-    space.logo_url = f"/api/uploads/{rel_path}"
-    db.commit()
-    db.refresh(space)
-    if previous:
-        delete_file(previous.removeprefix("/api/uploads/"))
+    def _refetch() -> Space:
+        return _get_managed_space(slug, current_user, db)
+
+    space = _replace_stored_image(
+        db,
+        refetch=_refetch,
+        get_url=lambda sp: sp.logo_url,
+        set_url=lambda sp, url: setattr(sp, "logo_url", url),
+        file=file,
+        allowed_extensions=("jpg", "jpeg", "png", "webp"),
+        bad_extension_detail="Only JPG, PNG, and WebP images are allowed.",
+        default_filename="logo.png",
+        default_content_type="image/png",
+        storage_subdir=f"logos/{slug}",
+    )
     return _space_detail_response(space, db)
 
 
@@ -4582,27 +4691,35 @@ def delete_pathway(
 
 
 @router.post("/spaces/{slug}/pathways/{pathway_slug}/cover", response_model=PathwayResponse)
-async def upload_pathway_cover(
+def upload_pathway_cover(
     slug: str,
     pathway_slug: str,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_verified_creator_user),
 ) -> dict:
-    space = _get_managed_space(slug, current_user, db)
-    pathway = _get_pathway(space, pathway_slug, db)
-    filename = file.filename or "cover.jpg"
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if ext not in ("jpg", "jpeg", "png"):
-        raise HTTPException(status_code=400, detail="Only JPG and PNG images are allowed.")
-    data = await file.read()
-    if pathway.cover_image_url:
-        old_rel = pathway.cover_image_url.removeprefix("/api/uploads/")
-        delete_file(old_rel)
-    rel_path, _, _ = save_file(data, filename, file.content_type or "image/jpeg", "pathway-covers")
-    pathway.cover_image_url = f"/api/uploads/{rel_path}"
-    db.commit()
-    db.refresh(pathway)
+    """The replacement is stored, and committed, before the old one is
+    removed — see ``_replace_stored_image``. It used to be the other
+    way round: the old cover was deleted first, so a ``save_file`` that
+    failed after that point left the Pathway with no cover file and a
+    column still pointing at the one just deleted, with no error
+    handling to catch it. FC-API-12 (31 Dec 2026)."""
+    def _refetch() -> Pathway:
+        space = _get_managed_space(slug, current_user, db)
+        return _get_pathway(space, pathway_slug, db)
+
+    pathway = _replace_stored_image(
+        db,
+        refetch=_refetch,
+        get_url=lambda pw: pw.cover_image_url,
+        set_url=lambda pw, url: setattr(pw, "cover_image_url", url),
+        file=file,
+        allowed_extensions=("jpg", "jpeg", "png"),
+        bad_extension_detail="Only JPG and PNG images are allowed.",
+        default_filename="cover.jpg",
+        default_content_type="image/jpeg",
+        storage_subdir="pathway-covers",
+    )
     step_count = db.query(PathwayStep).filter(PathwayStep.pathway_id == pathway.id).count()
     return {
         **{c: getattr(pathway, c) for c in ["id", "slug", "title", "description", "practice_body",
@@ -6449,30 +6566,48 @@ def list_event_bookings(
 
 
 @router.post("/spaces/{slug}/events/{event_id}/thumbnail", response_model=EventResponse)
-async def upload_event_thumbnail(
+def upload_event_thumbnail(
     slug: str,
     event_id: str,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_verified_creator_user),
 ) -> dict:
-    """Upload or replace the thumbnail image for a single event."""
-    space = _get_managed_space(slug, current_user, db)
-    event = db.query(Event).filter(Event.id == event_id, Event.space_id == space.id).first()
-    if not event:
-        raise HTTPException(status_code=404, detail="Event not found.")
-    filename = file.filename or "thumbnail.jpg"
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if ext not in ("jpg", "jpeg", "png", "webp"):
-        raise HTTPException(status_code=400, detail="Only JPG, PNG, and WebP images are allowed.")
-    data = await file.read()
-    if event.thumbnail_url:
-        old_rel = event.thumbnail_url.removeprefix("/api/uploads/")
-        delete_file(old_rel)
-    rel_path, _, _ = save_file(data, filename, file.content_type or "image/jpeg", "event-thumbnails")
-    event.thumbnail_url = f"/api/uploads/{rel_path}"
-    db.commit()
-    db.refresh(event)
+    """Upload or replace the thumbnail image for a single event.
+
+    FC-API-12 (31 Dec 2026): this was the endpoint at the centre of the
+    incident — ``async def`` calling a blocking R2 upload directly, and
+    (independently) deleting the existing thumbnail *before* the
+    replacement was saved, with no error handling around the save. A
+    burst of uploads for EMBODY Term 1 blocked the event loop long
+    enough to exhaust the connection pool; had any one of those
+    replacements failed, it would also have deleted a working thumbnail
+    and left the Gathering pointing at nothing. See
+    ``_replace_stored_image``, which fixes both at once.
+    """
+    def _refetch() -> Event:
+        space = _get_managed_space(slug, current_user, db)
+        event = (
+            db.query(Event)
+            .filter(Event.id == event_id, Event.space_id == space.id)
+            .first()
+        )
+        if not event:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        return event
+
+    event = _replace_stored_image(
+        db,
+        refetch=_refetch,
+        get_url=lambda ev: ev.thumbnail_url,
+        set_url=lambda ev, url: setattr(ev, "thumbnail_url", url),
+        file=file,
+        allowed_extensions=("jpg", "jpeg", "png", "webp"),
+        bad_extension_detail="Only JPG, PNG, and WebP images are allowed.",
+        default_filename="thumbnail.jpg",
+        default_content_type="image/jpeg",
+        storage_subdir="event-thumbnails",
+    )
     booked_count = (
         db.query(func.count(EventBooking.id))
         .filter(EventBooking.event_id == event.id, EventBooking.status == "confirmed")

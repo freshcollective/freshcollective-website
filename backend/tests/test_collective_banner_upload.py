@@ -215,7 +215,16 @@ class TestAFailedReplacementKeepsTheOldBanner:
         self, client, db, space, monkeypatch,
     ):
         """The ordering bug. Storing the replacement first means a
-        failure here cannot take the existing file with it."""
+        failure here cannot take the existing file with it.
+
+        Patched on the routes module, not on ``app.core.storage``:
+        since FC-API-12 the upload calls ``save_file_streaming``
+        (imported by name into ``routes``, same as the old
+        ``save_file`` was) from the shared ``_replace_stored_image``
+        helper. ``routes.save_file_streaming`` is the reference that
+        call actually resolves — patching the one on ``storage``
+        leaves it untouched.
+        """
         from app.creator import routes
 
         before = upload(
@@ -225,7 +234,7 @@ class TestAFailedReplacementKeepsTheOldBanner:
         def explode(*a, **kw):
             raise ValueError("storage is unavailable")
 
-        monkeypatch.setattr(routes, "save_file", explode)
+        monkeypatch.setattr(routes, "save_file_streaming", explode)
         r = upload(client, space, "cover", "new.png", PNG, "image/png")
         assert r.status_code >= 400, r.status_code
 
@@ -269,17 +278,33 @@ class TestAFailedReplacementKeepsTheOldBanner:
 
     def test_the_old_file_is_only_removed_after_the_new_one_lands(self):
         """Asserted on the source as well: the ordering is the whole
-        fix, and an absence of a call is easy to reintroduce."""
+        fix, and an absence of a call is easy to reintroduce.
+
+        Since FC-API-12 all four image-replacement endpoints delegate
+        to one shared helper, so the ordering is asserted there once
+        rather than once per caller — and each caller is asserted to
+        actually delegate, so the guarantee cannot be quietly bypassed
+        by a handler that stops calling it.
+        """
         import inspect
 
         from app.creator import routes
 
-        for fn in (routes.upload_cover_image, routes.upload_logo):
-            body = inspect.getsource(fn)
-            save_at = body.index("save_file(")
-            delete_at = body.index("delete_file(")
-            assert save_at < delete_at, (
-                f"{fn.__name__} deletes the old file before storing the new one"
+        helper_body = inspect.getsource(routes._replace_stored_image)
+        save_at = helper_body.index("save_file_streaming(")
+        delete_at = helper_body.index("delete_file(")
+        assert save_at < delete_at, (
+            "_replace_stored_image deletes the old file before storing "
+            "the new one"
+        )
+
+        for fn in (
+            routes.upload_cover_image, routes.upload_logo,
+            routes.upload_pathway_cover, routes.upload_event_thumbnail,
+        ):
+            assert "_replace_stored_image(" in inspect.getsource(fn), (
+                f"{fn.__name__} no longer delegates to the shared "
+                "safe-replacement helper"
             )
 
 
