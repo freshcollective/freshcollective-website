@@ -1009,6 +1009,33 @@ def _do_invoice_succeeded(
             f"invoice {invoice_id} status={invoice.get('status')} != paid"
         )
 
+    # F2 — a cancelled plan is terminal, and stays terminal.
+    #
+    # Without this, a late or duplicate invoice for a cancelled plan
+    # falls straight through to the first-invoice path below, because
+    # ``cancelled`` is deliberately absent from the later-instalment
+    # status tuple. That path ends at ``plan.status = active`` — so an
+    # out-of-order webhook could silently revive a plan that had been
+    # cancelled, re-run fulfilment, and grant access that a blocked
+    # first invoice or an operator's cancellation had already refused.
+    #
+    # Refusing here grants nothing and changes no status, which is what
+    # makes a duplicate delivery a no-op rather than a reactivation. The
+    # money is not lost track of: Stripe holds the invoice record and
+    # this logs at ERROR with the ids, which is an operator's signal to
+    # reconcile. Recording a fresh transaction instead would imply the
+    # plan is still running, which is the impression this guard exists
+    # to prevent.
+    if plan.status == PurchasePlanStatus.cancelled:
+        logger.error(
+            "FIP2 invoice: plan=%s is CANCELLED but Stripe reports invoice=%s "
+            "paid. Granting nothing and leaving the plan terminal. The "
+            "schedule should already be cancelled — if Stripe is still "
+            "collecting, cancel it there and reconcile this payment.",
+            plan.id, invoice_id,
+        )
+        return
+
     # FIP4A — accounting: gross_amount_cents uses ``invoice.total``
     # (the contractual invoice amount) NOT ``invoice.amount_paid``
     # (the fresh card charge). A legitimately paid invoice may be
@@ -1251,16 +1278,79 @@ def _do_invoice_succeeded(
         ),
     )
     if _ineligible is not None:
+        # Record the block FIRST, and commit it, before any provider
+        # call. The money is already taken; the durable fact that it
+        # bought nothing must survive whatever happens next, including
+        # Stripe being unreachable a line later.
         txn.fulfilment_status = PaymentFulfilmentStatus.blocked
         txn.fulfilment_blocked_reason = _fbr.ineligible(_ineligible)
         db.commit()
+
+        # F2 — stop the remaining instalments. The member is not getting
+        # what they are paying for, so continuing to collect is the one
+        # outcome with no defensible reading.
+        #
+        # ``cancel_finite_subscription_schedule`` rather than
+        # ``cancel_plan_by_admin``: the orchestrator's other steps —
+        # revoking grant records, suspending access, releasing bookings —
+        # are all no-ops here by construction, because a blocked
+        # fulfilment wrote no grants at all. It also needs an
+        # ``admin_user_id``, and no human took this decision.
+        #
+        # Deliberately NOT a refund. Refunds stay a human act throughout
+        # this architecture, and a webhook is the last place to acquire
+        # that power. The money is safe where it is: a blocked row is
+        # excluded from the manual payout queue and, since the Connect
+        # guard, from transfers too — so it sits with Fresh Collective
+        # rather than reaching the creator, awaiting an operator.
+        _stopped = False
+        try:
+            stripe_finite_plan.cancel_finite_subscription_schedule(plan=plan)
+        except Exception:
+            # Provider-first means a failure leaves the plan live
+            # locally — which is accurate, because it IS still live at
+            # Stripe. Saying "cancelled" here would be the one lie that
+            # matters: it would hide a schedule that is still collecting.
+            #
+            # Recovery is durable without new machinery. The plan stays
+            # in a live status, so the F2 reconciliation query (blocked
+            # transaction + live plan) surfaces it, and an operator
+            # finishes the job through the existing
+            # ``POST /api/admin/purchase-plans/{id}/cancel``, which is
+            # convergent and safe to re-run.
+            logger.exception(
+                "FIP2 invoice: fulfilment blocked plan=%s txn=%s and the "
+                "schedule cancellation FAILED. The schedule is still "
+                "collecting — cancel it via the admin plan-cancel endpoint.",
+                plan.id, txn.id,
+            )
+        else:
+            plan.status = PurchasePlanStatus.cancelled
+            plan.cancelled_at = now
+            plan.cancelled_reason = (
+                f"first_invoice_blocked:{_ineligible}"
+            )[:250]
+            plan.updated_at = now
+            db.commit()
+            _stopped = True
+
+        # Two genuinely different operational situations, so they get two
+        # different sentences. Reporting "stopped" when the cancellation
+        # failed would send an operator away from the one case that is
+        # still taking money.
         logger.error(
             "FIP2 invoice: fulfilment blocked plan=%s txn=%s — member became "
             "ineligible for membership (%s) after the plan began. Payment "
-            "stands, no access granted, and the schedule is STILL "
-            "COLLECTING. Needs a human decision: lift the restriction and "
-            "replay, or cancel the plan and refund via Stripe.",
+            "stands and no access was granted. %s",
             plan.id, txn.id, _ineligible,
+            (
+                "Remaining instalments are stopped and the plan is terminal; "
+                "the outstanding decision is the money already collected — "
+                "refund via Stripe, or resolve and let the member buy again."
+                if _stopped else
+                "The schedule is STILL COLLECTING — cancel the plan through "
+                "the admin endpoint first, then decide on the money."
+            ),
         )
         return
 

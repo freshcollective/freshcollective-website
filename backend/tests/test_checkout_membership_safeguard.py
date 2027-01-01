@@ -687,7 +687,23 @@ class TestEligibilityChangingMidCheckout:
         assert check < apply_call
         assert "PaymentFulfilmentStatus.blocked" in src[check:apply_call]
 
-    def test_neither_handler_calls_stripe_in_that_branch(self):
+    def test_neither_handler_refunds_in_that_branch(self):
+        """Refunds stay a human act — replaces the wider no-Stripe check.
+
+        This assertion used to forbid the token ``stripe`` anywhere in
+        the branch, which pinned a deliberate decision not to make an
+        unreviewed provider call. **F2 changed that rule**: the
+        instalment handler now cancels the SubscriptionSchedule, because
+        continuing to collect for a purchase that delivered nothing was
+        the worse outcome.
+
+        What has *not* changed, and is what this now guards, is the
+        refund half. A webhook must not acquire the power to move money
+        back: that needs a human looking at the case. So the narrower
+        rule is pinned here, and the behaviour F2 introduced is pinned
+        behaviourally in ``test_blocked_first_invoice_is_terminal.py``
+        rather than by grepping for a token.
+        """
         import inspect
         import re
 
@@ -700,8 +716,28 @@ class TestEligibilityChangingMidCheckout:
             branch = re.sub(r'"[^"\n]*"', '""', branch)
             branch = re.sub(r"'[^'\n]*'", "''", branch)
             branch = re.sub(r"#.*$", "", branch, flags=re.M)
-            assert "stripe" not in branch.lower()
             assert "refund" not in branch.lower()
+
+    def test_the_single_payment_branch_still_makes_no_provider_call(self):
+        """The ``routes.py`` half is unchanged by F2 and stays unchanged.
+
+        A single payment has no schedule to cancel — there are no future
+        instalments to stop — so the reasoning that moved the instalment
+        handler does not reach here. Pinned separately so the two halves
+        cannot drift into each other by accident.
+        """
+        import inspect
+        import re
+
+        from app.webhooks import routes
+
+        src = inspect.getsource(routes)
+        check = src.index("_co.membership_undeliverable_reason")
+        branch = src[check:src.index("result = apply_intent(", check)]
+        branch = re.sub(r'"[^"\n]*"', '""', branch)
+        branch = re.sub(r"'[^'\n]*'", "''", branch)
+        branch = re.sub(r"#.*$", "", branch, flags=re.M)
+        assert "stripe" not in branch.lower()
 
     def test_blocked_is_a_recoverable_state(self):
         """Not a dead end: the status exists precisely so a replay can
