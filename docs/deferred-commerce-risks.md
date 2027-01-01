@@ -149,12 +149,83 @@
     notification mechanism itself is the separate workstream).
   - New reconciliation check (below) returns no *new* aged rows after
     the fix, on the same comparison window.
-- **Defect-locking test to replace (not delete) during remediation.**
-  - `tests/test_checkout_membership_safeguard.py:690` —
-    `test_neither_handler_calls_stripe_in_that_branch`
-- **Status.** `reachable`.
+- **Defect-locking test replaced.** `test_neither_handler_calls_stripe
+  _in_that_branch` pinned exactly the deferral this entry resolves. It
+  was split rather than deleted (`750f81c`): the refund prohibition
+  still holds for both handlers
+  (`test_neither_handler_refunds_in_that_branch`), and the wider
+  no-provider-call rule still holds for the single-payment half, which
+  F2 does not change
+  (`test_the_single_payment_branch_still_makes_no_provider_call`).
+
+### Remediation, Phase 1 — 2 Jan 2027
+
+**Closed mechanically; two evidence items remain open.** The money no
+longer moves in either direction it should not: the member stops being
+charged, and the creator is not paid.
+
+| Closure evidence required | State |
+|---|---|
+| Connect transfers exclude `blocked` | **Done** — `715cd54` |
+| Blocked first invoice leaves no collectable schedule | **Done** — `750f81c` |
+| The block is terminal; restored eligibility does not revive it | **Done** — `750f81c` |
+| Duplicate webhook and failed cancellation stay recoverable | **Done** — `750f81c` |
+| Ageing signal visible to an operator | **Open** — see below |
+| Member is notified | **Open, blocking** — no event exists |
+
+- **What shipped.**
+  - `715cd54` — the Connect gap the review could not confirm was real:
+    `execute_transfer` re-reads fulfilment under the row lock and skips
+    a `blocked` row, and the sweeper's claim predicate excludes it.
+    Both layers hold independently, because two callers reach
+    `execute_transfer` without passing through the sweeper. Skipped,
+    not failed — resolving the block makes the transfer sendable again
+    with no clearing step. 11 tests.
+  - `750f81c` — the blocked branch cancels the SubscriptionSchedule.
+    The block is committed *first*, so the durable record that the
+    money bought nothing survives a provider failure. Provider-first:
+    if Stripe refuses, the plan stays in a live status because it **is**
+    still live at Stripe, and the log plus reconciliation check 5 point
+    an operator at the existing convergent admin cancel endpoint. Also
+    makes a cancelled plan terminal on the invoice path — `cancelled`
+    is absent from the later-instalment status tuple, so a late or
+    duplicate invoice previously fell through to the first-invoice path
+    and ended at `plan.status = active`, reviving a terminal plan. 13
+    tests.
+- **Deliberately not done: an automatic refund.** Refunds stay a human
+  act throughout this architecture and a webhook is the last place to
+  acquire that power. The money is safe where it sits: a blocked row
+  reaches neither payout route, so it stays with Fresh Collective
+  awaiting an operator rather than reaching the creator.
+- **Reachability is narrower than the review assumed.** The branch
+  requires a purchase that genuinely *depends* on membership to
+  deliver — membership sold as the product, or an Option unlocking an
+  `included_with_offer` Pathway. A Series pass, a one-time Pathway, an
+  Offering and a standalone ticket all deliver regardless, so
+  `membership_undeliverable_reason` returns `None` for them. An early
+  draft of the test used a Series pass and therefore asserted nothing;
+  it was caught because the cancellation assertion failed.
+- **Open — ageing signal.** Narrower than the review recorded, and
+  partly already present: `PaymentTransactionOut` does expose
+  `created_at` and `purchase_plan_id`, and the admin transaction list
+  filters on `fulfilment_status=blocked`, so aged blocked rows are
+  reachable today. What is missing is a read of the **plan's** status —
+  there is no admin `GET` for a purchase plan — so an operator cannot
+  tell a successful F2 cancellation from a failed one. This is a
+  convenience gap rather than a recovery gap: the admin cancel endpoint
+  is explicitly idempotent and convergent, so "always cancel" is a safe
+  default in both cases.
+- **Open and blocking full closure — the member is told nothing.** The
+  approved rule requires it, and no suitable event exists. The nearest,
+  `collective.membership.purchase_undeliverable`, states *"we're
+  returning your payment in full"* and *"a refund is on its way to the
+  card you paid with"* — false here, since F2 deliberately issues no
+  refund. `purchase.first_payment_failed` is the opposite error: it
+  says nothing was charged. Emitting either would be a false statement
+  about money. A new event is required; see Outstanding dependencies.
+- **Status.** `mechanically closed; member notification outstanding`.
 - **Commit references.** Identified in the Commerce Integrity Review,
-  2 Jan 2027 (no fix commit yet).
+  2 Jan 2027. Remediated `715cd54`, `750f81c` (2 Jan 2027).
 
 ---
 
