@@ -1203,9 +1203,77 @@ decided once for all three payment surfaces.
   restoring the substitution breaks six of them.
 - **Defect-documenting tests replaced** in the same commit, per the
   checklist rule.
+
+#### Operational discovery — how an unresolved payment is found
+
+Asked at closure, and the right question: the remediation deliberately
+writes **no transaction** when the amount cannot be verified, so
+nothing that keys on a settled transaction can find it. Confirmed
+below that it is nonetheless not invisible, through mechanisms that
+already existed.
+
+**Primary: the membership recovery sweep.**
+`services/collective_membership_recovery.py`, running inside
+`reconcile_collective_memberships` — cron `fc-collective-membership-
+reconciler`, `*/15 * * * *` (`render.yaml:934`). It keys on the
+**pending agreement**, not on a transaction, which is exactly the right
+anchor for this failure mode: its candidate query is every
+`CollectiveMembership` in `pending` older than a 10-minute settling
+window. The P4-1 unverified case leaves precisely that.
+
+It then reads the authoritative object from Stripe —
+`PaymentIntent.status == 'succeeded'` for a one-off, using
+`amount_received`/`amount` — which is the very figure the webhook
+could not see. So the amount *is* verified on recovery, from Stripe's
+own object rather than from the agreement. Recovery proceeds only when
+all six identities agree: agreement id, customer, Collective, amount,
+currency and mode. A mismatch on any of them is reported and left
+alone. The module is read-only at Stripe and records locally through
+the same fulfilment functions a webhook uses, which is what makes it
+safe on a timer.
+
+This mechanism exists because of the 19 November incident — a card
+debited A$5.99 against an agreement that stayed `pending`. P4-1's
+failure mode is the same shape, which is why the net was already
+underneath it.
+
+**Secondary: Mother World attention lines.** Once a transaction does
+exist, `collective_membership_watch.paid_but_unfulfilled` surfaces a
+`pending` agreement carrying a succeeded membership payment, rendered
+on the admin overview via `membership_money_outstanding`
+(`admin/routes.py:1784`). Derived on read, so an item disappears when
+the problem is fixed and no flag needs clearing. The reconciler also
+reports `recovery_needs_attention`, which is the counter an alert
+should key on.
+
+**Tertiary: Stripe's own delivery log.** A handler that raises answers
+non-2xx, so the event shows as a failed delivery in the Stripe
+Dashboard with its retry history — independent of any Fresh Collective
+state.
+
+**Limitations, stated plainly:**
+
+- **No `webhook_events` row.** The one-time branch is dispatched
+  directly (`webhooks/routes.py:145`) rather than through
+  `process_webhook_event`, so a persistently failing delivery leaves no
+  local idempotency-ledger row with a `failed` outcome. The other
+  branches in the same dispatcher do use it. Not a gap in *discovery* —
+  the recovery sweep and the Stripe log both cover it — but it does
+  mean the local ledger is not the place to look.
+- **A 10-minute floor before the sweep sees it.** By design: the
+  window exists so a normal in-flight checkout is not treated as
+  stuck.
+- **`paid_but_unfulfilled` cannot see it before recovery runs**, since
+  no transaction exists yet. The recovery sweep is the mechanism for
+  that interval, not the watch.
+
+No new recovery system was built, and none is proposed. Recorded here
+so the reasoning is not re-derived.
+
 - **Status.** `closed`.
 - **Commit references.** Identified in Phase 4, 2 Jan 2027
-  (`d5ee5b0`); remediated `04bf537` (2 Jan 2027).
+  (`d5ee5b0`); remediated `04bf537` (2 Jan 2027); operational discovery
+  documented `3a39a92`+ (2 Jan 2027).
 
 ---
 
