@@ -781,11 +781,23 @@ class TestWebhookEndToEndAfterUnifiedCheckout:
         stripe_metadata = m.call_args.kwargs["metadata"]
         assert "pathway_id" not in stripe_metadata
 
+        # F8 — Stripe's own figures. This payload carried no
+        # ``amount_total`` at all until the Commerce Integrity Review,
+        # which is why the test could not distinguish "the amount was
+        # verified" from "the amount was never looked at": the handler
+        # did not read it and the test did not send it.
+        _expected = (
+            db.query(PaymentTransaction)
+            .filter(PaymentTransaction.id == res.transaction_id)
+            .one()
+        )
         _handle_checkout_completed(
             {
                 "id": "cs_unified_e2e",
                 "payment_status": "paid",
                 "payment_intent": "pi_test",
+                "amount_total": _expected.gross_amount_cents,
+                "currency": _expected.currency,
                 "metadata": stripe_metadata,
             },
             db,

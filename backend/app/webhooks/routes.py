@@ -43,6 +43,7 @@ from app.models.payment import (
 )
 from app.services import checkout_orchestration as _co
 from app.services import fulfilment_block_reasons as _fbr
+from app.services import payment_amount_verification as _amount_verification
 from app.services.webhook_idempotency import (
     SkipWebhookEvent,
     process_webhook_event,
@@ -733,6 +734,70 @@ def _handle_gathering_ticket_completed(
 # Event handlers
 # ---------------------------------------------------------------------------
 
+def _notify_collected_not_delivered(
+    db: Session, *, txn, space_id: str,
+) -> None:
+    """F8 — tell the member their payment is being looked at.
+
+    Reuses the Phase 1 event rather than adding one. It already says
+    exactly what is true here and nothing more: money was collected,
+    the purchase could not be completed, no access was granted,
+    nothing has been refunded, somebody is reviewing it, and please
+    don't buy it again meanwhile.
+
+    It also names no mechanism, which matters as much for this
+    outcome as for the one it was written for. A member does not need
+    to be told that Stripe's figure disagreed with ours — that is an
+    implementation detail and, read the wrong way, an invitation to
+    experiment.
+
+    ``further_payments_stopped=False``: a pay-in-full purchase has no
+    schedule, so the sentence about cancelled payments is omitted
+    rather than being made technically-true-but-confusing.
+
+    Never raises. The money record and the block are already committed
+    by the caller; a comms failure must not turn a contained financial
+    state into an unhandled webhook that Stripe retries forever.
+    """
+    try:
+        from app.models.user import User as _User
+        from app.models.payment_option import PaymentOption as _PO
+        from app.services import purchase_lifecycle_emit as _ple
+
+        member = (
+            db.query(_User).filter(_User.id == txn.payer_user_id).first()
+        )
+        if member is None:
+            return
+        option = None
+        if txn.payment_option_id:
+            option = (
+                db.query(_PO)
+                .filter(_PO.id == txn.payment_option_id)
+                .first()
+            )
+        ev = _ple.emit_collected_not_delivered(
+            db, user=member, payment_option=option,
+            amount_cents=txn.gross_amount_cents,
+            currency=txn.currency,
+            further_payments_stopped=False,
+            transaction_id=txn.id,
+        )
+        db.commit()
+        if ev is not None:
+            from app.comms.rollout import schedule_routing_if_needed
+            schedule_routing_if_needed(
+                None, ev, "purchase.collected_not_delivered",
+            )
+    except Exception:
+        logger.exception(
+            "F8: could not notify payer=%s about blocked txn=%s. The "
+            "payment record and the block are already committed; only "
+            "the message is missing.",
+            getattr(txn, "payer_user_id", None), getattr(txn, "id", None),
+        )
+
+
 def _handle_checkout_completed(
     session: dict, db: Session, *, event_livemode: bool = False,
     event_id: str | None = None,
@@ -909,6 +974,91 @@ def _handle_checkout_completed(
             "checkout.session.completed: already applied session=%s txn=%s — skipping.",
             session_id, txn.id,
         )
+        return
+
+    # --- F8: did Stripe collect what this purchase expected? ---------------
+    #
+    # Until this check existed, the Payment Option path read
+    # ``metadata``, ``payment_status`` and ``payment_intent`` and never
+    # read ``amount_total``. Every downstream figure — platform fee,
+    # creator earnings, transfer, reporting — came from the amount
+    # decided when the Session was *created*, and any drift was
+    # absorbed in silence. A Dashboard coupon, automatic tax or a
+    # settlement difference all produce that drift.
+    #
+    # The comparison is against the purchase snapshot on the
+    # transaction (already net of any discount), never the creator's
+    # current catalogue price: repricing an experience mid-checkout
+    # does not change what this member agreed to pay, and re-deriving
+    # the expected figure would turn the creator's edit into a
+    # mismatch.
+    #
+    # Same function the standalone ticket path uses, so the two cannot
+    # drift apart.
+    _amount_check = _amount_verification.verify_collected_amount(
+        expected_cents=txn.gross_amount_cents,
+        expected_currency=txn.currency,
+        actual_cents=(
+            None if session.get("amount_total") is None
+            else int(session["amount_total"])
+        ),
+        actual_currency=session.get("currency"),
+    )
+    if not _amount_check.ok:
+        # Money was collected either way, so the payment is recorded as
+        # succeeded and the *access* is what gets withheld. Writing the
+        # record first and committing it is the Phase 1 rule: the
+        # durable fact that money arrived must not depend on anything
+        # that happens afterwards.
+        #
+        # ``gross_amount_cents`` is deliberately NOT overwritten with
+        # the collected figure. It is the snapshot of what was agreed,
+        # and an administrator resolving this needs both numbers —
+        # ``notes`` carries the collected one.
+        txn.status = PaymentTransactionStatus.succeeded
+        txn.provider_checkout_session_id = session_id
+        txn.provider_payment_intent_id = payment_intent_id
+        txn.fulfilment_status = PaymentFulfilmentStatus.blocked
+        txn.fulfilment_blocked_reason = (
+            _fbr.TEMPORARY_AMOUNT_UNVERIFIABLE
+            if _amount_check.verdict is _amount_verification.AmountVerdict.UNAVAILABLE
+            else _fbr.MISMATCHED_AMOUNT
+        )
+        txn.notes = (
+            f"{(txn.notes + chr(10)) if txn.notes else ''}"
+            f"{_amount_check.describe()}"
+        )[:4000]
+        txn.updated_at = datetime.utcnow()
+        db.commit()
+
+        _unverifiable = (
+            _amount_check.verdict
+            is _amount_verification.AmountVerdict.UNAVAILABLE
+        )
+        logger.error(
+            "checkout.session.completed: F8 %s session=%s txn=%s — %s "
+            "No access granted and no creator earnings released.",
+            "UNVERIFIABLE" if _unverifiable else "AMOUNT MISMATCH",
+            session_id, txn.id, _amount_check.describe(),
+        )
+
+        if _unverifiable:
+            # Nothing is known to be wrong — only that we cannot tell.
+            # The record is committed above, so raising here costs no
+            # evidence and buys a redelivery: Stripe retries on a
+            # non-2xx, and a complete payload fulfils normally through
+            # the blocked-falls-through idempotency rule.
+            raise RuntimeError(
+                f"F8: amount unverifiable for txn={txn.id}; "
+                "returning non-2xx so Stripe redelivers."
+            )
+
+        # A confirmed mismatch needs a person, not another delivery.
+        # The member is told their payment is being looked at, using
+        # the Phase 1 event — which says money was taken, nothing was
+        # delivered, nothing has been refunded and somebody is on it,
+        # and names no mechanism.
+        _notify_collected_not_delivered(db, txn=txn, space_id=space_id)
         return
 
     # --- Retrieve the actual Stripe processing fee, and the charge ----------

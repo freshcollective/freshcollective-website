@@ -280,11 +280,20 @@ class TestSnapshotIsHonouredByWebhook:
         db.commit()
 
         stripe_metadata = m.call_args.kwargs["metadata"]
+        # F8 — Stripe's own figures, which the handler now checks
+        # against the snapshot written at session-create.
+        _expected = (
+            db.query(PaymentTransaction)
+            .filter(PaymentTransaction.id == res.transaction_id)
+            .one()
+        )
         _handle_checkout_completed(
             {
                 "id": "cs_snapshot_2",
                 "payment_status": "paid",
                 "payment_intent": "pi_test",
+                "amount_total": _expected.gross_amount_cents,
+                "currency": _expected.currency,
                 "metadata": stripe_metadata,
             },
             db,
@@ -338,11 +347,20 @@ class TestSnapshotAbsentFallsBackToLiveResolve:
         db.commit()
 
         stripe_metadata = m.call_args.kwargs["metadata"]
+        # F8 — Stripe's own figures, which the handler now checks
+        # against the snapshot written at session-create.
+        _expected = (
+            db.query(PaymentTransaction)
+            .filter(PaymentTransaction.id == res.transaction_id)
+            .one()
+        )
         _handle_checkout_completed(
             {
                 "id": "cs_legacy_null",
                 "payment_status": "paid",
                 "payment_intent": "pi_test",
+                "amount_total": _expected.gross_amount_cents,
+                "currency": _expected.currency,
                 "metadata": stripe_metadata,
             },
             db,
@@ -395,6 +413,9 @@ class TestMalformedSnapshotBlocksFulfilment:
                 "id": "cs_bad_snap",
                 "payment_status": "paid",
                 "payment_intent": "pi_test",
+                # F8 — verified against the transaction snapshot.
+                "amount_total": txn.gross_amount_cents,
+                "currency": txn.currency,
                 "metadata": m.call_args.kwargs["metadata"],
             },
             db,

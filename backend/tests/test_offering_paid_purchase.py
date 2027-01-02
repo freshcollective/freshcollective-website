@@ -201,9 +201,31 @@ def _memberships(db, space, user):
     )
 
 
-def _deliver(db, session_id, metadata, *, payment_status="paid"):
-    """Hand the webhook what Stripe would deliver."""
+def _deliver(
+    db, session_id, metadata, *, payment_status="paid",
+    amount_total="expected", currency="expected",
+):
+    """Hand the webhook what Stripe would deliver.
+
+    ``amount_total``/``currency`` default to the transaction's own
+    snapshot, which is what a correct Stripe delivery carries. They
+    are parameters so a test can deliberately send a disagreeing
+    figure — F8's check is only meaningful if the realistic case is
+    realistic.
+    """
+    from app.models.payment import PaymentTransaction
     from app.webhooks.routes import _handle_checkout_completed
+
+    if amount_total == "expected" or currency == "expected":
+        txn = (
+            db.query(PaymentTransaction)
+            .filter(PaymentTransaction.id == metadata["transaction_id"])
+            .one()
+        )
+        if amount_total == "expected":
+            amount_total = txn.gross_amount_cents
+        if currency == "expected":
+            currency = txn.currency
     with patch("stripe.PaymentIntent.retrieve") as pi:
         pi.return_value = SimpleNamespace(
             status="succeeded", latest_charge=None,
@@ -213,6 +235,8 @@ def _deliver(db, session_id, metadata, *, payment_status="paid"):
                 "id": session_id,
                 "payment_status": payment_status,
                 "payment_intent": f"pi_{session_id}",
+                "amount_total": amount_total,
+                "currency": currency,
                 "metadata": metadata,
             },
             db,

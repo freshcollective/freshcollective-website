@@ -1309,6 +1309,9 @@ class TestFulfilmentStatusOnTransaction:
             "id": txn.provider_checkout_session_id,
             "payment_status": "paid",
             "payment_intent": "pi_test",
+            # F8 — checked against the transaction snapshot.
+            "amount_total": txn.gross_amount_cents,
+            "currency": txn.currency,
             "metadata": metadata,
         }
         _handle_checkout_completed(session, db)

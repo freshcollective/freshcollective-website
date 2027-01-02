@@ -185,7 +185,22 @@ class TestBlockedReasonPersistence:
             reasons = src.count("fulfilment_blocked_reason = ")
             assert blocks == reasons, f"{name}: {blocks} blocks, {reasons} reasons"
 
-    def test_nine_sites_in_total(self):
+    def test_the_site_count_is_known(self):
+        """A tripwire, not a rule: the number is written down so a new
+        blocking path is read about rather than merely added.
+
+        Was nine at the Commerce Integrity Review. Ten since F8 (2 Jan
+        2027), which blocks when Stripe collects an amount or currency
+        that disagrees with the purchase snapshot. The sibling
+        "unverifiable" case shares that single assignment, so it adds
+        no site of its own.
+
+        Note what is *not* counted: the late-invoice recorder added in
+        Phase 1 sets the reason as a constructor keyword rather than by
+        assignment, so it does not appear here. That is why the
+        companion test above — every ``blocked`` has a reason beside
+        it — is the one doing the real work.
+        """
         from pathlib import Path
 
         total = sum(
@@ -193,7 +208,7 @@ class TestBlockedReasonPersistence:
             for n in ("app/webhooks/routes.py",
                       "app/webhooks/finite_plan_handlers.py")
         )
-        assert total == 9
+        assert total == 10
 
     def test_the_column_is_nullable_and_unset_by_default(
         self, db, space, member,

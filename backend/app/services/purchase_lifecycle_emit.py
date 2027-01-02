@@ -338,12 +338,13 @@ def emit_collected_not_delivered(
     db: Session,
     *,
     user: User,
-    plan: PurchasePlan,
     payment_option: PaymentOption | None,
     amount_cents: int | None,
     currency: str | None,
     further_payments_stopped: bool,
+    plan: PurchasePlan | None = None,
     invoice_id: str | None = None,
+    transaction_id: str | None = None,
 ) -> "CommunicationEvent | None":
     """F2 — the money was taken and the purchase delivered nothing.
 
@@ -377,8 +378,20 @@ def emit_collected_not_delivered(
 
     Carries no reason code. Why the member became ineligible is a
     creator's moderation decision and is not a member's billing
-    correspondence.
+    correspondence. F8 reuses this for the same reason in reverse: a
+    member told their payment is being reviewed does not need to know
+    that Stripe's figure disagreed with ours.
+
+    **Either** ``plan`` or ``transaction_id`` identifies the purchase.
+    A payment plan has a plan; a pay-in-full Payment Option purchase
+    (F8) has only a transaction, and keying on it gives exactly the
+    right dedupe — one message per payment, and a redelivered webhook
+    is silent.
     """
+    if plan is None and transaction_id is None:
+        raise ValueError(
+            "emit_collected_not_delivered needs a plan or a transaction_id"
+        )
     from app.comms import Source, emit as comms_emit
     ctx = resolve_context(db, user=user, payment_option=payment_option)
     payload = {
@@ -388,20 +401,29 @@ def emit_collected_not_delivered(
         "currency":                 currency,
         "further_payments_stopped": bool(further_payments_stopped),
     }
+    if plan is not None:
+        subject_type, subject_id = "purchase_plan", plan.id
+        context = {"plan_id": plan.id}
+        dedupe = (
+            f"collected_not_delivered:invoice:{invoice_id}"
+            if invoice_id else
+            f"collected_not_delivered:{plan.id}"
+        )
+    else:
+        subject_type, subject_id = "payment_transaction", transaction_id
+        context = {"payment_transaction_id": transaction_id}
+        dedupe = f"collected_not_delivered:txn:{transaction_id}"
+
     return comms_emit(
         db,
         event_type="purchase.collected_not_delivered",
         source_type=Source.FRESH_COLLECTIVE,
         actor_user_id=user.id,
-        subject_type="purchase_plan",
-        subject_id=plan.id,
-        context={"plan_id": plan.id},
+        subject_type=subject_type,
+        subject_id=subject_id,
+        context=context,
         payload=payload,
-        dedupe_key=(
-            f"collected_not_delivered:invoice:{invoice_id}"
-            if invoice_id else
-            f"collected_not_delivered:{plan.id}"
-        ),
+        dedupe_key=dedupe,
     )
 
 

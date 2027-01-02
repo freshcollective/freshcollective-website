@@ -234,6 +234,12 @@ def _fire_webhook(db, *, txn, payment_option, series=None, pathway_id=None):
         "id": txn.provider_checkout_session_id,
         "payment_status": "paid",
         "payment_intent": _uid("pi"),
+        # F8 — a real Session always carries these, and the handler now
+        # verifies them against the transaction's snapshot. Omitting
+        # them (as this helper did) made every test here unable to tell
+        # "amount verified" from "amount never looked at".
+        "amount_total": txn.gross_amount_cents,
+        "currency": txn.currency,
         "metadata": metadata,
     }
     _handle_checkout_completed(session, db)

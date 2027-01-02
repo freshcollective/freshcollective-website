@@ -77,6 +77,7 @@ from app.models.access_pass import (
     AccessPassSource,
     AccessPassType,
 )
+from app.services import payment_amount_verification as _amount_verification
 from app.services.connect_payout_model import resolve_payout_model
 from app.models.payment import (
     PaymentProvider,
@@ -698,17 +699,24 @@ def fulfil_ticket_purchase(
         )
 
     # 2. Amount + currency sanity
-    if stripe_amount_total != txn_obj.gross_amount_cents:
-        # The figures disagree. That is a real problem for a human, and
-        # no number of retries will reconcile them.
+    # F8 — the same comparison the Payment Option path now makes, from
+    # the same function, so the two cannot drift. Behaviour here is
+    # unchanged: a disagreement is terminal, because no redelivery
+    # reconciles two figures that genuinely differ.
+    #
+    # The expected figures come from the transaction written when the
+    # hold was placed — never the Gathering's current price. A creator
+    # who repriced mid-checkout has not changed what this member
+    # agreed to pay.
+    _check = _amount_verification.verify_collected_amount(
+        expected_cents=txn_obj.gross_amount_cents,
+        expected_currency=txn_obj.currency,
+        actual_cents=stripe_amount_total,
+        actual_currency=stripe_currency,
+    )
+    if not _check.ok:
         raise FulfilmentTerminal(
-            f"Stripe amount {stripe_amount_total} does not match "
-            f"expected {txn_obj.gross_amount_cents} for txn {txn_obj.id}."
-        )
-    if stripe_currency.upper() != txn_obj.currency.upper():
-        raise FulfilmentTerminal(
-            f"Stripe currency {stripe_currency!r} does not match "
-            f"expected {txn_obj.currency!r} for txn {txn_obj.id}."
+            f"{_check.describe()} (txn {txn_obj.id})"
         )
 
     # 3. Lock the Event row

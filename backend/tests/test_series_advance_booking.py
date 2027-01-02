@@ -187,6 +187,10 @@ def _fire_webhook(db, *, txn, payment_option, series):
         "id": txn.provider_checkout_session_id,
         "payment_status": "paid",
         "payment_intent": _uid("pi"),
+        # F8 — a real Session carries these and the handler now
+        # checks them against the transaction snapshot.
+        "amount_total": txn.gross_amount_cents,
+        "currency": txn.currency,
         "metadata": {
             "transaction_id": txn.id,
             "payer_user_id": txn.payer_user_id,
