@@ -137,6 +137,10 @@ AUDITED: dict[str, str] = {
     "purchase.completed":                            LOCKED,
     "purchase.refunded":                             LOCKED,
     "purchase.first_payment_failed":                 LOCKED,
+    # F2. Money taken, nothing delivered, no refund yet. The strongest
+    # case in this table for a lock: the only person who would not
+    # know their payment is stuck is the person who made it.
+    "purchase.collected_not_delivered":              LOCKED,
     "purchase.plan_completed":                       LOCKED,
     "payment.instalment_failed":                     LOCKED,
     "payment.recovered":                             LOCKED,
@@ -620,6 +624,10 @@ CONTENT_CLASSIFICATION: dict[str, str] = {
     "payment.recovered":                           "system",
     "purchase.completed":                          "partial",
     "purchase.first_payment_failed":               "system",
+    # Every sentence in it is a financial fact the billing system owns
+    # — collected, undelivered, unrefunded — and the one conditional
+    # line depends on whether a provider call actually succeeded.
+    "purchase.collected_not_delivered":            "system",
     "purchase.plan_completed":                     "system",
     "purchase.refunded":                           "system",
     "collective.purchase.received":                "editable",
@@ -777,8 +785,14 @@ class TestAccountCategoryIsUnlocked:
 
         The thirty-first is 5A.4f's ``purchase_undeliverable``, which
         says a refund is **on its way** — distinct from
-        ``purchase.refunded``, which says it has landed."""
-        assert len(TRANSACTIONAL_EVENT_TYPES) == 31
+        ``purchase.refunded``, which says it has landed.
+
+        The thirty-second is F2's ``collected_not_delivered``, and the
+        pair above is exactly why it had to exist rather than reuse
+        either: it says money was taken and **no** refund has been
+        issued. Three neighbouring events, three different truths
+        about the same pot of money."""
+        assert len(TRANSACTIONAL_EVENT_TYPES) == 32
         assert set(TRANSACTIONAL_EVENT_TYPES) == set(LOCKED_EVENTS)
 
     @pytest.mark.parametrize("event_type", ACCOUNT_LOCKED_EMAILS)
