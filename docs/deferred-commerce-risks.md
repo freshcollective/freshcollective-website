@@ -152,9 +152,50 @@ not.
   callers now ask which statuses Stripe may still charge; a drifting
   second copy would either keep charging a removed member or block a
   departure for a plan that had already ended.
+
+#### Policy revision — 2 Jan 2027 · `14f1043`
+
+The first implementation completed the removal whatever happened at
+Stripe, recording `payment_action_required` on failure. On review that
+was judged too wide: it treated every removal as a safety removal, and
+for an ordinary tidy-up there is no urgency that outweighs leaving
+somebody paying for access just taken from them.
+
+- **Routine removal now waits.** 409 `payment_cancellation_outstanding`,
+  naming how many plans were cancelled, failed and could not be
+  checked, and that a retry is safe. The member stays.
+- **Behavioural removal still proceeds**, because a creator acting on
+  safety must be able to act and a provider outage is not a reason to
+  keep somebody in a Collective. The outcome then names the
+  outstanding action — `payment_plans_not_cancelled` and
+  `payment_action_message` — rather than completing silently.
+- **A completed safety removal is never reversed** to recover from a
+  provider failure. Pinned by test; the tempting recovery would put
+  somebody back in a Collective they were removed from.
+- **The classification is reused, not invented.** `URGENT_REASONS`
+  (deleted in `51852bf`) is reinstated with a docstring for what it
+  now decides. `REASON_PAYMENT_ISSUES` is deliberately excluded: a
+  payment dispute is the last situation in which to skip a payment
+  safeguard. No new moderation category, no permission change.
+- **Ordering, and its accepted consequence.** The sweep moved from
+  `end_membership` to the route, because a function that writes
+  without committing cannot both commit what Stripe accepted and
+  raise a 409. Successful cancellations are committed *before* the
+  removal is judged, so a refusal leaves those plans genuinely
+  cancelled — locally and at Stripe in agreement. Rolling them back
+  would leave the row lying about the provider. A retry picks up only
+  what is left.
+- **Uncertainty is treated as failure.** An unreadable or empty
+  snapshot stops a routine removal exactly as a provider error does —
+  "we could not check" and "we could not cancel" leave the member in
+  the same position. When a behavioural removal proceeds anyway it
+  becomes a durable flag on the membership row plus a named count in
+  the response, not a log line. It is never counted as an unaffected
+  Offerings-only purchase.
 - **Status.** `closed`.
 - **Commit references.** Identified in the Commerce Integrity Review,
-  2 Jan 2027. Remediated `51852bf` (2 Jan 2027).
+  2 Jan 2027. Remediated `51852bf`, policy revised `14f1043`
+  (2 Jan 2027).
 
 ---
 
@@ -333,19 +374,58 @@ The three items left open above are closed.
   of payout, so there is no "cleared" flag an operator can set by
   mistake. Marking a row `applied` is what makes it payable, and that
   means the purchase was actually delivered.
-- **Known limitation — test coverage shape.** The notification is
-  asserted at two levels rather than one end-to-end: the handler's
-  deliberate commit-first ordering closes the test harness's outer
-  transaction, after which `comms.emit` cannot open its dedupe
-  SAVEPOINT. The wiring (including that
-  `further_payments_stopped` tracks a *confirmed* cancellation) is
-  pinned with a patched emitter; the copy is pinned by running the
-  real resolver and template over a real event. This is a harness
-  artifact, not a production path, and is documented in the test file.
+
+#### Assurance completed — 2 Jan 2027 · `84b3820`
+
+- **The coverage gap is closed.** The earlier limitation — that the
+  notification could be asserted at the wiring and template levels but
+  not once through the handler — is resolved by
+  `tests/test_blocked_fulfilment_integration.py`, which runs the real
+  handler against really-committed rows on the suite's migrated
+  engine and asserts through a second connection. It covers all five
+  stages (payment received, fulfilment blocked, durable transaction,
+  real communications event, duplicate webhook), the provider-failure
+  variant, and the email reaching the provider with the right words
+  and the right recipient. No production transaction boundary was
+  changed to achieve it.
+  - Teardown deletes by id, each statement in its own transaction, and
+    is **verified** rather than assumed — leftover committed rows in
+    `fc_test` surface as unrelated failures elsewhere. Confirmed by
+    repeated runs with no row growth.
+  - Finding: the suite's Resend tripwire fired on the first run. The
+    notification does not merely get emitted, it reaches a provider
+    call. Stubbed per the `test_booking_concurrency.py` precedent.
+- **A late instalment is no longer silent.** Dedupe by plan was right
+  for replays and wrong for a second collection — the member would be
+  told about the first charge and then charged again in silence. The
+  late-invoice path keys on the **invoice**, so each distinct sum of
+  money earns a message while a redelivery of the same invoice stays
+  quiet. Both behaviours are pinned by integration test.
+- **The administrator surface presents it.** `purchase_plan_status`,
+  `further_collection_possible` and `refunded_amount_cents` are
+  rendered on the blocked row in World Management → Transactions:
+  *"Still collecting — cancellation outstanding"* in the attention
+  hue, *"Cancellation recorded"* otherwise, plus any refund.
+  - Worded as **recorded**, never as confirmed by Stripe. What is
+    known is what Fresh Collective wrote down; a recorded cancellation
+    was accepted at the time, not re-verified now. Claiming live
+    provider knowledge would invite an operator to skip checking.
+    Asserted positively *and* by the absence of the forbidden
+    phrasings.
+  - Every unresolved blocked or late payment stays listed until
+    resolved: the filter is a live query over current state, with no
+    ageing-out and no acknowledgement that hides a row.
+- **`applied` cannot be set without delivery.** Verified structurally:
+  every write of `applied` sits in a function that actually applies an
+  intent, and no request model accepts the field. A first version of
+  this check banned the field outright in admin/creator modules and
+  caught the manual Grant Access flow, which writes it on the line
+  after `apply_intent` genuinely created the entitlements — the field
+  working as intended, not a hole.
 - **Status.** `closed`.
 - **Commit references.** Identified in the Commerce Integrity Review,
-  2 Jan 2027. Remediated `715cd54`, `750f81c`, `9352a5c`, `59b78d6`
-  (2 Jan 2027).
+  2 Jan 2027. Remediated `715cd54`, `750f81c`, `9352a5c`, `59b78d6`,
+  `84b3820` (2 Jan 2027).
 
 ---
 
@@ -612,6 +692,31 @@ The three items left open above are closed.
 - **Status.** `reachable`.
 - **Commit references.** Identified in the Commerce Integrity Review,
   2 Jan 2027.
+
+---
+
+## Testing improvements
+
+Not commerce risks. Recorded here because they were found while
+closing one and would otherwise be forgotten.
+
+### T1 — `test_quiet_hours_do_not_defer_a_password_reset` is clock-edge flaky
+
+- **What happens.** The test sets a quiet-hours window of 00:00–23:59
+  and asserts an optional notification is deferred inside it. That
+  window excludes one minute of the day, so a run that reaches this
+  test between 23:59 and 00:00 UTC fails. Observed once during Phase 1
+  and not reproducible a few minutes later; the full suite was
+  re-run at 00:29 UTC and matched the `40990a9` baseline exactly.
+- **Why it is not a Phase 1 regression.** Nothing in Phase 1 touches
+  quiet hours, delivery pacing, or this test. The mechanism is the
+  test's own window arithmetic and the wall clock at the moment the
+  file is reached — which varies with suite ordering and duration.
+- **Suggested fix.** Freeze the clock for the test, or use a window
+  that cannot exclude the current instant. Not done here: the release
+  instruction was not to fix unrelated tests, and the failure mode is
+  a false red rather than a missed defect.
+- **Status.** `open, deferred`.
 
 ---
 
