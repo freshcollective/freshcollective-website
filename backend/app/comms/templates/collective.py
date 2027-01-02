@@ -365,3 +365,182 @@ class CollectiveMembershipWelcomeInAppTemplate:
                 "url": ctx.get("collective_url") or "",
             },
         )
+
+
+# ---------------------------------------------------------------------------
+# collective.membership.joined — the creator's own news
+# ---------------------------------------------------------------------------
+#
+# The notification that did not exist. Deliberately plain: a creator
+# opening this wants to know who arrived and to be one click from
+# doing something about it. No metrics, no streaks, no "your community
+# is growing!" — a Collective that gained one member this month gained
+# one member, and saying so calmly is more use than celebrating it.
+#
+# Nothing here is financial, which is why this resolves through
+# ``collective_leaders`` rather than the owner-only rule the purchase
+# email above uses.
+
+_EVENT_MEMBER_JOINED = "collective.membership.joined"
+
+
+@template_for(_EVENT_MEMBER_JOINED, CHANNEL_EMAIL_TRANSACTIONAL)
+class CollectiveMembershipJoinedEmailTemplate:
+    key = "collective.membership.joined.email_transactional"
+    version = "v1"
+
+    def render(
+        self, db: Session, event: CommunicationEvent, recipient: ResolvedRecipient,
+    ) -> RenderedPayload:
+        ctx = recipient.template_context
+        collective = (
+            (ctx.get("collective_name") or "").strip() or "your Collective"
+        )
+        member = (ctx.get("member_name") or "").strip() or "A new member"
+        people_url = ctx.get("people_url") or ""
+
+        # Through the declared slots, so an admin editing this in World
+        # Management changes the delivered email and not only the
+        # preview — the trap ``test_editable_templates_are_wired``
+        # exists to prevent.
+        r = resolver_for(db, self.key, {
+            **ctx,
+            "collective_name": collective,
+            "member_name": member,
+        })
+        subject = r.text("subject")
+        heading = r.text("heading")
+        opening = r.text("body.opening")
+        invitation = r.text("body.invitation")
+        cta_label = r.text("cta_label")
+
+        body_text = (
+            f"Hi,\n\n{opening}\n\n{invitation}\n\n"
+            + (f"See your People:\n{people_url}\n" if people_url else "")
+        )
+        body_html = render_email_shell(
+            db=db,
+            preheader=opening,
+            heading=heading,
+            greeting="Hi,",
+            body_paragraphs=[opening, invitation],
+            action=(cta_label, people_url) if people_url else None,
+            # Optional, unlike the purchase email beside it: a creator
+            # who would rather not hear about every arrival should be
+            # able to say so, and CATEGORY_COMMUNITY is not locked.
+            show_preferences_link=True,
+        )
+        return RenderedPayload(
+            to="", subject=subject, body_html=body_html, body_text=body_text,
+            metadata={"notification_type": "collective_member_joined"},
+        )
+
+
+@template_for(_EVENT_MEMBER_JOINED, CHANNEL_IN_APP)
+class CollectiveMembershipJoinedInAppTemplate:
+    key = "collective.membership.joined.in_app"
+    version = "v1"
+
+    def render(
+        self, db: Session, event: CommunicationEvent, recipient: ResolvedRecipient,
+    ) -> RenderedPayload:
+        ctx = recipient.template_context
+        collective = (
+            (ctx.get("collective_name") or "").strip() or "your Collective"
+        )
+        member = (ctx.get("member_name") or "").strip() or "A new member"
+        return RenderedPayload(
+            to="",
+            subject=f"{member} joined {collective}",
+            body_html="",
+            body_text=f"{member} is now a member of {collective}.",
+            metadata={
+                "notification_type": "collective_member_joined",
+                "url": ctx.get("people_url") or "",
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
+# Stage 1 §2 — somebody asked to join
+# ---------------------------------------------------------------------------
+
+_EVENT_ACCESS_REQUEST = "collective.access_request.received"
+
+
+@template_for(_EVENT_ACCESS_REQUEST, CHANNEL_EMAIL_TRANSACTIONAL)
+class CollectiveAccessRequestReceivedEmailTemplate:
+    key = "collective.access_request.received.email_transactional"
+    version = "v1"
+
+    def render(
+        self, db: Session, event: CommunicationEvent, recipient: ResolvedRecipient,
+    ) -> RenderedPayload:
+        ctx = recipient.template_context
+        collective = (
+            (ctx.get("collective_name") or "").strip() or "your Collective"
+        )
+        requester = (ctx.get("requester_name") or "").strip() or "Someone"
+        people_url = ctx.get("people_url") or ""
+
+        # Through the declared slots, for the reason the arrival email
+        # above gives — an admin edit has to change the delivered mail
+        # and not only the preview.
+        r = resolver_for(db, self.key, {
+            **ctx,
+            "collective_name": collective,
+            "requester_name": requester,
+        })
+        subject = r.text("subject")
+        heading = r.text("heading")
+        opening = r.text("body.opening")
+        invitation = r.text("body.invitation")
+        cta_label = r.text("cta_label")
+
+        body_text = (
+            f"Hi,\n\n{opening}\n\n{invitation}\n\n"
+            + (f"Review the request:\n{people_url}\n" if people_url else "")
+        )
+        body_html = render_email_shell(
+            db=db,
+            preheader=opening,
+            heading=heading,
+            greeting="Hi,",
+            body_paragraphs=[opening, invitation],
+            action=(cta_label, people_url) if people_url else None,
+            show_preferences_link=True,
+        )
+        return RenderedPayload(
+            to="", subject=subject, body_html=body_html, body_text=body_text,
+            metadata={
+                "notification_type": "collective_access_request_received",
+            },
+        )
+
+
+@template_for(_EVENT_ACCESS_REQUEST, CHANNEL_IN_APP)
+class CollectiveAccessRequestReceivedInAppTemplate:
+    key = "collective.access_request.received.in_app"
+    version = "v1"
+
+    def render(
+        self, db: Session, event: CommunicationEvent, recipient: ResolvedRecipient,
+    ) -> RenderedPayload:
+        ctx = recipient.template_context
+        collective = (
+            (ctx.get("collective_name") or "").strip() or "your Collective"
+        )
+        requester = (ctx.get("requester_name") or "").strip() or "Someone"
+        return RenderedPayload(
+            to="",
+            subject=f"{requester} asked to join {collective}",
+            body_html="",
+            body_text=(
+                f"{requester} has asked to join {collective} and is "
+                f"waiting to hear back."
+            ),
+            metadata={
+                "notification_type": "collective_access_request_received",
+                "url": ctx.get("people_url") or "",
+            },
+        )

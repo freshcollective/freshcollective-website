@@ -60,6 +60,14 @@ from app.services.collective_welcome_emit import (
     emit_collective_welcome as _emit_collective_welcome,
     schedule_welcome as _schedule_welcome,
 )
+from app.services.collective_member_joined_emit import (
+    emit_member_joined as _emit_member_joined,
+    schedule_member_joined as _schedule_member_joined,
+)
+from app.services.collective_access_request_emit import (
+    emit_access_request_received as _emit_access_request,
+    schedule_access_request as _schedule_access_request,
+)
 from app.spaces import home_config
 from app.spaces import join_policy
 from app.spaces import joining_doors
@@ -2447,6 +2455,14 @@ def join_space(
     _welcome = _emit_collective_welcome(
         db, space=space, member=current_user, join_source="joined",
     )
+    # …and the other direction: the Collective's leaders learn that
+    # somebody arrived. Same transaction, same commit, same repeat
+    # protection. Two emissions rather than one event with two
+    # audiences, because they say different things to different people
+    # and each must be mutable and mutable-separately.
+    _joined = _emit_member_joined(
+        db, space=space, member=current_user, join_source="joined",
+    )
     # Admission, so any eligibility behind it is spent. Usually there
     # is none — an open Collective admits anybody and nothing is
     # consumed — but a private one reached through this door was
@@ -2457,6 +2473,7 @@ def join_space(
     )
     db.commit()
     _schedule_welcome(_welcome, background_tasks)
+    _schedule_member_joined(_joined, background_tasks)
     return {"joined": True, "already_member": False}
 
 
@@ -2465,6 +2482,13 @@ def request_access(
     slug: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_verified_current_user),  # SEC-009
+    # Routing dispatches to the email provider inline, so the leaders'
+    # notification is handed to FastAPI to run after the response
+    # rather than made part of it. Defaulted for the tests that call
+    # this function directly with no request context — the same
+    # convention ``accept_invite`` below follows, and for the same
+    # reason.
+    background_tasks: BackgroundTasks = None,
 ) -> dict:
     """Submit an access request to a private Space."""
     space = _get_space_or_404(slug, db)
@@ -2562,16 +2586,47 @@ def request_access(
         # was not before this either, since ``status`` is overwritten
         # in place. Keeping two dates would need a column of its own.
         existing_request.created_at = existing_request.updated_at
+        # Stage 1 §2 — a genuinely new request, so a new notification.
+        #
+        # Reached only by a declined request or one whose approval has
+        # already been spent on an admission the person has since left;
+        # a *pending* row returned ``already_pending`` above without
+        # touching anything. The dedupe key carries ``created_at``,
+        # which the line above has just rewritten, so this is a
+        # distinct notification from the request it replaces — and a
+        # repeat press on a pending row could not reach here to make
+        # one.
+        _request_event = _emit_access_request(
+            db, space=space, requester=current_user,
+            requested_at=existing_request.created_at,
+            message=existing_request.message,
+        )
         db.commit()
+        _schedule_access_request(_request_event, background_tasks)
         return {"requested": True, "already_pending": False}
 
+    # ``created_at`` is set here rather than left to the column default
+    # because the dedupe key below needs it, and a server default is
+    # not readable until after the INSERT — which is after the emit.
+    _requested_at = datetime.utcnow()
     db.add(SpaceAccessRequest(
         id=str(uuid.uuid4()),
         space_id=space.id,
         user_id=current_user.id,
         status="pending",
+        created_at=_requested_at,
     ))
+    # Stage 1 §2 — the leaders hear that somebody is waiting.
+    #
+    # Nothing told them before. The request landed in the "Access
+    # requests" section of Creator Studio → People and waited there to
+    # be noticed, while the person who asked could do nothing else.
+    _request_event = _emit_access_request(
+        db, space=space, requester=current_user,
+        requested_at=_requested_at,
+    )
     db.commit()
+    _schedule_access_request(_request_event, background_tasks)
     return {"requested": True, "already_pending": False}
 
 
@@ -2694,7 +2749,10 @@ def accept_invite(
         .filter(SpaceMembership.space_id == space.id, SpaceMembership.user_id == current_user.id)
         .first()
     )
+    # Both default to None for the already-a-member path, which skips
+    # the branch below and must still reach the schedulers harmlessly.
     _welcome = None
+    _joined = None
     role_value = (
         invite.role.value if hasattr(invite.role, "value")
         else str(invite.role)
@@ -2851,6 +2909,15 @@ def accept_invite(
         _welcome = _emit_collective_welcome(
             db, space=space, member=current_user, join_source="invited",
         )
+        # The invitation's author is usually a leader, and has already
+        # been told — by issuing it. The emitter's own actor exclusion
+        # does not cover that, because the actor here is the *accepting
+        # member*, not the inviter. It is still correct to notify: the
+        # inviter learns the invitation was taken up, which issuing it
+        # did not tell them, and the other leaders learn of it at all.
+        _joined = _emit_member_joined(
+            db, space=space, member=current_user, join_source="invited",
+        )
 
     # Spent, not deleted. Deletion consumed the invitation and
     # destroyed the record of it in one stroke; the row now survives as
@@ -2866,6 +2933,7 @@ def accept_invite(
     )
     db.commit()
     _schedule_welcome(_welcome, background_tasks)
+    _schedule_member_joined(_joined, background_tasks)
     return {"accepted": True, "space_slug": space.slug}
 
 

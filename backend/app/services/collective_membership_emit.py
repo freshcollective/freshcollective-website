@@ -61,6 +61,22 @@ def _queue_for_routing(db: Session, event: "CommunicationEvent | None") -> None:
     db.info.setdefault(_PENDING_ROUTING, []).append(event)
 
 
+def queue_for_routing(db: Session, event: "CommunicationEvent | None") -> None:
+    """Public entry to the same queue, for events this module did not emit.
+
+    The queue is keyed to the session, not to this module's events, and
+    ``route_pending`` routes each one by its own ``event_type`` — so an
+    event emitted elsewhere inside a membership webhook's transaction
+    belongs here rather than in parallel post-commit plumbing. The
+    creator's "somebody joined" notification on the paid activation
+    path is the first such caller.
+
+    Same contract as everything else in the queue: emitted before the
+    commit, routed only after it, discarded with the transaction.
+    """
+    _queue_for_routing(db, event)
+
+
 def route_pending(db: Session) -> int:
     """Schedule routing for every membership event this session committed.
 

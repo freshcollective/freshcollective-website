@@ -346,7 +346,26 @@ class TestWhoIsNotified:
 
         assert creator.id in self._resolve(db, space, buyer)
 
-    def test_a_moderator_is_notified_too(self, db, make_user, collective):
+    def test_a_moderator_is_not_sent_the_amount(
+        self, db, make_user, collective,
+    ):
+        """Corrected in Stage 1 §4 — this test previously asserted the
+        opposite, and was pinning a defect as a requirement.
+
+        The template this resolver feeds carries ``amount_display``, so
+        the old fan-out emailed a moderator what a named member paid
+        for a named experience — while they cannot open the page that
+        figure comes from. Financial scope is decided once, in
+        ``creator.routes._resolve_owned_space_ids``, which resolves
+        ``Space.creator_id`` and nothing else;
+        ``docs/permissions-matrix.md:142`` records moderators as
+        excluded from financial visibility in terms.
+
+        A moderator's *other* notifications are unaffected — they still
+        receive Gathering bookings, which carry no money. See
+        ``comms.recipients`` for the three audiences and why they
+        differ.
+        """
         space, _creator, buyer = collective
         mod = make_user(name="Mod")
         db.add(SpaceMembership(
@@ -355,7 +374,7 @@ class TestWhoIsNotified:
         ))
         db.flush()
 
-        assert mod.id in self._resolve(db, space, buyer)
+        assert mod.id not in self._resolve(db, space, buyer)
 
     def test_an_owner_without_a_membership_row_is_still_notified(
         self, db, make_user, make_space

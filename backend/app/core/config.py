@@ -470,7 +470,16 @@ class Settings(BaseSettings):
         # else. Without this entry ``schedule_routing_if_needed``
         # returns early and the event is written but never delivered —
         # which is how the welcome shipped silent.
-        "collective_welcome"
+        "collective_welcome,"
+        # Stage 1 (Notifications) — carries
+        # ``collective.membership.joined``, the creator's notification
+        # that somebody joined. The same topic also carries
+        # ``membership.left`` and ``membership.role_changed``;
+        # activating it does not activate those, because neither has a
+        # resolver and an event with no recipients resolves to nothing.
+        # Departure notifications are approved for a later stage and
+        # will arrive with their own resolver and template.
+        "collective_updates"
     )
     # Minimum age (seconds) an event must reach before the shadow
     # reconciler will attempt to compare it. Gives both the legacy

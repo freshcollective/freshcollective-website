@@ -101,6 +101,20 @@ F_MEMBER_FIRST_NAME = MergeField(
     "not set one, so a greeting never addresses an empty space.",
 )
 
+F_JOINING_MEMBER = MergeField(
+    "member_name", "member_name", "Rosalind Franklin",
+    "The person who joined. Resolved at the moment they joined, so a "
+    "later rename does not rewrite the notification — and never an "
+    "email address.",
+)
+F_REQUESTER = MergeField(
+    "requester_name", "requester_name", "Rosalind Franklin",
+    "The person asking to join. Resolved when they asked, and never "
+    "an email address — a private Collective's leader has not yet "
+    "agreed to admit them, so nothing about them is disclosed beyond "
+    "the name they chose to show.",
+)
+
 F_SERIES = MergeField(
     "series_name", "series_title", "Autumn Term",
     "The Gathering Series' title.",
@@ -393,7 +407,12 @@ declare(TemplateDeclaration(
     event_type="collective.purchase.received",
     display_name="Someone bought access to your Collective",
     category=CATEGORY_MONEY_LABEL,
-    audience="The Collective's leaders — owner, creators and moderators",
+    audience=(
+        "The Collective's owner. Narrowed in Stage 1 (Notifications): "
+        "this email carries an amount, and financial visibility is "
+        "owner-only — moderators and additional creators are excluded "
+        "for the same reason they cannot open Payments received."
+    ),
     classification=EDITABLE,
     merge_fields=(
         F_COLLECTIVE, F_EXPERIENCE, F_BUYER, F_AMOUNT, F_PURCHASE_VERB,
@@ -1102,5 +1121,77 @@ declare(TemplateDeclaration(
             "With warmth,\nThe {{collective_name}} Team",
             help_text="How the message signs off.",
         ),
+    ),
+))
+
+
+declare(TemplateDeclaration(
+    template_key="collective.membership.joined.email_transactional",
+    event_type="collective.membership.joined",
+    display_name="Somebody joined your Collective",
+    category=CATEGORY_COMMUNITY_LABEL,
+    audience=(
+        "The Collective's owner and any additional creators. Not "
+        "moderators — a moderation role is not a reason to receive "
+        "an unsolicited notification about every arrival."
+    ),
+    classification=EDITABLE,
+    merge_fields=(F_JOINING_MEMBER, F_COLLECTIVE),
+    slots=(
+        EditableSlot("subject", "Subject",
+                     "{{member_name}} joined {{collective_name}}",
+                     multiline=False, max_length=120,
+                     required_fields=("member_name",)),
+        EditableSlot("heading", "Heading",
+                     "{{member_name}} joined {{collective_name}}",
+                     multiline=False,
+                     required_fields=("member_name", "collective_name")),
+        EditableSlot("body.opening", "Opening",
+                     "{{member_name}} is now a member of "
+                     "{{collective_name}}.",
+                     required_fields=("member_name", "collective_name")),
+        EditableSlot("body.invitation", "Second line",
+                     "You can see everyone who has joined, and welcome "
+                     "them, from People in Creator Studio.",
+                     required_fields=()),
+        EditableSlot("cta_label", "Button label", "See your People",
+                     multiline=False),
+    ),
+))
+
+
+declare(TemplateDeclaration(
+    template_key="collective.access_request.received.email_transactional",
+    event_type="collective.access_request.received",
+    display_name="Somebody asked to join your Collective",
+    category=CATEGORY_COMMUNITY_LABEL,
+    audience=(
+        "The Collective's owner and any additional creators — the "
+        "people who can approve or decline. Not moderators, for the "
+        "same reason as the arrival notification above."
+    ),
+    classification=EDITABLE,
+    merge_fields=(F_REQUESTER, F_COLLECTIVE),
+    slots=(
+        EditableSlot("subject", "Subject",
+                     "{{requester_name}} asked to join "
+                     "{{collective_name}}",
+                     multiline=False, max_length=120,
+                     required_fields=("requester_name",)),
+        EditableSlot("heading", "Heading",
+                     "{{requester_name}} asked to join "
+                     "{{collective_name}}",
+                     multiline=False,
+                     required_fields=("requester_name", "collective_name")),
+        EditableSlot("body.opening", "Opening",
+                     "{{requester_name}} has asked to join "
+                     "{{collective_name}} and is waiting to hear back.",
+                     required_fields=("requester_name", "collective_name")),
+        EditableSlot("body.invitation", "Second line",
+                     "You can approve or decline the request from "
+                     "People in Creator Studio.",
+                     required_fields=()),
+        EditableSlot("cta_label", "Button label", "Review the request",
+                     multiline=False),
     ),
 ))

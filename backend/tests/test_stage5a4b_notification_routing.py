@@ -122,10 +122,17 @@ class TestRoutingIsScheduledAfterTheCommit:
         handlers.handle_invoice_payment_succeeded(
             _paid_invoice(row), db, event_id="evt_r1",
         )
-        assert [r["event_type"] for r in routed] == [
+        # Two messages, one transition, two audiences. The member is
+        # told they joined a paid Collective; Stage 1 added the
+        # creator's half — ``collective.membership.joined`` — because
+        # the member's message goes to the member alone and no
+        # leader-facing membership event existed, so a paid Collective
+        # gained members as silently as a free one.
+        assert sorted(r["event_type"] for r in routed) == [
+            "collective.membership.joined",
             "collective.membership.purchased",
         ]
-        assert routed[0]["event_id"]
+        assert all(r["event_id"] for r in routed)
 
     def test_the_commit_happens_first(self, db, space, member, monkeypatch):
         """The ordering defect, pinned.
@@ -149,7 +156,13 @@ class TestRoutingIsScheduledAfterTheCommit:
         handlers.handle_invoice_payment_succeeded(
             _paid_invoice(row), db, event_id="evt_r2",
         )
-        assert order == ["commit", "route"], order
+        # One commit, strictly before any routing. The number of
+        # routed events is not this test's subject — the *position* of
+        # the commit is, so the assertion is on the order rather than
+        # on the length.
+        assert order[0] == "commit", order
+        assert set(order[1:]) == {"route"}, order
+        assert order.count("commit") == 1, order
 
     def test_the_event_is_still_readable_when_routing_is_scheduled(
         self, db, space, member, routed,
@@ -273,11 +286,14 @@ class TestNoDuplicateMessages:
         handlers.handle_invoice_payment_succeeded(
             _paid_invoice(row), db, event_id="evt_r6",
         )
-        assert len(routed) == 1
+        first_pass = len(routed)
+        assert first_pass, "nothing was routed at all"
         # Draining is what stops a later commit in the same session
-        # re-scheduling messages somebody has already received.
+        # re-scheduling messages somebody has already received. That is
+        # the subject here, so the assertion is that a second drain
+        # adds nothing — not how many the first one found.
         assert emit_mod.route_pending(db) == 0
-        assert len(routed) == 1
+        assert len(routed) == first_pass
 
     def test_a_replayed_invoice_sends_nothing_a_second_time(
         self, db, space, member, routed,
@@ -287,8 +303,14 @@ class TestNoDuplicateMessages:
         row = _pending(db, space, member)
         invoice = _paid_invoice(row)
         handlers.handle_invoice_payment_succeeded(invoice, db, event_id="e1")
+        after_first = len(routed)
         handlers.handle_invoice_payment_succeeded(invoice, db, event_id="e2")
-        assert len(routed) == 1, routed
+        assert after_first, "nothing was routed at all"
+        # The replay adds nothing. Asserted as "unchanged by the second
+        # call" rather than as a total, so adding a further message to
+        # this transition cannot make the test pass for the wrong
+        # reason — each event's own dedupe key is what protects it.
+        assert len(routed) == after_first, routed
         db.expire_all()
         assert db.query(PaymentTransaction).filter(
             PaymentTransaction.space_id == space.id,

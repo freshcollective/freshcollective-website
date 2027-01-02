@@ -440,6 +440,42 @@ def activate_from_first_invoice(
             _consume_elig.consume_eligibility(
                 db, user=_buyer, space=_space_for_eligibility, now=now,
             )
+            # Stage 1 (Notifications) — the creator hears that a
+            # paying member arrived.
+            #
+            # Nothing else tells them.
+            # ``collective.membership.purchased`` resolves to the
+            # member alone, and no leader-facing membership event
+            # exists, so a paid Collective could gain members in
+            # silence exactly as a free one did.
+            #
+            # ``announced_by_purchase=False`` because
+            # ``ensure_membership_for_purchase`` writes
+            # ``source="purchase"`` — the same value a Pathway bought
+            # inside a free Collective writes, where
+            # ``collective.purchase.received`` genuinely does cover it.
+            # The source cannot distinguish them; this call site can.
+            #
+            # Inside the admitted-membership branch deliberately: a
+            # payment recorded while admission was refused has made
+            # nobody a member, and ``already_active`` is a renewal
+            # rather than an arrival. The dedupe key would refuse a
+            # second one regardless.
+            from app.services import collective_membership_emit as _cm_emit
+            from app.services.collective_member_joined_emit import (
+                emit_member_joined as _emit_member_joined,
+            )
+
+            _cm_emit.queue_for_routing(
+                db,
+                _emit_member_joined(
+                    db,
+                    space=_space_for_eligibility,
+                    member=_buyer,
+                    join_source="purchase",
+                    announced_by_purchase=False,
+                ),
+            )
 
     needs_attention = None
     if membership not in (

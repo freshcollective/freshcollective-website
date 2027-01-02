@@ -110,6 +110,23 @@ AUDITED: dict[str, str] = {
     # decides whether the Collective sends at all, the member's decides
     # whether they receive it.
     "collective.membership.welcome":                 PREFERENCE,
+    # Stage 1 (Notifications) — the two creator-facing community
+    # emails. Both go to people who run a Collective, and both are
+    # awareness rather than obligation: nothing in either is a receipt,
+    # an access change or a security message, and a creator who would
+    # rather not hear about every arrival must be able to say so. The
+    # purchase notification beside them stays LOCKED because it carries
+    # money; these carry a name and a link.
+    #
+    # The access request is the closer call of the two — somebody is
+    # waiting on an answer, which is the shape of a message that ought
+    # to arrive. It is still PREFERENCE, because the request itself
+    # does not go away when the email does: it sits on the People
+    # queue, which is the durable record and the place the work is
+    # actually done. A creator silencing community email has chosen to
+    # go and look.
+    "collective.membership.joined":                  PREFERENCE,
+    "collective.access_request.received":            PREFERENCE,
 
     # ── Gatherings ───────────────────────────────────────────────────
     "gathering.booking.confirmed":                   LOCKED,
@@ -632,6 +649,8 @@ CONTENT_CLASSIFICATION: dict[str, str] = {
     "purchase.refunded":                           "system",
     "collective.purchase.received":                "editable",
     "collective.membership.welcome":               "editable",
+    "collective.membership.joined":                "editable",
+    "collective.access_request.received":          "editable",
 }
 
 

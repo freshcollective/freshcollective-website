@@ -75,11 +75,26 @@ _EVENT_DEFINITIONS: tuple[EventDefinition, ...] = (
     EventDefinition("account.password_reset_completed",   TOPIC_SECURITY,  PRIORITY_IMMEDIATE),
 
     # Collective membership
-    EventDefinition("collective.membership.joined",       TOPIC_COLLECTIVE_UPDATES, PRIORITY_SILENT),
+    # Stage 1 (Notifications): was ``PRIORITY_SILENT`` with no resolver
+    # and no template, on a topic absent from ``comms_live_topics`` —
+    # four independent blocks, which is why a genuine EMBODY join on
+    # 1 January 2027 told the creator nothing. The registry's own note
+    # explained the reasoning: it existed "for the activity record
+    # rather than for mail", because a creator was assumed to learn of
+    # new members through sales. A free-to-join Collective never makes
+    # one.
+    EventDefinition("collective.membership.joined",       TOPIC_COLLECTIVE_UPDATES, PRIORITY_IMMEDIATE),
+    # Stage 1 §2 — somebody asked to join a private Collective and is
+    # waiting on an answer. Same topic as the join it hopes to become,
+    # because it is the same awareness; immediate, because the person
+    # who asked is waiting and cannot do anything else until a leader
+    # acts. Unlike a join this is not exactly-once per person forever:
+    # a declined request may legitimately be made again.
+    EventDefinition("collective.access_request.received",  TOPIC_COLLECTIVE_UPDATES, PRIORITY_IMMEDIATE),
     # The Collective's own welcome, sent once to each person the first
     # time they become an active member — however they arrived. Distinct
-    # from ``membership.joined`` above, which stays silent and exists for
-    # the activity record rather than for mail.
+    # from ``membership.joined`` above: that one goes to the Collective's
+    # leaders, this one to the member.
     #
     # Deliberately NOT in TRANSACTIONAL_EVENT_TYPES. It is a greeting,
     # not a receipt, a deadline or a security instruction, so a member

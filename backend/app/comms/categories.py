@@ -127,13 +127,18 @@ CATEGORY_PLATFORM_UPDATES = "platform_updates"
 #: The welcome a Collective sends the first time somebody joins it.
 #:
 #: Its own category rather than a borrowed one, because every existing
-#: category refuses it for a different reason: ``community`` has email
-#: off by default (and turning it on would email every member about
-#: every post), ``creator_updates`` demands broadcast consent a new
-#: member has never given, and ``account`` would have worked only by
-#: accident of its defaults while telling members this is an account
-#: matter. Enabled, unlocked, no consent gate — it arrives without
-#: being asked for, and can be switched off.
+#: category refused it for a different reason: ``community`` had email
+#: off by default and turning it on would have emailed every member
+#: about every post; ``creator_updates`` demands broadcast consent a
+#: new member has never given; and ``account`` would have worked only
+#: by accident of its defaults while telling members this is an
+#: account matter. Enabled, unlocked, no consent gate — it arrives
+#: without being asked for, and can be switched off.
+#:
+#: Note for anybody reading the first reason today: migration 178
+#: turned the ``community`` email default **on** in November 2026, for
+#: Conversations. The reasoning above is why this category was created
+#: and is no longer a description of that default.
 CATEGORY_COLLECTIVE_WELCOME = "collective_welcome"
 
 ALL_CATEGORIES = (

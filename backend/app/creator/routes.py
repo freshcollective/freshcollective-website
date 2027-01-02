@@ -67,6 +67,10 @@ from app.services.collective_welcome_emit import (
     emit_collective_welcome as _emit_collective_welcome,
     schedule_welcome as _schedule_welcome,
 )
+from app.services.collective_member_joined_emit import (
+    emit_member_joined as _emit_member_joined,
+    schedule_member_joined as _schedule_member_joined,
+)
 from app.creator.plan_guards import (
     CURRENT_SUBSCRIPTION_STATUSES,
     current_subscription_order,
@@ -4145,6 +4149,7 @@ def approve_access_request(
         .first()
     )
     _welcome = None
+    _joined = None
     _admitted_now = False
     _approved_user = None
 
@@ -4246,6 +4251,14 @@ def approve_access_request(
             _welcome = _emit_collective_welcome(
                 db, space=space, member=_approved_user, join_source="joined",
             )
+            # The approving creator is excluded by the emitter, because
+            # they are this request's actor and already know. Any other
+            # leader does not — an approval by one of several leaders
+            # is exactly the case where the rest learn nothing.
+            _joined = _emit_member_joined(
+                db, space=space, member=_approved_user,
+                join_source="joined", actor_user_id=current_user.id,
+            )
             # Admission happened. The eligibility is spent below,
             # after ``req.status`` is set — ``consume_eligibility``
             # looks for an *approved* request, and this row is still
@@ -4325,6 +4338,7 @@ def approve_access_request(
 
     db.commit()
     _schedule_welcome(_welcome, background_tasks)
+    _schedule_member_joined(_joined, background_tasks)
     if _fee_applies and _awaiting_payment:
         from app.services import collective_membership_emit as _cmem_emit
 

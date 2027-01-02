@@ -355,23 +355,34 @@ def trigger_event_booking_creator(event_id: str, booking_user_id: str) -> None:
             f"/creator/spaces/{space.slug}/events/{event.id}" if space else None
         )
 
-        # Notify all creators and moderators in the space
-        privileged_memberships = (
-            db.query(SpaceMembership)
-            .filter(
-                SpaceMembership.space_id == event.space_id,
-                SpaceMembership.status == SpaceMembershipStatus.active,
-                SpaceMembership.role.in_([SpaceRole.creator, SpaceRole.moderator]),
-                SpaceMembership.user_id != booking_user_id,
-            )
-            .all()
-        )
+        # Stage 1 §3 — the owner was missing.
+        #
+        # This read ``SpaceMembership`` rows and nothing else, so a
+        # Collective whose owner holds no membership row of their own
+        # notified **nobody at all** — not a partial failure, a silent
+        # total one. Owner membership is auto-created today
+        # (``source="creator_owner"``), but it is not a guarantee:
+        # ``space_viewer`` documents the legacy Collectives without it,
+        # and the access check has always read ``Space.creator_id``
+        # first for exactly that reason. The notification did not.
+        #
+        # ``collective_caretakers`` is the same owner-or-active-role
+        # predicate the management surfaces use, so this door and the
+        # page it links to now agree. Recipients are otherwise
+        # unchanged: moderators received this notification before and
+        # still do — fixing a missing recipient must not remove a
+        # working one.
+        from app.comms.recipients import collective_caretakers
 
-        for membership in privileged_memberships:
+        recipient_ids = collective_caretakers(
+            db, event.space_id, exclude_user_id=booking_user_id,
+        ) if event.space_id else []
+
+        for recipient_id in recipient_ids:
             try:
                 create_notification(
                     db=db,
-                    recipient_id=membership.user_id,
+                    recipient_id=recipient_id,
                     notification_type="event_registration",
                     title=title,
                     message=message,
@@ -379,7 +390,7 @@ def trigger_event_booking_creator(event_id: str, booking_user_id: str) -> None:
                 )
             except Exception:
                 logger.exception(
-                    "trigger_event_booking_creator failed for creator %s", membership.user_id
+                    "trigger_event_booking_creator failed for creator %s", recipient_id
                 )
     except Exception:
         logger.exception("trigger_event_booking_creator failed for event %s", event_id)
