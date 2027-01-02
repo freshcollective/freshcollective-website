@@ -695,6 +695,45 @@ The three items left open above are closed.
 
 ---
 
+## Phase 1 closure status — 2 Jan 2027
+
+Four distinct things, kept apart on purpose. The first three are
+established; the fourth is not, and no amount of the first three
+substitutes for it.
+
+| | F1 | F2 |
+|---|---|---|
+| **Implemented** | yes — `51852bf`, `14f1043` | yes — `715cd54`, `750f81c`, `9352a5c`, `59b78d6`, `84b3820` |
+| **Behaviourally verified** | yes — 38 tests | yes — 29 unit + 9 committed-DB integration + 24 admin |
+| **Deployed** | pushed `5de0889` → `main` and `release/stage5a-a`, 2 Jan 2027 00:51:56 UTC | same commit |
+| **Production verification** | **pending** — see below | **pending** — see below |
+
+- **Regression.** Full backend suite identical to the `40990a9`
+  baseline (10 failures, same names, same clock mechanism). Frontend
+  5508 tests, build clean, lint unchanged at the documented 91/47.
+- **No migration. No configuration change.** `git diff 40990a9..HEAD`
+  touches neither `backend/alembic/` nor `render.yaml` nor
+  `app/core/config.py`.
+- **No FC-API-12 work reintroduced.** `pool_telemetry.py` and its test
+  are absent from the tree, and the diff against `dc0e33f` for
+  `app/db.py`, `app/core/`, `comms/providers/resend.py` and the
+  frontend proxy is empty.
+- **Deployment evidence so far is availability, not behaviour.** Both
+  services answered every probe identically before and after the push
+  (`/`, `/spaces/embody`, `/api/spaces/embody`,
+  `/api/spaces/embody/gathering-series`, and 401 on the two
+  authenticated routes). That establishes no regression. It does
+  **not** establish that the new code is running: every Phase 1
+  change sits behind authentication, so there is no unauthenticated
+  observable, and a changed bundle would prove only that some rebuild
+  happened.
+- **Production verification outstanding** — the authenticated checks
+  listed for the operator, and confirmation of the running commit in
+  the Render Dashboard. Until those are done, no production financial
+  outcome here is verified.
+
+---
+
 ## Testing improvements
 
 Not commerce risks. Recorded here because they were found while
