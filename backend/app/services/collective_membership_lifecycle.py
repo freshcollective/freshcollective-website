@@ -61,6 +61,33 @@ class AmountMismatch(RuntimeError):
     """
 
 
+class UnverifiedPaymentAmount(RuntimeError):
+    """Stripe reported no amount, so nothing could be verified.
+
+    P4-1. Deliberately **not** an ``AmountMismatch``: a mismatch is a
+    statement that two known figures disagree and needs a person; this
+    is the absence of one of the figures, which needs a redelivery.
+    Collapsing them would send an operator to investigate a
+    discrepancy that has not been shown to exist.
+
+    Raised rather than substituted. The one-time route previously read
+    ``int(obj.get("amount_total") or row.amount_cents)`` — so a
+    missing amount became the *agreed* amount, which
+    :func:`record_membership_payment` then compared against itself.
+    The guard passed vacuously and the ledger recorded an unconfirmed
+    figure as though the provider had confirmed it. The absence of a
+    provider-reported amount is never confirmation that the agreed
+    amount was collected.
+
+    Recovery is the existing mechanism, not a new one: raising reaches
+    the ``_commits`` wrapper, which rolls the transaction back and
+    re-raises so the endpoint answers non-2xx and Stripe redelivers. A
+    delivery carrying the amount then activates normally, because
+    every path here is keyed on the Session id and therefore
+    replay-safe.
+    """
+
+
 @dataclass(frozen=True)
 class ActivationOutcome:
     subscription: CollectiveMembership
@@ -131,6 +158,20 @@ def record_membership_payment(
             invoice_id, existing.id,
         )
         return None
+
+    # P4-1, defence in depth. No current caller passes ``None`` — the
+    # one-time route now classifies before it gets here and the
+    # recurring route falls back to ``0``, which is a real figure and
+    # fails the comparison below on its own. This exists so a future
+    # caller cannot reintroduce the substitution by passing an absent
+    # amount and having it compared against whatever it was defaulted
+    # to. Deliberate and named, not an ``int(None)`` TypeError.
+    if invoice_amount_cents is None:
+        raise UnverifiedPaymentAmount(
+            f"collective membership {subscription.id}: invoice "
+            f"{invoice_id} carried no amount, so nothing could be "
+            "verified against the agreement"
+        )
 
     expected = subscription.amount_cents
     if invoice_amount_cents != expected:

@@ -49,6 +49,7 @@ from app.services.collective_membership_billing import (
 )
 from app.services import collective_membership_access as access
 from app.services import collective_membership_lifecycle as lifecycle
+from app.services import payment_amount_verification as _amount_verification
 from app.services.collective_membership_lifecycle import (
     AmountMismatch, activate_from_first_invoice,
 )
@@ -340,13 +341,61 @@ def handle_one_time_completed(
         return
 
     session_id = obj.get("id")
+
+    # P4-1 — the provider's figures, never the agreement's.
+    #
+    # This read was ``int(obj.get("amount_total") or row.amount_cents)``
+    # with a matching fallback for the currency. When Stripe reported
+    # no amount, the *agreed* figure was substituted and then handed to
+    # ``record_membership_payment``, which verifies by comparing it to
+    # ``subscription.amount_cents`` — the same number. The guard passed
+    # vacuously and an unconfirmed amount was recorded as though the
+    # provider had confirmed it.
+    #
+    # Classified by the function F8 already uses for both checkout
+    # paths, so "zero is a figure, missing is not" is decided in one
+    # place rather than re-derived here. The three verdicts map onto
+    # three existing behaviours and introduce no new mechanism:
+    #
+    #   MATCH       → activate, on the provider's own figures.
+    #   MISMATCH    → pass the provider's figures through; the
+    #                 lifecycle's ``AmountMismatch`` guard refuses them,
+    #                 exactly as it does for the recurring route.
+    #   UNAVAILABLE → ``UnverifiedPaymentAmount``, which ``_commits``
+    #                 turns into a rollback and a non-2xx so Stripe
+    #                 redelivers. Nothing is granted and no ledger row
+    #                 is written in the meantime.
+    _raw_amount = obj.get("amount_total")
+    _check = _amount_verification.verify_collected_amount(
+        expected_cents=row.amount_cents,
+        expected_currency=row.currency or "AUD",
+        actual_cents=None if _raw_amount is None else int(_raw_amount),
+        actual_currency=obj.get("currency"),
+    )
+    if _check.verdict is _amount_verification.AmountVerdict.UNAVAILABLE:
+        logger.error(
+            "collective membership: one-time session %s reported no "
+            "amount_total, so the payment could not be verified against "
+            "agreement %s (%s %s). Granting nothing and returning an "
+            "error so Stripe redelivers.",
+            session_id, row.id, row.currency, row.amount_cents,
+        )
+        raise _lifecycle.UnverifiedPaymentAmount(
+            f"one-time session {session_id} reported no amount_total; "
+            f"agreement {row.id} expects {row.currency} "
+            f"{row.amount_cents}"
+        )
+
     outcome = _lifecycle.activate_from_one_time_payment(
         db,
         paid_at=_ts(event_created),
         subscription=row,
         session_id=str(session_id),
-        amount_cents=int(obj.get("amount_total") or row.amount_cents),
-        currency=(obj.get("currency") or row.currency or "AUD").upper(),
+        amount_cents=_check.actual_cents,
+        # Empty rather than the agreement's, when Stripe named none
+        # beside a real amount: that is a mismatch the guard must see,
+        # not a blank to fill in.
+        currency=(_check.actual_currency or ""),
         charge_id=None,
         payment_intent_id=(
             obj.get("payment_intent")

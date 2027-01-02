@@ -671,131 +671,68 @@ class TestEveryMembershipEndingPathIsAccountedFor:
 
 
 # ===========================================================================
-# P4-1 — FINDING: one-time membership substitutes the expected amount
+# P4-1 — REMEDIATED
 # ===========================================================================
 #
-# Found during the Phase 4 purchase-type sweep, not carried forward
-# from an earlier phase. Reported, NOT fixed — the stopping rule
-# requires a material finding to be reported with evidence before any
-# further production-code change.
+# Found during the Phase 4 purchase-type sweep and fixed as the
+# programme's final implementation task. The one-time
+# paid-Collective-membership handler substituted the agreed figure
+# when Stripe reported no ``amount_total``, which
+# ``record_membership_payment`` then compared against itself — so the
+# verification passed vacuously and an unconfirmed amount was recorded
+# as though confirmed.
 #
-# What F8 established for the Payment Option path:
+# The three tests that used to live here documented that behaviour and
+# were named ``..._see_P4_1`` so they could never be read as
+# requirements. They are **replaced** here, not deleted, by the rule
+# the checklist sets out: a defect-locking test is replaced with an
+# outcome-based test in the same commit that fixes the defect.
 #
-#     "Do not silently substitute either the current catalog price or
-#      an unverified expected amount for the actual amount paid."
-#
-# The paid-Collective-membership path verifies properly on its
-# **subscription** (invoice) route: ``record_membership_payment`` compares the invoice
-# amount and currency to the agreement and raises ``AmountMismatch``.
-#
-# But the **one-time** route's caller substitutes before it gets
-# there. ``collective_membership_handlers.py:348-349``:
-#
-#     amount_cents=int(obj.get("amount_total") or row.amount_cents),
-#     currency=(obj.get("currency") or row.currency or "AUD").upper(),
-#
-# When Stripe reports no ``amount_total``, the agreed figure is
-# substituted and then compared against itself — so the verification
-# passes vacuously and the row records an unverified figure as though
-# it had been confirmed. Exactly the shape F8 gave its own reason code
-# (``amount_unverifiable``) rather than tolerate.
+# Full behavioural coverage — match, mismatch, missing, explicit zero,
+# recovery, idempotency, and the no-refund/no-charge guarantee — lives
+# in ``tests/test_p4_1_one_time_membership_verification.py``, against
+# really-committed rows, because the safeguard under test is a
+# rollback and the savepoint fixture cannot observe one honestly.
 
 
-class TestP4_1_OneTimeMembershipSubstitutesTheExpectedAmount:
-    """Documents the finding. These tests assert the CURRENT
-    behaviour, and their names say so — per the checklist's rule that
-    a test pinning a known gap must never read as a requirement.
+class TestP4_1_IsRemediated:
+    """The outcome, stated where the finding used to be, so a reader
+    arriving from the register lands on the fix rather than the gap."""
 
-    They should be replaced with outcome-based tests as part of
-    whatever remediation is approved.
-    """
-
-    def test_a_missing_amount_is_substituted_see_P4_1(self):
-        """The substitution itself, at the handler's own expression.
-
-        Asserted over the source because the substitution happens in
-        the argument list — there is no intermediate value a
-        behavioural test could observe without also driving Stripe,
-        the membership agreement and the webhook, none of which would
-        make the finding any clearer than the expression does.
-        """
+    def test_the_substitution_is_gone(self):
         import inspect
 
         from app.webhooks import collective_membership_handlers
 
-        src = inspect.getsource(collective_membership_handlers)
-        assert 'int(obj.get("amount_total") or row.amount_cents)' in src, (
-            "the substitution has changed — re-verify P4-1 and update "
-            "or remove this finding"
+        # Comments stripped: the remediation's own explanation quotes
+        # the expression it removed.
+        src = "\n".join(
+            line for line
+            in inspect.getsource(collective_membership_handlers).splitlines()
+            if not line.strip().startswith("#")
         )
-        assert '(obj.get("currency") or row.currency or "AUD").upper()' in src
+        assert 'int(obj.get("amount_total") or row.amount_cents)' not in src
+        assert '(obj.get("currency") or row.currency or "AUD").upper()' \
+            not in src
 
-    def test_the_verification_then_compares_it_against_itself_see_P4_1(
-        self, db, make_user, make_space,
-    ):
-        """The consequence: with the agreed figure substituted, the
-        real guard cannot fire.
-
-        Driven against the actual verification function so this is the
-        live behaviour, not a reading of it. A genuine mismatch still
-        raises — which is what makes the substitution the whole
-        problem, rather than the guard being weak.
-        """
-        from app.models.collective_membership import (
-            CollectiveMembership, CollectiveMembershipStatus,
-        )
+    def test_a_missing_amount_is_now_named_and_refused(self):
+        """Deliberate and named, per the brief — not an accidental
+        ``int(None)`` TypeError and not an unrecoverable failure."""
         from app.services.collective_membership_lifecycle import (
-            AmountMismatch, record_membership_payment,
+            AmountMismatch, UnverifiedPaymentAmount,
         )
 
-        creator = make_user(role="creator")
-        space = make_space(creator=creator)
-        buyer = make_user()
-        sub = CollectiveMembership(
-            id=_uid("cm"), user_id=buyer.id, space_id=space.id,
-            status=CollectiveMembershipStatus.pending,
-            amount_cents=2500, currency="AUD", interval="one_time",
-        )
-        db.add(sub)
-        db.flush()
+        assert issubclass(UnverifiedPaymentAmount, RuntimeError)
+        assert not issubclass(UnverifiedPaymentAmount, AmountMismatch)
+        assert not issubclass(AmountMismatch, UnverifiedPaymentAmount)
 
-        # A genuinely different figure IS caught — the guard works.
-        with pytest.raises(AmountMismatch):
-            record_membership_payment(
-                db, subscription=sub, invoice_id=_uid("in"),
-                invoice_amount_cents=1500, invoice_currency="AUD",
-                stripe_subscription_id=None, charge_id=None,
-                payment_intent_id=None, period_start=None,
-                period_end=None, now=datetime.utcnow(),
-            )
-
-        # ...but the handler never hands it a different figure when
-        # Stripe reports none: it hands it ``row.amount_cents``, which
-        # is ``sub.amount_cents``, so the comparison is 2500 != 2500.
-        substituted = int(None or sub.amount_cents)
-        assert substituted == sub.amount_cents
-        txn = record_membership_payment(
-            db, subscription=sub, invoice_id=_uid("in"),
-            invoice_amount_cents=substituted, invoice_currency="AUD",
-            stripe_subscription_id=None, charge_id=None,
-            payment_intent_id=None, period_start=None,
-            period_end=None, now=datetime.utcnow(),
-        )
-        assert txn is not None, (
-            "the substituted figure passed verification, recording an "
-            "unconfirmed amount as though Stripe had reported it"
-        )
-        assert txn.gross_amount_cents == 2500
-
-    def test_the_subscription_route_is_not_affected_see_P4_1(self):
-        """Scope of the finding: the recurring/invoice route reads
-        ``amount_paid``/``total`` with a **zero** fallback, not the
-        agreed figure — so a missing amount there becomes 0, fails the
-        comparison, and raises. Only the one-time route substitutes.
-        """
+    def test_it_reuses_the_existing_verifier(self):
+        """Classification is F8's shared function, so "zero is a
+        figure, missing is not" is decided in one place for all three
+        payment surfaces rather than re-derived per handler."""
         import inspect
 
         from app.webhooks import collective_membership_handlers
 
         src = inspect.getsource(collective_membership_handlers)
-        assert 'obj.get("amount_paid") or obj.get("total") or 0' in src
+        assert "verify_collected_amount" in src
