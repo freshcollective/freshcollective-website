@@ -471,9 +471,55 @@ The three items left open above are closed.
     `access_pass_id` path.
   - Reconciliation check 3 (refunded bundles, future events only)
     returns zero after the fix, on rows created after the fix ships.
-- **Status.** `reachable`.
-- **Commit references.** Identified in the Commerce Integrity Review,
-  2 Jan 2027.
+
+### Finding corrected, coverage added — 2 Jan 2027 · `72b4d99`
+
+**The defect described above does not exist.** Recorded as a
+correction rather than quietly closed, because the register is the
+thing later work trusts.
+
+The type filter this entry cites belongs to
+`reconcile_fully_refunded_ticket`. The sibling function immediately
+below it, `reconcile_fully_refunded_option`, handles exactly the
+bundle case, is wired into `charge.refunded` beside its sibling, and
+has been since `6a62d8d` (8 Nov 2026) — nearly two months before the
+review. `TestFullyRefundedPaymentOption` already covered future seats,
+past Gatherings, partial refunds, redelivery, member cancellation and
+unrelated purchases. Confirmed behaviourally: a full refund driven
+through the real handler releases the seat.
+
+**The coverage gap this entry identified was real**, and is closed:
+
+| Closure evidence required | State |
+|---|---|
+| Full bundle refund releases the seat | **Done** — now through the real webhook, not the reconciler alone |
+| Failed later instalment releases bookings via the `purchase_plan_id` anchor | **Done** — the genuinely absent test |
+| Reconciliation check 3 returns zero on post-fix rows | **Pending deployment** (no fix was needed) |
+
+- The webhook wiring — the very thing believed missing — was never
+  exercised: every existing test called the reconciler directly.
+- `_release_future_plan_bookings` finds bookings two ways and only
+  `access_pass_id` was tested. A standalone-Gathering booking has no
+  pass at all, so a bundle's seat surviving a plan cancellation would
+  not have been noticed.
+- Capacity actually returning was unasserted. With capacity 1 the
+  second buyer is refused before the refund and admitted after it.
+- Added besides: cumulative partial refunds reaching the full amount
+  (released on the delivery that completes it, not before), several
+  future Gatherings in one bundle, a past one beside them keeping its
+  booking, and a real two-connection concurrency test — a capacity-1
+  Gathering never ends with two occupants, whichever order the refund
+  and the purchase land in.
+- **Instalment boundary, established as asked.** Fully refunding one
+  instalment releases nothing: the booking belongs to the plan, the
+  other instalments say nothing about it, and the member may still be
+  coming.
+- **F7 unchanged.** Partial refunds preserve access and seats, and
+  that is asserted as a rule here rather than worked around.
+- **Status.** `closed — finding was incorrect; coverage added`.
+- **Commit references.** Mis-identified in the Commerce Integrity
+  Review, 2 Jan 2027. Corrected and covered `72b4d99` (2 Jan 2027).
+  Implementation predates both: `6a62d8d` (8 Nov 2026).
 
 ---
 
@@ -522,13 +568,61 @@ The three items left open above are closed.
     any historical under-collection at the rates that were actually
     live) and once after (expecting `under_collected_cents = 0` for
     all transactions from the fix onward).
-- **Status.** `deferred (accepted)` — approved 2 Jan 2027 by Lindsey,
-  on the basis of zero current production reachability. Re-opens to
-  `reachable` automatically the first time a ticket sells on a
-  non-zero-fee plan; this is a standing instruction, not something
-  that needs re-approving each time it is checked.
+
+### Remediation, Phase 2 — 2 Jan 2027 · `7fd7755`
+
+**Closed.** No longer deferred: brought forward into Phase 2 and
+fixed, so the auto-reopen condition above is moot.
+
+| Closure evidence required | State |
+|---|---|
+| One canonical `platform_fee_cents(gross, bps)`, called from every site | **Done** — seven sites, not six |
+| A parametrised test at a price that does not divide evenly | **Done** — A$19.99 at 0/4/8% |
+| Check 1 before and after | **Before: outstanding** (see below) |
+
+- **Seven sites, not six.** The review counted six; the model
+  docstring restated the formula as a seventh, and restated it again
+  in the first draft of this fix until a test caught it — which is the
+  eighth copy arriving exactly as predicted. The docstring now names
+  the function.
+- **The convention is the existing one, made explicit**: `gross × bps
+  / 10000`, rounded **half to even**, in integer cents. That is what
+  `round()` does and what every correct site used, so every historical
+  row already records it. Switching to half-up would have made the
+  canonical function disagree with the ledger at every tie. Verified
+  against the old float expression across the full range — zero
+  divergence — so this is a de-duplication, not a repricing.
+- **Exact integer arithmetic** rather than `round(g * b / 10000)`: the
+  float form rounds an approximation of a decimal fraction. The two
+  agree everywhere Fresh Collective can charge; agreeing by arithmetic
+  beats agreeing by luck.
+- **Unchanged:** the rate still comes from the purchase snapshot, the
+  gross is still whatever the caller says is commissionable (discounts
+  already applied), platform-owned and Founding Creator still arrive as
+  0 bps and need no special case, and Fresh Collective still absorbs
+  processing costs with `net_creator = gross - fee`.
+- **Instalment allocation untouched and now pinned as independent.**
+  `allocate_instalments` splits the agreed total floor-plus-remainder;
+  the fee applies per invoice. A test records the consequence that
+  looks like a defect and is not: A$130 over three gives per-instalment
+  fees summing to 1041 against 1040 on the total, because each invoice
+  rounds on its own. The member's total is unchanged.
+- **Check 1 rewritten** (see Reconciliation checks). It compared
+  against PostgreSQL's `round()` — half away from zero — while the
+  application rounds half to even, so the two disagreed at exactly the
+  amounts a rounding check is for. It now computes half-to-even in
+  SQL, verified to match the Python across every rate, and covers all
+  member payment types rather than tickets alone.
+- **Outstanding.** The "before" run of check 1, recording historical
+  under-collection at the rates that were live, has **not** been done
+  — it needs production database access. Historical under-collected
+  commission is explicitly **not** to be recovered, so this is a
+  record-keeping step, not a billing one.
+- **Status.** `closed` (was `deferred (accepted)`; brought forward and
+  fixed in Phase 2).
 - **Commit references.** Defect introduced `e97c4ee` (22 Jul 2026);
-  identified in the Commerce Integrity Review, 2 Jan 2027.
+  identified in the Commerce Integrity Review, 2 Jan 2027; remediated
+  `7fd7755` (2 Jan 2027).
 
 ---
 
