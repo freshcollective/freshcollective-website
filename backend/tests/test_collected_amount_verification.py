@@ -960,3 +960,39 @@ class TestBlockedRowsDoNotDistortRevenueAggregates:
         # the mismatched money excluded from its gross figure.
         if mine is not None:
             assert mine.total_gross_sales_cents < 1500
+
+
+class TestTheGuardDoesNotSuppressOrdinaryRefunds:
+    """Phase 3, item 1 — a creator reported every historical EMBODY
+    transaction missing its Refund action, after a Gathering Series
+    term finished.
+
+    Traced rather than guessed. ``fulfilment_blocked_reason`` is only
+    ever set to ``amount_unverifiable`` inside the mismatch branch of
+    ``_handle_checkout_completed``, which an already-``applied``
+    transaction can never re-enter — the idempotency check above it
+    returns immediately. A historical, long-fulfilled purchase was
+    never touched by this guard and cannot be touched by it now. This
+    test is the positive proof: an ordinary, amount-verified purchase
+    is refundable exactly as before.
+
+    The real explanation is elsewhere and pre-existing — most likely
+    ``payout_settled`` (the creator's share already paid out, which a
+    finished term's revenue usually has been by now) — unrelated to
+    F8 and unchanged by it, confirmed by reading
+    ``creator_refund_payment``'s diff across this phase.
+    """
+
+    def test_a_normally_fulfilled_purchase_is_still_refundable(
+        self, db, purchase,
+    ):
+        from app.creator.refund_routes import refund_eligibility
+
+        _deliver(db, purchase)
+        txn = _reread(db, purchase)
+        assert txn.fulfilment_status == PaymentFulfilmentStatus.applied
+        assert txn.fulfilment_blocked_reason is None
+
+        allowed, reason = refund_eligibility(txn, actor_is_admin=False)
+        assert allowed is True
+        assert reason is None

@@ -1691,14 +1691,26 @@ def manual_grant_payment_option(
         payout_status=PayoutStatus.not_applicable,
         fulfilment_status=PaymentFulfilmentStatus.pending,
         notes=notes,
-        stripe_mode="test",
+        # F5 — was the literal ``"test"``, regardless of the running
+        # environment. A live-mode grant was filed as a test-mode
+        # transaction, which made it invisible to live-mode
+        # reporting and audit — not a financial misstatement (the row
+        # is always A$0 either way), but the wrong environment for an
+        # audit trail to claim it happened in.
+        #
+        # ``settings.stripe_mode`` is what every other transaction
+        # site in this codebase already stamps — derived from the key
+        # actually in use, never a literal.
+        stripe_mode=settings.stripe_mode,
         created_at=now,
         updated_at=now,
     )
     db.add(txn)
     # BI-1 — an offline payment a creator recorded by hand. Settled when
-    # it was entered, which is the only date available; ``stripe_mode``
-    # already keeps it out of live financial reporting.
+    # it was entered, which is the only date available. ``stripe_mode``
+    # now reflects the real running environment (F5), which is what
+    # keeps a live-environment grant discoverable in live-mode
+    # reporting rather than filed as a test artefact.
     business_events.mark_settled(
         db, txn, occurred_at=now, settlement_path="manual_payment_option",
     )
