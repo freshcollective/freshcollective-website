@@ -12,6 +12,11 @@
  *   protected-prefix matching so the admin door is always reachable.
  */
 
+// Relative, not the ``@/`` alias: this module is imported directly by
+// ``proxyRouting.test.ts`` under node's own test runner, which has no
+// bundler to resolve path aliases.
+import { appendSearch } from './lib/loginReturn.ts'
+
 /**
  * Collective routes are no longer gated here.
  *
@@ -227,19 +232,67 @@ export function extractActiveSpaceSlug(
 }
 
 /**
+ * The destination to return somebody to after they sign in — the path
+ * plus its query string, when keeping the query string is safe.
+ *
+ * ``next`` used to be the bare pathname, which quietly dropped
+ * everything after ``?``. That is not a detail for Creator Studio:
+ * its pages have no ``[slug]`` segment and identify their Collective
+ * with ``?collective=<slug>``, so a creator who was signed out when
+ * they opened a notification arrived at the right *page* for the
+ * wrong *Collective* — whichever they happened to have selected last.
+ *
+ * Two conditions, both necessary.
+ *
+ * ``safeNext === pathname`` — ``safeNextFor`` rewrites the admin door
+ * to a different path when the target is not an admin one, and a
+ * query string belonging to the original has no business travelling
+ * to a destination that replaced it.
+ *
+ * ``isSafeReturnPath`` — the combined value is validated as a whole,
+ * by the same guard the login and signup pages apply before
+ * following it. A search string is attacker-shaped input, so it is
+ * checked here rather than assumed benign because the path was.
+ * Failing that check falls back to the bare path: losing the query
+ * string costs somebody the right Collective, and following a bad
+ * one costs them their session.
+ */
+export function nextWithSearch(
+  safeNext: string,
+  pathname: string,
+  search?: string,
+): string {
+  if (safeNext !== pathname) return safeNext
+  return appendSearch(safeNext, search)
+}
+
+/**
  * Pure routing decision for a given (pathname, authenticated) pair.
  * Exported for unit testing.
+ *
+ * ``search`` is optional so every existing caller and test keeps
+ * working; when given, it is preserved into ``next`` under the rules
+ * in ``nextWithSearch``.
  */
 export type ProxyDecision =
   | { action: 'next' }
   | { action: 'redirect'; to: string; next?: string }
 
-export function decide(pathname: string, authenticated: boolean): ProxyDecision {
+export function decide(
+  pathname: string,
+  authenticated: boolean,
+  search?: string,
+): ProxyDecision {
   const protectedRoute = isProtectedRoute(pathname)
 
   if (protectedRoute && !authenticated) {
     const to = loginPathFor(pathname)
-    return { action: 'redirect', to, next: safeNextFor(to, pathname) }
+    const safeNext = safeNextFor(to, pathname)
+    return {
+      action: 'redirect',
+      to,
+      next: nextWithSearch(safeNext, pathname, search),
+    }
   }
 
   // Auth routes (``/login``, ``/signup``, ``/admin/login``, …) are ALWAYS

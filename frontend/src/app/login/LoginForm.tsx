@@ -7,11 +7,12 @@ import AuthCard from '@/components/layout/AuthCard'
 import Button from '@/components/ui/Button'
 import { PasswordInput } from '@/components/ui/PasswordInput'
 import { apiUrl, extractErrorMessage } from '@/lib/api'
+import { DEFAULT_RETURN_PATH, isSafeReturnPath } from '@/lib/loginReturn'
 
+/** Delegates to the canonical guard — see ``lib/loginReturn``. Kept
+ *  as a named function because the call sites read better for it. */
 function getSafeRedirect(next?: string): string {
-  if (!next) return '/dashboard'
-  if (/^\/(?!\/|\\)/.test(next)) return next
-  return '/dashboard'
+  return isSafeReturnPath(next) ? next! : DEFAULT_RETURN_PATH
 }
 
 type CheckoutContext =

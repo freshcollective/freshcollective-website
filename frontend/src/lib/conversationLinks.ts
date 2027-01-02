@@ -34,11 +34,9 @@ export function loginReturnPath(destination: string): string {
 /**
  * Whether a ``next`` value is safe to return somebody to.
  *
- * Mirrors ``LoginForm.getSafeRedirect``: relative paths only, and not
- * the protocol-relative ``//host`` or a backslash variant that some
- * parsers treat as a host.
+ * Re-exported from ``lib/loginReturn``, which is the canonical
+ * definition. This used to be a copy of the same regex; keeping two
+ * copies is how the rule came to be stated four times and enforced
+ * two different ways.
  */
-export function isSafeReturnPath(next: string | null | undefined): boolean {
-  if (!next) return false
-  return /^\/(?!\/|\\)/.test(next)
-}
+export { isSafeReturnPath } from './loginReturn.ts'

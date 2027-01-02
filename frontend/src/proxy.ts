@@ -40,7 +40,12 @@ export async function proxy(request: NextRequest) {
   // signing secret from fc-web.
   const authenticated = !!request.cookies.get(SESSION_COOKIE)?.value
 
-  const decision = decide(pathname, authenticated)
+  // The search is passed so a signed-out visitor keeps their whole
+  // destination across the login round-trip, not only its path. See
+  // ``nextWithSearch`` — Creator Studio identifies its Collective
+  // with ``?collective=``, so dropping the query string sent a
+  // creator to the right page for the wrong Collective.
+  const decision = decide(pathname, authenticated, request.nextUrl.search)
   if (decision.action === 'next') {
     // Expose the request pathname to server components via a request
     // header. App Router does not give layouts/pages the current
@@ -49,6 +54,18 @@ export async function proxy(request: NextRequest) {
     // login page back to itself in a loop).
     const forwardHeaders = new Headers(request.headers)
     forwardHeaders.set('x-pathname', pathname)
+    // The search travels separately rather than being folded into
+    // ``x-pathname``, because two layouts compare that header to an
+    // exact route (``/admin/login``, the Collective pages) and a
+    // query string would break the comparison.
+    //
+    // ``requireAuthenticatedUser`` reads both. It is the guard that
+    // catches a *stale* session — one whose cookie is present, so the
+    // presence-only check above waves it through, and which the
+    // backend then rejects. Without the search, an expired session
+    // lost the Collective while a signed-out one kept it: same door,
+    // two code paths, and only one of them fixed.
+    forwardHeaders.set('x-search', request.nextUrl.search)
 
     // Active-collective sync — the URL is authoritative on
     // /creator/spaces/[slug], and on /creator-studio/… via

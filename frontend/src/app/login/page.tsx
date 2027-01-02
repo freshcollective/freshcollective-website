@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation'
+import { DEFAULT_RETURN_PATH, isSafeReturnPath } from '@/lib/loginReturn'
 
 import AuthPageShell, { AuthTitleAccent } from '@/components/layout/AuthPageShell'
 import LoginForm from './LoginForm'
@@ -83,7 +84,13 @@ export default async function LoginPage({
   // ``null`` on any auth failure (401 / deleted user / backend down),
   // so a stale session simply renders the login form.
   const me = await getMe().catch(() => null)
-  if (me) redirect(next && next.startsWith('/') ? next : '/dashboard')
+  // ``isSafeReturnPath`` rather than a leading-slash test. This line
+  // used to read ``next.startsWith('/')``, which accepts ``//evil.com``
+  // — a protocol-relative URL the browser resolves to another origin.
+  // The shared guard also refuses the control characters browsers
+  // strip before parsing, which turn ``/<TAB>/evil.com`` into the
+  // same thing.
+  if (me) redirect(isSafeReturnPath(next) ? next! : DEFAULT_RETURN_PATH)
 
   const checkoutContext = await getCheckoutContext(next)
 

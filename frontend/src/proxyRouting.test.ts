@@ -14,7 +14,9 @@
 import { strict as assert } from 'node:assert'
 import { describe, test } from 'node:test'
 // @ts-expect-error - Node-native import path
-import { decide, extractActiveSpaceSlug, extractCreatorSpaceSlug, isAuthRoute, isProtectedRoute, loginPathFor, safeNextFor } from './proxyRouting.ts'
+import { decide, extractActiveSpaceSlug, extractCreatorSpaceSlug, isAuthRoute, isProtectedRoute, loginPathFor, nextWithSearch, safeNextFor } from './proxyRouting.ts'
+// @ts-expect-error - Node-native import path
+import { isSafeReturnPath } from './lib/loginReturn.ts'
 
 
 describe('isAuthRoute', () => {
@@ -537,5 +539,147 @@ describe('extractActiveSpaceSlug — Creator Studio links name their collective'
       extractActiveSpaceSlug('/creator-studio-x/people', q('collective=embody')),
       null,
     )
+  })
+})
+
+
+describe('the signed-out notification link keeps its Collective', () => {
+  // A creator gets the "somebody joined EMBODY" email on their phone,
+  // where they are signed out. Before this, ``next`` was built from the
+  // pathname alone: they signed in and landed on the People page for
+  // whichever Collective they last had selected, which for a creator
+  // who runs two is a coin toss — and the page would tell them nobody
+  // had joined.
+  const LINK = '/creator-studio/people'
+  const SEARCH = '?collective=embody'
+
+  test('the whole destination survives the redirect to login', () => {
+    const d = decide(LINK, false, SEARCH)
+    assert.equal(d.action, 'redirect')
+    assert.equal(d.to, '/login')
+    assert.equal(d.next, '/creator-studio/people?collective=embody')
+  })
+
+  test('and the login page will follow it', () => {
+    // The two halves have to agree: no use preserving a destination
+    // the guard on the other side then refuses.
+    const d = decide(LINK, false, SEARCH)
+    assert.equal(isSafeReturnPath(d.next), true)
+  })
+
+  test('a signed-in creator is not redirected at all', () => {
+    assert.deepEqual(decide(LINK, true, SEARCH), { action: 'next' })
+  })
+
+  test('no search means no change from before', () => {
+    assert.equal(decide(LINK, false).next, LINK)
+    assert.equal(decide(LINK, false, '').next, LINK)
+    assert.equal(decide(LINK, false, '?').next, LINK)
+  })
+
+  test('every protected route keeps its query string, not just this one', () => {
+    assert.equal(
+      decide('/settings/stay-connected', false, '?tab=email').next,
+      '/settings/stay-connected?tab=email',
+    )
+    assert.equal(
+      decide('/creator/spaces/embody/events', false, '?view=past').next,
+      '/creator/spaces/embody/events?view=past',
+    )
+  })
+
+  test('a public route is still not redirected', () => {
+    assert.deepEqual(decide('/', false, '?collective=embody'), { action: 'next' })
+    assert.deepEqual(decide('/login', false, '?next=%2Fx'), { action: 'next' })
+  })
+})
+
+
+describe('nextWithSearch — what may travel to the login page', () => {
+  test('the ordinary case', () => {
+    assert.equal(
+      nextWithSearch('/creator-studio/people', '/creator-studio/people', '?collective=embody'),
+      '/creator-studio/people?collective=embody',
+    )
+  })
+
+  test('a rewritten admin destination does not inherit the search', () => {
+    // ``safeNextFor('/admin/login', '/creator-studio/x')`` replaces the
+    // path with ``/admin``. A query string belonging to the path that
+    // was replaced has no business following it.
+    assert.equal(nextWithSearch('/admin', '/creator-studio/x', '?collective=embody'), '/admin')
+  })
+
+  test('an admin path that was kept does keep its search', () => {
+    assert.equal(
+      nextWithSearch('/admin/pricing', '/admin/pricing', '?plan=creator'),
+      '/admin/pricing?plan=creator',
+    )
+  })
+
+  test('a search that would make the whole value unsafe is dropped', () => {
+    // Belt and braces: the path is safe and the search is validated
+    // as part of the combined value rather than assumed benign.
+    for (const evil of ['?a=\u0000', '?a=\t', '?a=\n', '?a=\r']) {
+      assert.equal(
+        nextWithSearch('/creator-studio/people', '/creator-studio/people', evil),
+        '/creator-studio/people',
+        `${JSON.stringify(evil)} must not travel`,
+      )
+    }
+  })
+
+  test('an absurdly long search is dropped rather than carried', () => {
+    assert.equal(
+      nextWithSearch('/creator-studio/people', '/creator-studio/people', '?a=' + 'x'.repeat(4000)),
+      '/creator-studio/people',
+    )
+  })
+
+  test('a leading ? is added when missing, and not doubled', () => {
+    assert.equal(nextWithSearch('/x', '/x', 'a=1'), '/x?a=1')
+    assert.equal(nextWithSearch('/x', '/x', '?a=1'), '/x?a=1')
+  })
+})
+
+
+describe('the login redirect cannot be aimed off-site', () => {
+  // ``next`` is attacker-controllable in a phishing link whether or not
+  // the proxy builds it, so the guard that follows it is what matters.
+  // These assert the guard on the value the proxy produces AND on
+  // values nobody sane would produce.
+
+  test('a crafted search cannot smuggle a host into next', () => {
+    const d = decide('/creator-studio/people', false, '?x=' + encodeURIComponent('//evil.com'))
+    // Encoded, it is inert — it is a query value, not the destination.
+    assert.equal(isSafeReturnPath(d.next), true)
+    assert.ok(d.next!.startsWith('/creator-studio/people?'))
+  })
+
+  test('the destination always starts with a single slash', () => {
+    for (const p of ['/dashboard', '/settings', '/creator-studio/people', '/admin/pricing']) {
+      const d = decide(p, false, '?a=1')
+      assert.match(d.next!, /^\/(?!\/|\\)/)
+    }
+  })
+
+  test('the guard refuses every off-site shape', () => {
+    for (const bad of [
+      '//evil.com', '/\\evil.com', 'https://evil.com', 'evil.com',
+      '/\t/evil.com', '/\n/evil.com', '/\r/evil.com', '', null, undefined,
+    ]) {
+      assert.equal(isSafeReturnPath(bad as string), false, `${JSON.stringify(bad)} must be refused`)
+    }
+  })
+
+  test('the guard accepts the destinations this feature needs', () => {
+    for (const ok of [
+      '/creator-studio/people?collective=embody',
+      '/creator-studio/people?collective=still-water',
+      '/dashboard',
+      '/settings/stay-connected?tab=email',
+    ]) {
+      assert.equal(isSafeReturnPath(ok), true, `${ok} must be allowed`)
+    }
   })
 })

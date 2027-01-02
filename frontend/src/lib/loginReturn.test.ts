@@ -242,3 +242,67 @@ describe('the recurring-schedule announcement link (FC-209)', () => {
     assert.match(src, /if \(!user\)/)
   })
 })
+
+
+describe('isSafeReturnPath — the control-character bypass', () => {
+  // Browsers strip TAB, CR and LF out of a URL *before* parsing it.
+  // So ``/<TAB>/evil.com`` passes a naive leading-slash check, and the
+  // address bar then resolves ``//evil.com`` — another origin, with
+  // whatever the session hands it.
+  //
+  // The guard used to be ``/^\/(?!\/|\\)/`` alone, in four places.
+  // These are the values that got through it.
+  it('a stripped control character cannot become a host', () => {
+    for (const bad of [
+      '/\t/evil.com',
+      '/\r/evil.com',
+      '/\n/evil.com',
+      '/\t\\evil.com',
+      '/\r\n/evil.com',
+    ]) {
+      assert.equal(
+        isSafeReturnPath(bad),
+        false,
+        `${JSON.stringify(bad)} becomes ${JSON.stringify(bad.replace(/[\t\r\n]/g, ''))} in a browser`,
+      )
+    }
+  })
+
+  it('control characters are refused wherever they appear', () => {
+    // Not only at the front: the value is also used server-side in a
+    // ``Location`` header, where a newline is a header-injection
+    // primitive rather than merely a parsing quirk.
+    for (const bad of ['/dashboard\n', '/dash\rboard', '/dash\u0000board']) {
+      assert.equal(isSafeReturnPath(bad), false, JSON.stringify(bad))
+    }
+  })
+
+  it('the classic shapes are still refused', () => {
+    for (const bad of ['//evil.com', '/\\evil.com', 'https://evil.com', '//', '/\\']) {
+      assert.equal(isSafeReturnPath(bad), false, JSON.stringify(bad))
+    }
+  })
+
+  it('an over-long value is refused rather than carried', () => {
+    assert.equal(isSafeReturnPath('/' + 'a'.repeat(2048)), false)
+    assert.equal(isSafeReturnPath('/' + 'a'.repeat(100)), true)
+  })
+
+  it('query strings are allowed — the feature depends on it', () => {
+    // Creator Studio pages have no [slug] segment and name their
+    // Collective with ?collective=. Losing it across a login
+    // round-trip is what this guard has to survive, not prevent.
+    for (const ok of [
+      '/creator-studio/people?collective=embody',
+      '/settings/stay-connected?tab=email',
+      '/x?a=1&b=2',
+      '/x?next=%2F%2Fevil.com',
+    ]) {
+      assert.equal(isSafeReturnPath(ok), true, ok)
+    }
+  })
+
+  it('a fragment is allowed and is never followed as a URL', () => {
+    assert.equal(isSafeReturnPath('/pathways/x#step-3'), true)
+  })
+})

@@ -107,7 +107,20 @@ describe('nothing about signing up changed', () => {
   test('the signup page still resolves its checkout context', () => {
     const page = codeOnly(readFileSync('src/app/signup/page.tsx', 'utf8'))
     assert.ok(page.includes('getCheckoutContext(next)'))
-    assert.ok(page.includes("redirect(next && next.startsWith('/') ? next : '/dashboard')"))
+    // An already-signed-in visitor is still forwarded to their
+    // destination, and the destination is still validated first.
+    //
+    // This used to pin the literal line
+    // ``redirect(next && next.startsWith('/') ? next : '/dashboard')``,
+    // which read as a requirement and would have blocked its own fix:
+    // that check accepts ``//evil.com``. What matters is the forward
+    // and the validation, not which expression performs them, so the
+    // shared guard is named instead of a snippet.
+    assert.ok(page.includes('redirect('), 'the signed-in forward is gone')
+    assert.ok(
+      page.includes('isSafeReturnPath(next)'),
+      'the destination is forwarded to without being validated',
+    )
   })
 
   test('the navigation still offers signup', () => {

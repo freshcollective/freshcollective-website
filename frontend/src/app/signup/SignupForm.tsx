@@ -8,6 +8,7 @@ import { PasswordInput } from '@/components/ui/PasswordInput'
 import { apiUrl, extractErrorMessage } from '@/lib/api'
 import { WG_DOC, wgHref } from '@/lib/worldGuide'
 import { FreshCollectiveLogo } from '@/components/brand/FreshCollectiveBrand'
+import { DEFAULT_RETURN_PATH, isSafeReturnPath } from '@/lib/loginReturn'
 
 function getSafeRedirect(next?: string): string {
   // Default post-signup destination is Your World. The Fresh Collective
@@ -15,9 +16,10 @@ function getSafeRedirect(next?: string): string {
   // longer expected to funnel every new account through the tour.
   // Contextual entry points (join a Collective, buy a Pathway, book a
   // Gathering) pass their own `next` param and remain honored.
-  if (!next) return '/dashboard'
-  if (/^\/(?!\/|\\)/.test(next)) return next
-  return '/dashboard'
+  //
+  // Validation delegates to the canonical guard in
+  // ``lib/loginReturn`` rather than keeping a local regex.
+  return isSafeReturnPath(next) ? next! : DEFAULT_RETURN_PATH
 }
 
 type CheckoutContext =

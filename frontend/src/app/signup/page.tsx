@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation'
+import { DEFAULT_RETURN_PATH, isSafeReturnPath } from '@/lib/loginReturn'
 
 import AuthPageShell, { AuthTitleAccent } from '@/components/layout/AuthPageShell'
 import SignupForm from './SignupForm'
@@ -108,7 +109,9 @@ export default async function SignUpPage({ searchParams }: Props) {
   // cannot safely do this without producing a redirect loop for stale
   // sessions, so the auth pages own the check via ``getMe()``.
   const me = await getMe().catch(() => null)
-  if (me) redirect(next && next.startsWith('/') ? next : '/dashboard')
+  // Shared guard — see the identical line in ``login/page.tsx``. A
+  // bare ``startsWith('/')`` lets ``//evil.com`` through.
+  if (me) redirect(isSafeReturnPath(next) ? next! : DEFAULT_RETURN_PATH)
 
   const checkoutContext = await getCheckoutContext(next)
 

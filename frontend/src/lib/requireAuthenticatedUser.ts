@@ -21,6 +21,7 @@
 import { cookies, headers } from 'next/headers'
 import { redirect } from 'next/navigation'
 
+import { appendSearch } from './loginReturn'
 import { resolveAuthAction } from './resolveAuthAction'
 import { getMe } from './serverApi'
 import { SESSION_COOKIE } from './session'
@@ -43,7 +44,13 @@ interface RequireAuthOptions {
 
 async function _currentPathname(fallback: string): Promise<string> {
   const h = await headers()
-  return h.get('x-pathname') ?? fallback
+  const pathname = h.get('x-pathname')
+  if (!pathname) return fallback
+  // Plus the query string, validated as a whole — see
+  // ``appendSearch``. A Creator Studio page identifies its Collective
+  // with ``?collective=<slug>``, so dropping it here sends somebody
+  // whose session expired to the right page for the wrong Collective.
+  return appendSearch(pathname, h.get('x-search'))
 }
 
 async function _loadUser(): Promise<UserProfile | null> {

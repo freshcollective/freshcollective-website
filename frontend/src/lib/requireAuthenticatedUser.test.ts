@@ -17,6 +17,9 @@ import { describe, test } from 'node:test'
 // @ts-expect-error - Node-native import path
 import { resolveAuthAction } from './resolveAuthAction.ts'
 // @ts-expect-error - Node-native import path
+import { appendSearch } from './loginReturn.ts'
+import { readFileSync } from 'node:fs'
+// @ts-expect-error - Node-native import path
 import type { UserProfile } from '../types/platform.ts'
 
 const FAKE_USER: UserProfile = {
@@ -155,4 +158,94 @@ describe('resolveAuthAction — happy path returns the user for every role', () 
       assert.deepEqual(out, { action: 'render', user })
     })
   }
+})
+
+
+describe('the stale-session door keeps the Collective too', () => {
+  // Two guards lead to the same login page and they fail differently.
+  //
+  // No session cookie at all → the proxy redirects, and ``decide``
+  // carries the search.
+  //
+  // A cookie that is *present but stale* → the proxy's presence-only
+  // check waves it through, the page renders, the backend rejects it
+  // and ``requireAuthenticatedUser`` redirects. That path builds its
+  // ``next`` from the ``x-pathname`` header, which is a bare path.
+  //
+  // So an expired session lost the Collective while a signed-out one
+  // kept it. The proxy now also forwards ``x-search`` and the guard
+  // combines them through ``appendSearch``.
+
+  test('the proxy forwards the search for the guard to read', () => {
+    const source = readFileSync('src/proxy.ts', 'utf8')
+    assert.ok(
+      /forwardHeaders\.set\('x-search', request\.nextUrl\.search\)/.test(source),
+      'x-search is no longer forwarded — an expired session would lose '
+        + 'the Collective while a signed-out one keeps it',
+    )
+  })
+
+  test('the guard combines the two headers', () => {
+    const source = readFileSync('src/lib/requireAuthenticatedUser.ts', 'utf8')
+    assert.ok(source.includes("h.get('x-search')"), 'x-search is not read')
+    assert.ok(source.includes('appendSearch('), 'the search is not validated')
+  })
+
+  test('x-pathname stays a bare path', () => {
+    // Two layouts compare it to an exact route; folding the search
+    // into it would break those comparisons, which is why the search
+    // travels in a header of its own.
+    const source = readFileSync('src/proxy.ts', 'utf8')
+    assert.ok(/forwardHeaders\.set\('x-pathname', pathname\)/.test(source))
+  })
+
+  test('the combined destination is what resolveAuthAction redirects to', () => {
+    const next = appendSearch('/creator-studio/people', '?collective=embody')
+    const d = resolveAuthAction({
+      hasToken: true, user: null, pathname: next, loginPath: '/login',
+    })
+    assert.equal(d.action, 'redirect')
+    assert.equal(
+      d.to,
+      '/login?next=' + encodeURIComponent('/creator-studio/people?collective=embody'),
+    )
+  })
+})
+
+
+describe('appendSearch — one definition, used by both guards', () => {
+  test('the ordinary case', () => {
+    assert.equal(
+      appendSearch('/creator-studio/people', '?collective=embody'),
+      '/creator-studio/people?collective=embody',
+    )
+  })
+
+  test('nothing to append', () => {
+    assert.equal(appendSearch('/x', ''), '/x')
+    assert.equal(appendSearch('/x', '?'), '/x')
+    assert.equal(appendSearch('/x', null), '/x')
+    assert.equal(appendSearch('/x', undefined), '/x')
+  })
+
+  test('a leading ? is added when missing and never doubled', () => {
+    assert.equal(appendSearch('/x', 'a=1'), '/x?a=1')
+    assert.equal(appendSearch('/x', '?a=1'), '/x?a=1')
+  })
+
+  test('a search that makes the whole value unsafe is dropped', () => {
+    for (const evil of ['?a=\t', '?a=\n', '?a=\r', '?a=\u0000']) {
+      assert.equal(appendSearch('/x', evil), '/x', JSON.stringify(evil))
+    }
+  })
+
+  test('an absurd length is dropped rather than carried', () => {
+    assert.equal(appendSearch('/x', '?a=' + 'y'.repeat(4000)), '/x')
+  })
+
+  test('the path is returned unchanged when it is itself unsafe', () => {
+    // Defence in depth: the callers only pass proxy-generated paths,
+    // but a bad path must not be made worse by appending to it.
+    assert.equal(appendSearch('//evil.com', '?a=1'), '//evil.com')
+  })
 })
