@@ -222,6 +222,24 @@ interface BlockedDetail {
   /** The instalment plan, when this transaction is one, so an admin
    *  can act on it instead of only seeing the problem. */
   planId: string | null
+  /**
+   * The plan's **locally recorded** status. Deliberately named for
+   * what it is: we know what Fresh Collective wrote, not what Stripe
+   * currently believes. A cancellation that failed leaves this in a
+   * live status precisely so the row does not claim otherwise, but
+   * the reverse is also true — ``cancelled`` here means we recorded a
+   * cancellation Stripe accepted at the time, not that we have just
+   * re-confirmed it. The copy below says "recorded" for that reason.
+   */
+  planStatus: string | null
+  /**
+   * Whether more money may still be taken for this purchase. The
+   * question an operator is actually asking, and the one that
+   * separates the two blocked outcomes that otherwise look identical.
+   * ``null`` when the transaction has no plan — different from
+   * "nothing more will be collected".
+   */
+  stillCollecting: boolean | null
 }
 
 type BlockedRefs = Record<string, BlockedDetail>
@@ -326,6 +344,8 @@ export default function TransactionsPage() {
               provider_checkout_session_id: string | null
               fulfilment_blocked_reason: string | null
               purchase_plan_id: string | null
+              purchase_plan_status: string | null
+              further_collection_possible: boolean | null
             }[]>
           : []),
     ])
@@ -340,6 +360,8 @@ export default function TransactionsPage() {
             ref: b.provider_payment_intent_id ?? b.provider_checkout_session_id,
             reason: b.fulfilment_blocked_reason,
             planId: b.purchase_plan_id,
+            planStatus: b.purchase_plan_status,
+            stillCollecting: b.further_collection_possible,
           }
         }
         setBlockedRefs(refs)
@@ -770,12 +792,72 @@ function FulfilmentCell({ row, blockedRefs }: {
         </span>
       )}
       {blocked && detail?.planId && (
+        <>
+          {/*
+            The line that decides what an operator does next, so it
+            comes before the plan id rather than after it.
+
+            Two blocked rows look identical on every other column. One
+            had its schedule cancelled and only the money already taken
+            is outstanding; the other is still being charged every
+            week. Before this, telling them apart meant reading a log.
+
+            Worded as "recorded"/"not recorded", never "Stripe
+            confirms". What is known here is what Fresh Collective
+            wrote down — a cancellation we recorded was accepted at the
+            time, not one we have just re-verified.
+          */}
+          {detail.stillCollecting === true && (
+            <span
+              className="text-[10.5px] font-medium leading-snug"
+              style={{ color: WM_HUE.coral.text }}
+              title={
+                'No cancellation is recorded for this plan, so Stripe ' +
+                'may still be collecting. Cancel the plan before the ' +
+                'next instalment, then resolve the money already taken.'
+              }
+            >
+              Still collecting — cancellation outstanding
+            </span>
+          )}
+          {detail.stillCollecting === false && (
+            <span
+              className="text-[10.5px] leading-snug"
+              style={{ color: INK_MUTED }}
+              title={
+                'A cancellation was recorded for this plan, so no ' +
+                'further instalments are expected. What remains is the ' +
+                'money already collected.'
+              }
+            >
+              Cancellation recorded
+              {detail.planStatus && detail.planStatus !== 'cancelled'
+                ? ` (plan ${prettify(detail.planStatus)})`
+                : ''}
+            </span>
+          )}
+          <span
+            className="whitespace-nowrap font-mono text-[10.5px]"
+            style={{ color: INK_MUTED }}
+            title="Instalment plan — cancellable by an administrator or the Collective's owner"
+          >
+            plan {detail.planId}
+          </span>
+        </>
+      )}
+      {/*
+        The fourth state: resolved by refund rather than by delivery.
+        Shown on the fulfilment cell because "blocked" alone would
+        otherwise keep reading as outstanding after the money has in
+        fact gone back.
+      */}
+      {blocked && row.refunded_amount_cents > 0 && (
         <span
-          className="whitespace-nowrap font-mono text-[10.5px]"
+          className="text-[10.5px] leading-snug"
           style={{ color: INK_MUTED }}
-          title="Instalment plan — cancellable by an administrator or the Collective's owner"
+          title="Money has been returned against this transaction."
         >
-          plan {detail.planId}
+          Refunded {fmtMoney(row.refunded_amount_cents, row.currency)}
         </span>
       )}
       {blocked && detail?.ref && (

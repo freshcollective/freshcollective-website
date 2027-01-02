@@ -343,6 +343,7 @@ def emit_collected_not_delivered(
     amount_cents: int | None,
     currency: str | None,
     further_payments_stopped: bool,
+    invoice_id: str | None = None,
 ) -> "CommunicationEvent | None":
     """F2 — the money was taken and the purchase delivered nothing.
 
@@ -357,12 +358,22 @@ def emit_collected_not_delivered(
     failure the schedule really is still live and a promise that it
     is not would be discovered to be false at the next instalment.
 
-    Dedupe is keyed on the plan, like ``first_payment_failed`` and for
-    a stronger reason here: a first invoice can be delivered more than
-    once, and if the schedule cancellation failed the plan stays live,
-    so a redelivery reaches this branch again. One plan that could not
-    be delivered is one message, however many times Stripe tells us
-    about it.
+    Dedupe has two shapes, and the difference is the difference
+    between a replay and a second payment.
+
+    *By plan* (``invoice_id`` omitted) for the first blocked invoice.
+    A first invoice can be delivered more than once, and if the
+    schedule cancellation failed the plan stays live, so a redelivery
+    re-enters that branch. One plan that could not be delivered is one
+    message, however many times Stripe tells us about it.
+
+    *By invoice* (``invoice_id`` given) for a late instalment
+    collected after the plan was already cancelled. Keying that on the
+    plan would be wrong in the expensive direction: the member would
+    be told about the first charge and then silently charged again.
+    Each distinct invoice is a distinct sum of money and earns its own
+    message, while a replay of the same invoice — which is exactly the
+    situation that produces late deliveries — does not.
 
     Carries no reason code. Why the member became ineligible is a
     creator's moderation decision and is not a member's billing
@@ -386,7 +397,11 @@ def emit_collected_not_delivered(
         subject_id=plan.id,
         context={"plan_id": plan.id},
         payload=payload,
-        dedupe_key=f"collected_not_delivered:{plan.id}",
+        dedupe_key=(
+            f"collected_not_delivered:invoice:{invoice_id}"
+            if invoice_id else
+            f"collected_not_delivered:{plan.id}"
+        ),
     )
 
 

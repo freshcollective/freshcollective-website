@@ -248,3 +248,62 @@ describe('the blocked reason distinguishes temporary from permanent', () => {
     assert.ok(!/onClick/.test(cell))
   })
 })
+
+/**
+ * F1/F2 — the four states an administrator has to tell apart.
+ *
+ * A blocked transaction on its own says "we took money and delivered
+ * nothing". It does not say whether the bleeding has stopped. Two rows
+ * reading `Payment: Successful / Fulfilment: Blocked` can mean very
+ * different things:
+ *
+ *   * a cancellation was recorded — only the money already taken is
+ *     outstanding, and it can wait for a person;
+ *   * no cancellation was recorded — Stripe is probably charging the
+ *     member again next week, and this cannot wait.
+ *
+ * Source-level assertions, like the rest of this file: the runner has
+ * no DOM, and what is being pinned is that the page asks for and
+ * renders the fields at all.
+ */
+describe('a blocked row says whether money is still being taken', () => {
+  test('the page requests the plan status and collection flag', () => {
+    assert.match(page, /purchase_plan_status/)
+    assert.match(page, /further_collection_possible/)
+  })
+
+  test('still-collecting is surfaced, and marked as needing attention', () => {
+    assert.match(page, /Still collecting — cancellation outstanding/)
+    // Coral is the palette's attention hue; a muted grey here would
+    // read as informational and this is the urgent case.
+    const idx = page.indexOf('Still collecting — cancellation outstanding')
+    assert.ok(idx > -1)
+    assert.match(page.slice(Math.max(0, idx - 400), idx), /WM_HUE\.coral\.text/)
+  })
+
+  test('the settled case is distinguishable from it', () => {
+    assert.match(page, /Cancellation recorded/)
+  })
+
+  test('a refund shows on the row, so resolved money stops reading as outstanding', () => {
+    assert.match(page, /Refunded \{fmtMoney\(row\.refunded_amount_cents/)
+  })
+})
+
+describe('local knowledge is not presented as Stripe’s state', () => {
+  test('the copy says what was recorded, never what Stripe confirms', () => {
+    // The distinction is real: a recorded cancellation was accepted by
+    // Stripe at the time, not re-verified just now. Claiming live
+    // provider knowledge would invite an operator to skip checking.
+    assert.match(page, /Cancellation recorded/)
+    assert.doesNotMatch(page, /Stripe confirms/i)
+    assert.doesNotMatch(page, /Confirmed (?:with|by) Stripe/i)
+    assert.doesNotMatch(page, /Cancelled at Stripe/i)
+  })
+
+  test('the outstanding case does not assert Stripe IS collecting', () => {
+    // "may still be collecting" is the honest claim — we know no
+    // cancellation is recorded, not that an invoice is scheduled.
+    assert.match(page, /may still be collecting/)
+  })
+})

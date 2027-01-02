@@ -295,3 +295,121 @@ class TestResolvingABlockCannotLeakMoney:
         with patch("app.services.connect_transfers.get_stripe", return_value=fake):
             ct.execute_transfer(db, payment_transaction_id=txn.id)
         assert len(fake.calls) == 1
+
+
+class TestNoOperatorCanDeclareSomethingDelivered:
+    """``applied`` is earned, not set.
+
+    The payable test above shows that marking a row ``applied`` makes
+    it payable — which is correct, and is also exactly why nothing
+    outside the fulfilment path may write it. If an administrator
+    could flip the field to clear a blocked row from their list, they
+    would be paying a creator for an undelivered purchase with two
+    clicks and no delivery.
+
+    The guarantee is structural rather than procedural: there is no
+    such endpoint. Pinned here because it is the kind of convenience
+    that gets added later to "resolve" a stuck row.
+    """
+
+    def test_applied_is_only_written_where_fulfilment_actually_ran(self):
+        """The rule is about the act, not the file.
+
+        A first draft of this banned any write of ``fulfilment_status``
+        from an admin or creator module, and caught the creator's
+        manual **Grant Access** flow — which writes ``applied`` on the
+        line after ``apply_intent`` returns, having genuinely created
+        the entitlements. That is not the hole; it is the field working
+        as intended, and a purchase really was delivered.
+
+        What must never exist is a write of ``applied`` *without* the
+        delivery: an endpoint that flips the flag to clear a blocked
+        row off a list would pay a creator for nothing. So the
+        assertion is that every such write sits in a function that
+        actually applies an intent.
+        """
+        import ast
+        import pathlib
+
+        offenders: list[str] = []
+        for root in (pathlib.Path("app/admin"), pathlib.Path("app/creator")):
+            for path in root.rglob("*.py"):
+                tree = ast.parse(path.read_text())
+                for fn in ast.walk(tree):
+                    if not isinstance(
+                        fn, (ast.FunctionDef, ast.AsyncFunctionDef),
+                    ):
+                        continue
+                    applies = any(
+                        isinstance(n, ast.Call)
+                        and getattr(n.func, "id", getattr(n.func, "attr", ""))
+                        == "apply_intent"
+                        for n in ast.walk(fn)
+                    )
+                    for node in ast.walk(fn):
+                        if not isinstance(node, ast.Assign):
+                            continue
+                        hits = [
+                            t for t in node.targets
+                            if isinstance(t, ast.Attribute)
+                            and t.attr == "fulfilment_status"
+                        ]
+                        if not hits:
+                            continue
+                        value = ast.unparse(node.value)
+                        if "applied" in value and not applies:
+                            offenders.append(
+                                f"{path}:{node.lineno} in {fn.name}()"
+                            )
+        assert offenders == [], (
+            "something declares a purchase delivered without "
+            f"delivering it: {offenders}"
+        )
+
+    def test_the_admin_payload_is_read_only_about_fulfilment(self):
+        """The schema carries the field outward; nothing carries it
+        back. A request model accepting it would be the same hole by
+        another route."""
+        import inspect
+
+        from app.admin import schemas as admin_schemas
+
+        src = inspect.getsource(admin_schemas)
+        for line in src.splitlines():
+            if "fulfilment_status" in line and "Request" in line:
+                raise AssertionError(f"request model accepts it: {line}")
+
+
+class TestNothingUnresolvedDisappears:
+    def test_a_late_invoice_row_is_discoverable_by_the_blocked_filter(
+        self, db, space, admin, make_user,
+    ):
+        """The late-instalment row uses its own reason code, so this
+        checks it lands in the same place an operator is already
+        looking rather than in a category of its own."""
+        member = make_user()
+        plan = _plan(db, space, member, "cancelled")
+        txn = _txn(
+            db, plan=plan, member=member, space=space,
+            fulfilment_blocked_reason="plan_cancelled_late_invoice",
+        )
+        rows = _blocked_rows(db, admin)
+        assert any(r.id == txn.id for r in rows)
+        row = next(r for r in rows if r.id == txn.id)
+        assert row.fulfilment_blocked_reason == "plan_cancelled_late_invoice"
+        assert row.further_collection_possible is False
+
+    def test_it_stays_listed_until_it_is_resolved(
+        self, db, space, admin, make_user,
+    ):
+        """No ageing-out, no acknowledgement that hides it. The filter
+        is a live query over current state, so the only way off the
+        list is to resolve the thing."""
+        member = make_user()
+        txn = _txn(db, member=member, space=space)
+        for _ in range(3):
+            assert any(r.id == txn.id for r in _blocked_rows(db, admin))
+
+        txn.fulfilment_status = PaymentFulfilmentStatus.applied
+        db.commit()
+        assert not any(r.id == txn.id for r in _blocked_rows(db, admin))

@@ -1054,7 +1054,54 @@ def _record_late_invoice_on_terminal_plan(
         updated_at=now,
     )
     db.add(txn)
+
+    # The member is told about this money too — and keyed on the
+    # invoice, not the plan.
+    #
+    # They have already had the message about the first blocked
+    # payment. Reusing that dedupe key would mean a second, third and
+    # fourth instalment could be collected after their plan ended and
+    # they would hear nothing, which is the failure mode worth
+    # spending an extra email on. A replay of the *same* invoice is
+    # still silent, and that is the common case here.
+    #
+    # ``further_payments_stopped=True``: reaching this branch means
+    # the plan is already cancelled locally, so no further instalments
+    # are expected — which is precisely why this one is a surprise.
+    _ev = None
+    try:
+        from app.models.user import User as _User
+        from app.models.payment_option import PaymentOption as _PO
+        from app.services import purchase_lifecycle_emit as _ple
+
+        _member = (
+            db.query(_User).filter(_User.id == plan.member_user_id).first()
+        )
+        if _member is not None:
+            _ev = _ple.emit_collected_not_delivered(
+                db, user=_member, plan=plan,
+                payment_option=(
+                    db.query(_PO)
+                    .filter(_PO.id == plan.payment_option_id)
+                    .first()
+                ),
+                amount_cents=gross, currency=plan.currency,
+                further_payments_stopped=True,
+                invoice_id=invoice_id,
+            )
+    except Exception:
+        logger.exception(
+            "FIP2 invoice: recorded late invoice=%s on plan=%s but could "
+            "not build the member notification. The transaction stands.",
+            invoice_id, plan.id,
+        )
+
     db.commit()
+    if _ev is not None:
+        from app.comms.rollout import schedule_routing_if_needed
+        schedule_routing_if_needed(
+            None, _ev, "purchase.collected_not_delivered",
+        )
     logger.error(
         "FIP2 invoice: plan=%s is CANCELLED but Stripe reports invoice=%s "
         "paid. Granted nothing and left the plan terminal. Recorded as "
