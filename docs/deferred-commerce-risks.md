@@ -748,9 +748,115 @@ fixed, so the auto-reopen condition above is moot.
   - `test_checkout_unified.py`'s end-to-end test updated to include
     `amount_total` and to assert a mismatch is refused.
   - Forms part of the Phase 4 end-to-end chain test design.
-- **Status.** `reachable`.
+
+### Remediation, Phase 2 — 2 Jan 2027 · `2883cc6`, corrected `676b834`
+
+**Closed.** Both checkout paths verify what Stripe actually collected,
+from one shared function, and the row reports the money received.
+
+| Closure evidence required | State |
+|---|---|
+| Payment Option path applies the same guard as the ticket path | **Done** |
+| `test_checkout_unified.py` sends `amount_total` and a mismatch is refused | **Done** |
+| Feeds the Phase 4 end-to-end chain design | Carried forward |
+
+- **The comparison is shared, not copied.** Both paths call
+  `payment_amount_verification.verify_collected_amount`; the ticket
+  path's behaviour is unchanged and only its arithmetic moved.
+- **Compared against the purchase snapshot**, already net of discount,
+  never the creator's current catalogue price — re-deriving the
+  expected figure would turn a creator's mid-checkout edit into a
+  mismatch. Pinned by test.
+- **Three outcomes, not two.** Match fulfils. A **missing** amount is
+  not a mismatch: the record commits and the handler then raises, so
+  the evidence survives and Stripe redelivers. Zero is a figure, not a
+  missing value — conflating them is how a malformed payload comes to
+  look like a free purchase.
+- **Eleven test files were delivering webhook payloads with no
+  `amount_total` at all**, including the end-to-end test this entry
+  named. That is exactly why it "could not distinguish verified from
+  never looked": the handler did not read the field and the tests did
+  not send it.
+
+#### Correction — 2 Jan 2027 · `676b834`
+
+The first implementation kept `gross_amount_cents` as the **agreed**
+figure and put the collected one in `notes`. That was wrong, in the
+half that matters.
+
+Every surface reading that column reports *money received*: admin
+revenue totals (five `sum()` queries filtering on `status ==
+succeeded` and nothing else, so a blocked row is counted), Creator
+Studio "Payments received", gross transaction volume, the member's own
+notification — and the refundable ceiling in `refund_routes`, which is
+`gross_amount_cents - refunded_amount_cents`. On an expected A$100
+against a collected A$90 that ceiling permitted refunding ten dollars
+Fresh Collective never received.
+
+| Question | Amount used |
+|---|---|
+| World Management → Transactions | **collected** |
+| Creator Studio → Payments received | **collected** |
+| Gross transaction volume | **collected** |
+| Financial reconciliation (check 1) | **collected** |
+| Refund amounts and limits | **collected** |
+| Member transactional communications | **collected** |
+| Administrator resolution | **both** — collected on the row, agreed in the reason and in notes |
+
+- **A confirmed mismatch writes the collected amount**, with the
+  currency following it (a row must not state an amount in a currency
+  it does not name) and the fee and creator earnings recomputed from
+  it through F4's canonical function — left alone they would describe
+  a payment that did not happen, and they are the figures that would
+  be used if the purchase were later delivered.
+- **The agreement is preserved as data**:
+  `amount_mismatch:expected=1999AUD`, with a parser beside the
+  builder, matching the existing `membership_ineligible:<detail>`
+  pattern. `notes` carries the full sentence. History — never the
+  amount of a payment.
+- **Resolution is no longer "correct the snapshot and replay".** That
+  description was in the Phase 2 report and a test asserted it; it
+  silently overwrites historical evidence to make a mismatched payment
+  look correct. The correction above also makes it *automatic* — with
+  the collected figure on the row, the next delivery compares that
+  amount against itself and fulfils, completing a purchase at a price
+  nobody agreed to. So a confirmed mismatch is now **refused outright
+  by the webhook**, however many redeliveries arrive. Resolution is
+  deliberately outside it: refund in Stripe, or deliver through the
+  existing Grant Access flow, which writes `applied` only after really
+  creating the entitlements.
+- **The two states stay distinct.** `amount_unverifiable` is not
+  caught by that guard — a redelivery is exactly what resolves it —
+  and leaves the amounts untouched, because inventing a figure is
+  worse than carrying the agreed one through a retry.
+- **Currency mismatch and reporting.** The row records the currency
+  received, so it is accurate and falls outside AUD payout queries by
+  construction; it is blocked besides. **Known limitation,
+  pre-existing and not introduced here:** the admin revenue sums do
+  not group by currency, so a non-AUD row would be added into an AUD
+  total. Near-unreachable — a Checkout Session's currency is fixed at
+  creation — and fixing multi-currency aggregation is outside this
+  phase.
+- **Payout protection**, confirmed by test for *both* states:
+  ineligible for entitlement fulfilment, manual payout batches,
+  Connect transfers, and the transfer sweeper's own claim query.
+- **Retries** create no duplicate transaction — the handler looks its
+  row up and never creates one — and verification is asserted to run
+  *before* `apply_intent`, since a check afterwards verifies the price
+  of something already delivered.
+- **Administrator visibility**, in the existing Transactions interface
+  and with no separate system: a mismatch reads *"Collected amount
+  differs from the agreed AUD 19.99"* in the attention hue, with a
+  tooltip stating a redelivery will not fix it; an unverifiable amount
+  reads *"Amount not yet verified — awaiting a complete Stripe
+  delivery"* and is explicitly not a decision. Both reachable through
+  the existing Blocked filter.
+- **Not done, and a migration:** a dedicated column for the agreed
+  amount would be a cleaner long-term home than a reason suffix.
+  Reported rather than built.
+- **Status.** `closed`.
 - **Commit references.** Identified in the Commerce Integrity Review,
-  2 Jan 2027.
+  2 Jan 2027. Remediated `2883cc6`, corrected `676b834` (2 Jan 2027).
 
 ---
 
