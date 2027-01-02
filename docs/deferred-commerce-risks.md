@@ -1107,9 +1107,9 @@ closing one and would otherwise be forgotten.
 
 ---
 
-## P4-1 — One-time membership substitutes the agreed amount when Stripe reports none
+## P4-1 — One-time membership substituted the agreed amount when Stripe reported none
 
-**Material. Found in Phase 4. Reported, not remediated.**
+**Material. Found in Phase 4. Remediated in Phase 4 — see below.**
 
 - **Description.** `webhooks/collective_membership_handlers.py:348-349`
   builds the activation call as
@@ -1159,9 +1159,53 @@ closing one and would otherwise be forgotten.
   `TestP4_1_OneTimeMembershipSubstitutesTheExpectedAmount`, whose
   three tests are named `..._see_P4_1` precisely so they are not read
   as requirements.
-- **Status.** `reachable — reported, awaiting a remediation decision`.
+
+### Remediation — 2 Jan 2027 · `04bf537`
+
+**Closed.** The substitution is removed; the provider's own figures are
+passed through and classified by F8's shared
+`verify_collected_amount`, so "zero is a figure, missing is not" is
+decided once for all three payment surfaces.
+
+| Approved outcome | State |
+|---|---|
+| A matching amount proceeds normally | **Done** |
+| A mismatched amount continues to be refused | **Done** — `AmountMismatch`, unchanged |
+| A missing amount remains unverified | **Done** — `UnverifiedPaymentAmount` |
+| Explicit zero distinguished from missing | **Done** — zero is a mismatch, not unverified |
+| No membership, entitlement, record or payout on an unverified payment | **Done** |
+| A subsequent valid delivery recovers | **Done** |
+| Duplicate deliveries idempotent | **Done** — unchanged, keyed on Session id |
+| No automatic refund or further charge | **Done** |
+
+- **The guard was never weak**, which is why the fix is two
+  expressions. A genuinely different figure always raised; the
+  substitution meant the guard was never shown a different figure.
+- **`UnverifiedPaymentAmount` is deliberately not an
+  `AmountMismatch`.** A mismatch says two known figures disagree and
+  needs a person; this is the absence of one of them and needs a
+  redelivery. It is a named exception, not an accidental `int(None)`
+  TypeError, and recovery is the existing `_commits` rollback-and-
+  re-raise rather than anything new.
+- **A missing currency beside a real amount stays a mismatch.** Money
+  demonstrably arrived and we cannot confirm which money, so the blank
+  must not be filled in from the agreement — precisely what the old
+  fallback did.
+- **Recurring route untouched**, and confirmed so rather than assumed:
+  its `or 0` fallback never substituted the agreement, so it never had
+  this defect. No direct dependency required expanding the change.
+- **Defence in depth:** `record_membership_payment` also refuses a
+  `None` amount with the same named error, so a future caller cannot
+  reintroduce the substitution by relying on a default.
+- **26 behavioural tests** against really-committed rows — required,
+  not preferred: the safeguard under test *is* a rollback, which the
+  savepoint fixture cannot observe honestly. **Mutation-verified**:
+  restoring the substitution breaks six of them.
+- **Defect-documenting tests replaced** in the same commit, per the
+  checklist rule.
+- **Status.** `closed`.
 - **Commit references.** Identified in Phase 4, 2 Jan 2027
-  (`d5ee5b0`). No fix commit.
+  (`d5ee5b0`); remediated `04bf537` (2 Jan 2027).
 
 ---
 
@@ -1205,6 +1249,141 @@ All four closed by execution rather than inspection; see
   otherwise un-blocking it), does it re-enter an AUD-only aggregate
   correctly, or does resolution itself need a currency check the
   exclusion never required.
+
+---
+
+## Operational reconciliation checklist
+
+For whoever holds production database access. Every query in
+§Reconciliation checks below is **read-only**; none modifies a record
+and none initiates financial recovery. Run them from the Render shell
+against `fc-db`.
+
+### Run now — no further commerce activity needed
+
+| Check | What it answers | Expected | Investigate if |
+|---|---|---|---|
+| **5** — commercial eligibility | Which Collectives can take paid checkout | Every selling Collective shows `eligible` | Any actively-selling Collective shows `BLOCKED 409` or `BLOCKED 403` |
+| **2** — grant environment (F5) | Manual grants filed in the wrong mode | `post-remediation` rows are `live` on a live platform | A `post-remediation` + `test` row appears (the fix is not in effect). `historical (pre-F5)` + `test` is the known population — **do not correct it** |
+| **4** — removal/live-plan candidates (F1) | Plans still live for removed members | Zero rows | Any row — check that plan in Stripe by hand before acting |
+| **F2** — collected, never delivered | Money taken with nothing delivered | Zero rows | Any row; read `fulfilment_blocked_reason` first, the four reasons need different responses |
+
+Substitute `:f5_deployed_at` with the UTC time `93498aa` went Live —
+not the commit time.
+
+### Run after a comparison window
+
+These need post-deployment commerce activity before they mean
+anything. There is no need to manufacture transactions or wait
+indefinitely; run them when activity has naturally occurred.
+
+| Check | Timing | Expected | Investigate if |
+|---|---|---|---|
+| **1** — fee rounding (F4) | After the first paid Gathering ticket sells on a non-zero-fee plan | `disagreeing_rows = 0` for everything created after `7fd7755` deployed | Any disagreement on a post-fix row, or on a transaction type other than `gathering_ticket_purchase`. A negative `difference_cents` on **old** ticket rows is the known historical floor under-collection — **not to be recovered** |
+| **3** — refunded bundles holding a seat (F3) | After the first full refund of a bundle containing a future Gathering | Zero rows when filtered to post-`bca7f30` | Any post-remediation row |
+
+Run Check 3 both unfiltered and filtered: unfiltered establishes any
+pre-existing backlog, filtered establishes whether anything new has
+appeared. A count that mixes the two cannot tell a regression from
+history.
+
+### Suggested cadence
+
+- **Once, now** — the four immediate checks, to establish the opening
+  position.
+- **After the next commerce release** — Checks 5 and F2, which are the
+  two most sensitive to a regression.
+- **Monthly, or after any commerce feature-flag flip** — all six.
+  Gate B in the checklist already requires the relevant checks before
+  and after a flip; this is the standing version of the same habit.
+
+### Exceptions that need a person, not a retry
+
+- `fulfilment_blocked_reason = 'amount_mismatch:expected=…'` — Stripe
+  collected something other than what was agreed. A redelivery is
+  **refused by design**; resolve by refunding in Stripe or delivering
+  deliberately through Grant Access.
+- `membership_ineligible:*` — somebody must choose between readmitting
+  the buyer and cancelling their plan.
+- `plan_cancelled_late_invoice` — purely a money question; the plan
+  has ended.
+- `amount_unverifiable` — **not** one of these. It resolves itself on
+  the next complete delivery; only investigate if it persists.
+
+### Where this is maintained
+
+- **Queries and expected results** — `docs/deferred-commerce-risks.md`
+  §Reconciliation checks (this file).
+- **Release gates** — `docs/commerce-integrity-checklist.md`.
+- **Binding reference** — `CLAUDE.md`, *Safety → Payments and
+  entitlements*.
+
+---
+
+## Programme closure — Commerce Integrity remediation
+
+Closed 2 January 2027. Opened from the Commerce Integrity Review after
+enabling every commerce feature flag surfaced nine findings a green
+test suite had not caught. One further finding (P4-1) was added and
+closed during final assurance.
+
+### The four states, kept apart
+
+These are different claims and the distinction is load-bearing. A
+green suite is not a deployment; a deployment is not a production
+financial verification.
+
+| | Meaning | Status |
+|---|---|---|
+| **Implemented** | The code change exists locally | F1–F9, P4-1: complete |
+| **Behaviourally verified** | Executed tests assert the stored financial and access outcome | F1–F9, P4-1: complete |
+| **Deployed** | Running in production, confirmed in the Render Dashboard | F1–F9: deployed to `93498aa`. **P4-1: not deployed** |
+| **Production financially verified** | Reconciliation run against production data | **Outstanding for all** — see the operational checklist |
+
+### Final status
+
+| | Finding | Outcome |
+|---|---|---|
+| F1 | Creator removal did not stop a live plan | Closed — `51852bf`, policy revised `14f1043` |
+| F2 | Blocked first invoice left the schedule collecting | Closed — `715cd54`, `750f81c`, `9352a5c`, `59b78d6`, `84b3820` |
+| F3 | Refunded bundle "did not" release its seat | Closed — **finding was inaccurate**; mechanism worked since `6a62d8d` (8 Nov 2026). Coverage added `72b4d99` |
+| F4 | Platform fee floored on one path of seven | Closed — `7fd7755` |
+| F5 | Manual grants filed as test-mode regardless | Closed — `b04a4fe` |
+| F6 | Unsupported upfront payment accepted | Closed — `89948c0` |
+| F7 | Partial refunds preserve access | Closed by design — never open, deliberately unchanged |
+| F8 | Collected amount never verified on the bundle path | Closed — `2883cc6`, corrected `676b834`, safeguards `7e5ae06` |
+| F9 | Manual-grant endpoint had zero tests | Closed — `b04a4fe` |
+| P4-1 | One-time membership substituted the agreed amount | Closed — `04bf537` (**local only**) |
+
+Two of the ten were not what the review described. F3's mechanism was
+already correct and deployed; P4-1 was found only because Phase 4
+traced the paths rather than re-reading them. Both are recorded as
+what actually happened.
+
+### Accepted deferrals, retained
+
+- **T1** — `test_quiet_hours_do_not_defer_a_password_reset` is
+  clock-edge flaky (its own 00:00–23:59 window excludes one minute of
+  the day). A false red, not a missed defect. Deliberately unfixed.
+- **Multi-currency revenue aggregation** — the admin revenue sums do
+  not group by currency. Pre-existing, not introduced by this
+  programme, and protected today because the only way a non-AUD figure
+  reaches `gross_amount_cents` is F8's mismatch branch, which is always
+  `blocked` and therefore excluded from every aggregate (verified in
+  Phase 4 across all three resolution paths). Genuine grouping is a
+  reporting change outside scope.
+- **Draft Payment Option grantability** — confirmed intentional and
+  safe: authorised creators only, never purchasable by the public.
+- **A dedicated column for F8's agreed amount** — the reason-suffix
+  encoding works; a column would be cleaner. Needs a migration.
+- **Historical records** — no backfill, repricing or retrospective
+  correction anywhere in Phases 0–4, by instruction.
+
+### Ongoing responsibility
+
+Reconciliation is now **operational**, not an open development task.
+The queries and their expected results live below; the operational
+checklist names what to run and when.
 
 ---
 

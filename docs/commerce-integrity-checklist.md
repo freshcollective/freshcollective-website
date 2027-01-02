@@ -9,6 +9,13 @@
 >
 > Companion document: `docs/deferred-commerce-risks.md` — the register
 > of accepted risks this checklist exists to prevent from recurring.
+>
+> **The remediation programme closed on 2 January 2027.** F1–F9 and
+> P4-1 are all resolved; see the register's §Programme closure for
+> final outcomes and §Operational reconciliation checklist for the
+> ongoing responsibility that replaced it. This checklist is not
+> closed — it is the standing release gate, and outlives the
+> programme that produced it.
 
 ## Why this exists
 
@@ -193,6 +200,36 @@ Point new tests at these rather than inventing a new idiom:
 - The Stage 1B.2B equivalence tests — compare two implementations'
   full payloads rather than field-by-field. Exactly the shape invariant
   4 needs across the six fee implementations.
+
+## What the programme actually found
+
+Added at closure, because two of the ten findings were not what the
+review said they were, and a reader of this checklist should know that
+the review's own output needed checking too.
+
+- **F3 did not exist.** The defect described — a refunded bundle
+  leaving its seat occupied — was a misreading: the type filter cited
+  belonged to the single-ticket reconciler, while the sibling function
+  handling bundles had been wired in since 8 November 2026. The
+  *coverage* gap it also identified was real.
+- **P4-1 was found only by tracing.** The one-time membership path
+  substituted the agreed amount when Stripe reported none, so its
+  verification compared a figure against itself. Nothing in the
+  original review caught it, and no test failed. It surfaced in Phase 4
+  because the instruction was to execute the paths rather than read
+  them.
+- **Three findings were pinned by passing tests** asserting the
+  defective behaviour as a requirement. That is the failure mode Gate
+  A item 7 exists for.
+- **Two reviews of my own work were wrong in the same direction.** F8's
+  first implementation kept the agreed amount on the row — which would
+  have let a refund exceed what was collected — and F6's first
+  validation refused every unrelated edit to a legacy row. Both were
+  caught by tests written against the *approved outcome* rather than
+  against the implementation.
+
+The common thread: a plausible reading of code is not evidence about
+code. Prefer an executed path, and prefer test data that can fail.
 
 ## Where this lives
 
