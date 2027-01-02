@@ -42,6 +42,7 @@ from fastapi import HTTPException
 from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 
+from app.services import platform_fee as _platform_fee
 from app.core.config import settings
 from app.models.access_pass import AccessPass, AccessPassStatus
 from app.models.creator_billing import (
@@ -1294,7 +1295,9 @@ def _create_stripe_session_and_txn(
     # follows from it, so Fresh Collective takes its share of the money
     # that actually moved rather than of a price the member never paid.
     gross = charge_cents
-    platform_fee = round(gross * fee_context.fee_bps / 10000)
+    platform_fee = _platform_fee.platform_fee_cents(
+        gross, fee_context.fee_bps,
+    )
     net_creator = gross - platform_fee
 
     # How this purchase's creator share will reach the creator, decided

@@ -37,6 +37,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy.orm import Session
 
+from app.services import platform_fee as _platform_fee
 from app.models.collective_membership import (
     CollectiveMembership, CollectiveMembershipStatus, is_one_time,
 )
@@ -167,7 +168,9 @@ def record_membership_payment(
         _payout["payout_status"] = PayoutStatus.held
 
     gross = invoice_amount_cents
-    platform_fee = round(gross * subscription.platform_fee_basis_points / 10000)
+    platform_fee = _platform_fee.platform_fee_cents(
+        gross, subscription.platform_fee_basis_points,
+    )
     txn = PaymentTransaction(
         id=str(uuid.uuid4()),
         transaction_type=(

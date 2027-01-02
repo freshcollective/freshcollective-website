@@ -792,28 +792,71 @@ SELECT s.slug AS collective,
  ORDER BY 4, 1;
 ```
 
-### Check 1 — fee rounding, self-validating against F4
+### Check 1 — fee rounding, exact since F4
 
-Counts, rather than assumes, whether a rounding tie is even reachable
-at the rates actually in use (ties are impossible at 0/400/800 bps;
-reachable at 250/750/1000/1250 bps). `rounding_ties_present = 0`
-means the comparison below it is exact; non-zero means a new fee rate
-has been introduced that this check needs to be revisited for.
+**Read-only, and diagnostic only.** Historical under-collected
+commission is explicitly not recovered; this check exists to confirm
+the divergence stopped, not to produce a bill.
+
+Revised 2 Jan 2027. The earlier version compared against PostgreSQL's
+`round()`, which rounds **half away from zero**, while the application
+rounds **half to even** — so the two disagreed at exactly the amounts a
+rounding check is for. It compensated by counting whether a tie was
+even reachable (`rounding_ties_present = 0` meant the comparison was
+exact), which was honest but left the check unable to say anything
+precise the day a tie-prone rate was introduced.
+
+It now computes half-to-even in SQL directly, so the comparison is
+exact at every rate. The tie count is kept as a diagnostic: it says
+how much of the data the old form could have judged.
 
 ```sql
 WITH t AS (
-  SELECT gross_amount_cents g, platform_fee_basis_points b, platform_fee_cents f
+  SELECT id,
+         transaction_type,
+         gross_amount_cents        AS g,
+         platform_fee_basis_points AS b,
+         platform_fee_cents        AS f
     FROM payment_transactions
-   WHERE transaction_type = 'gathering_ticket_purchase'
-     AND status IN ('succeeded','partially_refunded')
+   WHERE status IN ('succeeded','partially_refunded')
+     AND platform_fee_basis_points IS NOT NULL
+), e AS (
+  SELECT t.*,
+         -- gross x bps / 10000, rounded half to EVEN, in integer cents.
+         -- Mirrors services/platform_fee.platform_fee_cents exactly.
+         ((g*b) / 10000)
+           + CASE
+               WHEN ((g*b) % 10000) * 2 > 10000 THEN 1
+               WHEN ((g*b) % 10000) * 2 < 10000 THEN 0
+               ELSE ((g*b) / 10000) % 2          -- 1 when odd, 0 when even
+             END AS expected_fee
+    FROM t
 )
-SELECT count(*)                                           AS txns,
-       count(*) FILTER (WHERE (g*b) % 10000 = 5000)       AS rounding_ties_present,
-       COALESCE(sum(f),0)                                 AS fee_charged,
-       COALESCE(sum(round(g*b/10000.0)),0)                AS fee_if_rounded,
-       COALESCE(sum(round(g*b/10000.0)),0) - COALESCE(sum(f),0) AS under_collected_cents
-  FROM t;
+SELECT transaction_type,
+       count(*)                                          AS txns,
+       count(*) FILTER (WHERE (g*b) % 10000 = 5000)      AS rounding_ties,
+       count(*) FILTER (WHERE f <> expected_fee)         AS disagreeing_rows,
+       COALESCE(sum(f), 0)                               AS fee_charged,
+       COALESCE(sum(expected_fee), 0)                    AS fee_expected,
+       COALESCE(sum(expected_fee), 0) - COALESCE(sum(f), 0)
+                                                         AS difference_cents
+  FROM e
+ GROUP BY transaction_type
+ ORDER BY transaction_type;
 ```
+
+**How to read it.** `disagreeing_rows` should be zero for every row
+created after F4 ships. A non-zero count against
+`gathering_ticket_purchase` with a **negative** `difference_cents` is
+the historical floor-division under-collection and is expected on old
+rows — a cent per ticket whose exact fee landed above `.5`. Any
+disagreement on a row created *after* the fix, or on any other
+transaction type, is a new defect.
+
+Now covers every member payment type rather than tickets alone. That
+was the right scope when only the ticket path was suspect; with all
+seven call sites collapsed into one function, the check's job is to
+confirm they agree.
 
 ### Check 2 — manual grants filed in the wrong mode (F5)
 

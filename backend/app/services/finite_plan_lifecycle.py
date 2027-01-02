@@ -48,6 +48,7 @@ from sqlalchemy import or_
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.services import platform_fee as _platform_fee
 from app.models.access_grant_record import AccessGrantRecord
 from app.models.access_pass import AccessPass, AccessPassStatus
 from app.models.payment import (
@@ -349,7 +350,9 @@ def record_later_successful_instalment(
 
     # Fee snapshot — reuse the plan's fee bps for every instalment.
     gross = invoice_amount_cents
-    platform_fee = round(gross * plan.platform_fee_basis_points / 10000)
+    platform_fee = _platform_fee.platform_fee_cents(
+        gross, plan.platform_fee_basis_points,
+    )
     net_creator = gross - platform_fee
 
     # Best-effort Stripe processing-fee capture — parity with pay-in-full

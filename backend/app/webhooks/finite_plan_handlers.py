@@ -44,6 +44,7 @@ import stripe
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.services import platform_fee as _platform_fee
 from app.checkout.stripe_client import invoice_subscription_id
 from app.models.payment import (
     PaymentFulfilmentStatus,
@@ -1013,7 +1014,7 @@ def _record_late_invoice_on_terminal_plan(
     now = datetime.utcnow()
     gross = _sfield(invoice, "total") or 0
     bps = plan.platform_fee_basis_points or 0
-    platform_fee = round(gross * bps / 10000)
+    platform_fee = _platform_fee.platform_fee_cents(gross, bps)
     txn = PaymentTransaction(
         id=str(uuid.uuid4()),
         transaction_type=PaymentTransactionType.member_payment_option_purchase,
@@ -1294,7 +1295,9 @@ def _do_invoice_succeeded(
     # ── Create PaymentTransaction (instalment #1) ──────────────────
     now = datetime.utcnow()
     gross = invoice_total  # contractual (FIP4A rule); NOT amount_paid
-    platform_fee = round(gross * plan.platform_fee_basis_points / 10000)
+    platform_fee = _platform_fee.platform_fee_cents(
+        gross, plan.platform_fee_basis_points,
+    )
     net_creator = gross - platform_fee
 
     # The actual per-invoice processing fee. Reporting only, whatever the

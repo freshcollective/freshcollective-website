@@ -41,6 +41,7 @@ from sqlalchemy.orm import Session
 
 from pydantic import BaseModel
 
+from app.services import platform_fee as _platform_fee
 from app.auth.dependencies import get_current_user, get_verified_current_user
 from app.checkout.schemas import (
     DiscountPreviewRequest,
@@ -1438,7 +1439,9 @@ def _legacy_pathway_price_stripe_session(
         hold.applied.amounts.final_cents if hold is not None
         else pathway.price_cents
     )
-    platform_fee = round(gross * fee_context.fee_bps / 10000)
+    platform_fee = _platform_fee.platform_fee_cents(
+        gross, fee_context.fee_bps,
+    )
     net_creator = gross - platform_fee
     # Same snapshot rule as every other purchase path: decided here, frozen
     # on the row, never re-derived from the creator's later Connect state.

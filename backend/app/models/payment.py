@@ -207,8 +207,20 @@ class PaymentTransaction(Base):
 
     Calculation rules:
       Member payments:
-        platform_fee_cents        = gross_amount_cents * platform_fee_basis_points / 10000
+        platform_fee_cents        = services.platform_fee.platform_fee_cents(
+                                        gross_amount_cents,
+                                        platform_fee_basis_points,
+                                    )
         net_creator_amount_cents  = gross_amount_cents - platform_fee_cents
+
+      Named as a function rather than spelled as a formula on purpose
+      (F4). The arithmetic and its rounding convention live in
+      ``services.platform_fee`` and are documented there. They were
+      written out seven times across the codebase, and one of those
+      copies used floor division — so a Gathering ticket charged its
+      creator a cent less than an identical purchase made any other
+      way. A docstring that repeats the arithmetic invites the eighth
+      copy, and this one did until a test pointed it out.
         net_platform_amount_cents = platform_fee_cents
         processing_fee_cents      = NULL (Stripe not connected)
 

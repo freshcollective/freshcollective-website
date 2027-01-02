@@ -69,6 +69,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.services import platform_fee as _platform_fee
 from app.core.config import settings
 from app.models.access_pass import (
     AccessPass,
@@ -556,8 +557,13 @@ def _build_pending_transaction(
         applied_discount.amounts.final_cents if applied_discount is not None
         else offer.price_cents
     )
-    platform_fee = gross * fee_bps // 10_000
-    net_creator = gross - platform_fee
+    # F4 — was ``gross * fee_bps // 10_000``. Floor was never a
+    # convention chosen for tickets, it was this rule written
+    # slightly wrong: the specification forbids floor, and every
+    # other purchase path rounded. A ticket therefore charged the
+    # creator a cent less than an identical purchase made any other
+    # way, wherever the exact fee landed above .5.
+    platform_fee, net_creator = _platform_fee.split(gross, fee_bps)
 
     # Platform-owned Collective: fee=0, payout_status=not_applicable.
     is_platform_owned = offer.space.creator_id is None
