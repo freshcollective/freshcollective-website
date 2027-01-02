@@ -472,9 +472,9 @@ The three items left open above are closed.
   - Reconciliation check 3 (refunded bundles, future events only)
     returns zero after the fix, on rows created after the fix ships.
 
-### Finding corrected, coverage added — 2 Jan 2027 · `72b4d99`
+### Mechanism already works; coverage gap closed — 2 Jan 2027 · `72b4d99`
 
-**The defect described above does not exist.** Recorded as a
+**The defect described above does not exist — the release mechanism was already in place and correct.** Recorded as a
 correction rather than quietly closed, because the register is the
 thing later work trusts.
 
@@ -516,10 +516,13 @@ through the real handler releases the seat.
   coming.
 - **F7 unchanged.** Partial refunds preserve access and seats, and
   that is asserted as a rule here rather than worked around.
-- **Status.** `closed — finding was incorrect; coverage added`.
-- **Commit references.** Mis-identified in the Commerce Integrity
-  Review, 2 Jan 2027. Corrected and covered `72b4d99` (2 Jan 2027).
-  Implementation predates both: `6a62d8d` (8 Nov 2026).
+- **Status.** `closed — existing mechanism confirmed working;
+  coverage gap closed`.
+- **Commit references.** Implementation predates both this register
+  and the Commerce Integrity Review: `6a62d8d` (8 Nov 2026). The
+  review's description of it was inaccurate; coverage for the real
+  gap it also found (the webhook path and the `purchase_plan_id`
+  anchor, both untested) added `72b4d99` (2 Jan 2027).
 
 ---
 
@@ -779,6 +782,40 @@ from one shared function, and the row reports the money received.
   not send it.
 
 #### Correction — 2 Jan 2027 · `676b834`
+
+#### Deployment safeguards — 2 Jan 2027 · `7e5ae06`
+
+Three gaps found during pre-deployment review of the correction above,
+each fixed with a one-predicate or one-field change rather than a
+redesign.
+
+- **Refund ceiling on an unverified amount.** While
+  `amount_unverifiable`, `gross_amount_cents` still holds the agreed
+  (unconfirmed) figure, and `status` is already `succeeded` — nothing
+  stopped a refund against it. Fixed in both places that decide
+  refundability, which had drifted apart: `refund_eligibility` (the
+  display flag) and `creator_refund_payment` (the endpoint's own
+  inline copy, which does the actual enforcing). A confirmed
+  `amount_mismatch` is deliberately still refundable — by then the row
+  holds the collected figure, so refunding against it is accurate.
+- **Currency distortion in platform-wide totals.** Every aggregate
+  that read a blocked row as settled money now excludes it:
+  `/payments/summary`, the platform overview, `/revenue/summary`, and
+  revenue-by-creator. Correct independent of currency — the only way a
+  confirmed non-AUD figure reaches `gross_amount_cents` is through the
+  mismatch branch, and that branch is always blocked — so no currency
+  grouping was needed. Each surface now also reports a
+  `blocked_transactions_excluded` count, mirroring the existing
+  `pending_payout` precedent which already excluded these rows.
+- **Administrator resolution**, confirmed rather than re-argued: Grant
+  Access cannot write `applied` without a genuine `apply_intent` call
+  (F2's structural guard), the collected and agreed figures are both
+  preserved, no redelivery can re-fulfil a recorded mismatch, and
+  refund/payout eligibility read the same fields a resolution would
+  change.
+- 19 new tests, including driving the real `creator_refund_payment`
+  endpoint directly rather than only its eligibility function.
+
 
 The first implementation kept `gross_amount_cents` as the **agreed**
 figure and put the collected one in `notes`. That was wrong, in the
