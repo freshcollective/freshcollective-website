@@ -1405,7 +1405,7 @@ financial verification.
 |---|---|---|
 | **Implemented** | The code change exists locally | F1–F9, P4-1: complete |
 | **Behaviourally verified** | Executed tests assert the stored financial and access outcome | F1–F9, P4-1: complete |
-| **Deployed** | Running in production, confirmed in the Render Dashboard | F1–F9: deployed to `93498aa`. **P4-1: not deployed** |
+| **Deployed** | Running in production | **All of F1–F9 and P4-1**, at `958c548` (pushed 2 Jan 2027 05:57 UTC) |
 | **Production financially verified** | Reconciliation run against production data | **Outstanding for all** — see the operational checklist |
 
 ### Final status
@@ -1421,7 +1421,7 @@ financial verification.
 | F7 | Partial refunds preserve access | Closed by design — never open, deliberately unchanged |
 | F8 | Collected amount never verified on the bundle path | Closed — `2883cc6`, corrected `676b834`, safeguards `7e5ae06` |
 | F9 | Manual-grant endpoint had zero tests | Closed — `b04a4fe` |
-| P4-1 | One-time membership substituted the agreed amount | Closed — `04bf537` (**local only**) |
+| P4-1 | One-time membership substituted the agreed amount | Closed — `04bf537`, deployed in `958c548` |
 
 Two of the ten were not what the review described. F3's mechanism was
 already correct and deployed; P4-1 was found only because Phase 4
@@ -1447,11 +1447,43 @@ what actually happened.
 - **Historical records** — no backfill, repricing or retrospective
   correction anywhere in Phases 0–4, by instruction.
 
-### Ongoing responsibility
+### Formal closure
 
-Reconciliation is now **operational**, not an open development task.
-The queries and their expected results live below; the operational
-checklist names what to run and when.
+**The Commerce Integrity remediation programme is closed as an
+engineering workstream, 2 January 2027.** Final release `958c548`, on
+`main` and `release/stage5a-a`.
+
+Nothing remains to implement. What remains is operational:
+
+- **Production financial verification has not been done for any
+  finding**, and is the one state the programme could not reach
+  itself — it needs production database access and, for two checks, a
+  window of real commerce activity. That is not a defect in the
+  remediation; it is the boundary between engineering and operations,
+  and it is stated here rather than quietly dropped.
+- **Reconciliation is now a release and monitoring responsibility**,
+  not an open development task. §Operational reconciliation checklist
+  above names what to run, when, what to expect, and which exceptions
+  need a person.
+- **`docs/commerce-integrity-checklist.md` stays open.** It is the
+  standing release gate for any change touching payments,
+  memberships, entitlements, refunds or payouts, and outlives the
+  programme that produced it.
+
+### Outstanding operational checks, with timing
+
+| Check | When | Blocking? |
+|---|---|---|
+| 5 — commercial eligibility | Now | No |
+| 2 — grant environment (F5) | Now | No |
+| 4 — removal/live-plan (F1) | Now | No |
+| F2 — collected, never delivered | Now | No |
+| 1 — fee rounding (F4) | After a ticket sells on a non-zero-fee plan | No |
+| 3 — refunded bundles (F3) | After a full bundle refund with a future Gathering | No |
+
+None is a launch blocker. The four "now" checks establish the opening
+position and are worth running once; the two windowed checks confirm
+no regression once the relevant activity has naturally occurred.
 
 ---
 
