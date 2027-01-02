@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { SESSION_COOKIE } from '@/lib/session'
 import { ACTIVE_SPACE_COOKIE } from '@/lib/activeSpaceCookie'
-import { decide, extractCreatorSpaceSlug } from '@/proxyRouting'
+import { decide, extractActiveSpaceSlug } from '@/proxyRouting'
 import { recordPageDisconnect, recordPageRequest } from '@/lib/memoryTelemetry'
 
 /**
@@ -50,14 +50,17 @@ export async function proxy(request: NextRequest) {
     const forwardHeaders = new Headers(request.headers)
     forwardHeaders.set('x-pathname', pathname)
 
-    // Active-collective sync — URL is authoritative on /creator/spaces/[slug].
-    // The sidebar identifies the active collective from the cookie, while
-    // pages under /creator/spaces/[slug] identify it from params. When they
-    // disagree, the sidebar shows a different collective from the page. We
-    // rewrite the request cookie so the layout renders THIS request with
-    // the correct slug, and set a response cookie so the browser stays in
-    // sync for every subsequent navigation.
-    const urlSlug = extractCreatorSpaceSlug(pathname)
+    // Active-collective sync — the URL is authoritative on
+    // /creator/spaces/[slug], and on /creator-studio/… via
+    // ?collective=<slug> for the pages that have no slug segment of
+    // their own. The sidebar identifies the active collective from the
+    // cookie while the page identifies it from the URL; when they
+    // disagree, the sidebar shows a different collective from the
+    // page — or, on Creator Studio, the page itself shows the wrong
+    // one. We rewrite the request cookie so the layout renders THIS
+    // request with the correct slug, and set a response cookie so the
+    // browser stays in sync for every subsequent navigation.
+    const urlSlug = extractActiveSpaceSlug(pathname, request.nextUrl.searchParams)
     const cookieSlug = request.cookies.get(ACTIVE_SPACE_COOKIE)?.value
     if (urlSlug && urlSlug !== cookieSlug) {
       request.cookies.set(ACTIVE_SPACE_COOKIE, urlSlug)

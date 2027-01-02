@@ -790,13 +790,24 @@ class TestTheRenderedEmails:
         return render(_require(key), {}, {}, email_logo_url(db))
 
     def test_the_arrival_wording(self, db):
-        subject, _html, text = self._render(db, self.KEYS[0])
-        assert subject == "Rosalind Franklin joined Still Water"
+        subject, html, text = self._render(db, self.KEYS[0])
+        assert subject == "Rosalind Franklin has joined Still Water!"
+        assert "Your Collective is growing \U0001F331" in html
         assert "Rosalind Franklin is now a member of Still Water." in text
         assert (
-            "You can see everyone who has joined, and welcome them, "
-            "from People in Creator Studio." in text
+            "Pop into your Collective to welcome your newest member."
+            in text
         )
+        assert "Meet your new member" in html
+
+    def test_the_plain_text_offers_the_same_button(self, db):
+        """The label is read from the slot in both renderings, so an
+        admin editing the button cannot leave the plain text offering
+        something the HTML no longer says."""
+        _subject, html, text = self._render(db, self.KEYS[0])
+        assert "Meet your new member" in text
+        assert "Meet your new member" in html
+        assert "See your People" not in text
 
     def test_the_request_wording(self, db):
         subject, _html, text = self._render(db, self.KEYS[1])
@@ -853,3 +864,138 @@ class TestTheRenderedEmails:
         category."""
         _subject, _html, text = self._render(db, key)
         assert "$" not in text
+
+
+class TestTheLinkNamesItsCollective:
+    """The link has to reach the People page for the Collective the
+    notification is *about*.
+
+    Creator Studio pages carry no ``[slug]`` segment — they resolve
+    their Collective from the active-collective cookie. That is right
+    when somebody navigates from the sidebar and wrong when they
+    arrive from a link: a creator who runs two Collectives with the
+    other one selected would land on the wrong People list and read it
+    as "nobody joined".
+
+    So the link carries ``?collective=<slug>`` and the proxy syncs the
+    cookie from it, exactly as it already does from a path slug. These
+    tests pin the backend half; ``proxyRouting.test.ts`` pins the
+    proxy half.
+    """
+
+    def test_the_arrival_link_names_the_collective(
+        self, db, make_space, make_user,
+    ):
+        owner = make_user(role="creator")
+        space = make_space(creator=owner, slug="embody")
+        db.add(SpaceMembership(
+            id=_uid("sm"), user_id=owner.id, space_id=space.id,
+            role=SpaceRole.creator, status=SpaceMembershipStatus.active,
+        ))
+        db.flush()
+
+        event = emit_member_joined(
+            db, space=space, member=make_user(), join_source="joined",
+        )
+        assert "/creator-studio/people?collective=embody" in (
+            event.payload["people_url"]
+        )
+
+    def test_the_request_link_names_the_collective(
+        self, db, make_space, make_user,
+    ):
+        from app.services.collective_access_request_emit import (
+            emit_access_request_received,
+        )
+
+        owner = make_user(role="creator")
+        space = make_space(creator=owner, slug="still-water", is_public=False)
+        db.add(SpaceMembership(
+            id=_uid("sm"), user_id=owner.id, space_id=space.id,
+            role=SpaceRole.creator, status=SpaceMembershipStatus.active,
+        ))
+        db.flush()
+
+        event = emit_access_request_received(
+            db, space=space, requester=make_user(),
+            requested_at=datetime.utcnow(),
+        )
+        assert "/creator-studio/people?collective=still-water" in (
+            event.payload["people_url"]
+        )
+
+    def test_two_collectives_produce_two_different_links(
+        self, db, make_space, make_user,
+    ):
+        """The case the review named: one creator, two Collectives.
+        Each notification must point at its own, whichever happens to
+        be selected in the browser."""
+        owner = make_user(role="creator")
+        a = make_space(creator=owner, slug="collective-a", name="A")
+        b = make_space(creator=owner, slug="collective-b", name="B")
+        for space in (a, b):
+            db.add(SpaceMembership(
+                id=_uid("sm"), user_id=owner.id, space_id=space.id,
+                role=SpaceRole.creator, status=SpaceMembershipStatus.active,
+            ))
+        db.flush()
+
+        ev_a = emit_member_joined(
+            db, space=a, member=make_user(), join_source="joined",
+        )
+        ev_b = emit_member_joined(
+            db, space=b, member=make_user(), join_source="joined",
+        )
+
+        assert "collective=collective-a" in ev_a.payload["people_url"]
+        assert "collective=collective-b" in ev_b.payload["people_url"]
+        assert ev_a.payload["people_url"] != ev_b.payload["people_url"]
+
+    def test_the_link_survives_into_the_delivered_email(
+        self, db, make_space, make_user,
+    ):
+        """End to end, because the payload being right is no use if the
+        resolver or the template drops the query string."""
+        owner = make_user(role="creator")
+        space = make_space(creator=owner, slug="embody", name="EMBODY")
+        db.add(SpaceMembership(
+            id=_uid("sm"), user_id=owner.id, space_id=space.id,
+            role=SpaceRole.creator, status=SpaceMembershipStatus.active,
+        ))
+        db.flush()
+
+        event = emit_member_joined(
+            db, space=space, member=make_user(), join_source="joined",
+        )
+        db.flush()
+        _route_in_session(db, event.id)
+
+        intents = (
+            db.query(CommunicationIntent)
+            .filter(CommunicationIntent.event_id == event.id)
+            .all()
+        )
+        assert intents
+        for intent in intents:
+            blob = (
+                (intent.payload_body_text or "")
+                + (intent.payload_body_html or "")
+                + str(intent.payload_metadata or {})
+            )
+            assert "collective=embody" in blob, intent.channel
+
+    def test_a_collective_with_no_slug_still_gets_a_working_link(
+        self, db, make_space, make_user,
+    ):
+        """Degrades to the bare path — the pre-existing behaviour,
+        which still reaches a real page."""
+        from app.comms.recipients import people_url_for
+
+        owner = make_user(role="creator")
+        space = make_space(creator=owner)
+        space.slug = ""
+        db.flush()
+
+        url = people_url_for(space)
+        assert url.endswith("/creator-studio/people")
+        assert "?" not in url

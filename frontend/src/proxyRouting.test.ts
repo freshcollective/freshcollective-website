@@ -14,7 +14,7 @@
 import { strict as assert } from 'node:assert'
 import { describe, test } from 'node:test'
 // @ts-expect-error - Node-native import path
-import { decide, extractCreatorSpaceSlug, isAuthRoute, isProtectedRoute, loginPathFor, safeNextFor } from './proxyRouting.ts'
+import { decide, extractActiveSpaceSlug, extractCreatorSpaceSlug, isAuthRoute, isProtectedRoute, loginPathFor, safeNextFor } from './proxyRouting.ts'
 
 
 describe('isAuthRoute', () => {
@@ -456,5 +456,86 @@ describe('a message link reaches the conversation, signed in or not', () => {
       assert.deepEqual(decide(path, false), { action: 'next' }, path)
       assert.deepEqual(decide(path, true), { action: 'next' }, path)
     }
+  })
+})
+
+
+describe('extractActiveSpaceSlug — Creator Studio links name their collective', () => {
+  const q = (s: string) => new URLSearchParams(s)
+
+  test('a path slug still wins, and needs no query parameter', () => {
+    assert.equal(
+      extractActiveSpaceSlug('/creator/spaces/world-builders/events'),
+      'world-builders',
+    )
+  })
+
+  test('Creator Studio reads ?collective', () => {
+    assert.equal(
+      extractActiveSpaceSlug('/creator-studio/people', q('collective=embody')),
+      'embody',
+    )
+  })
+
+  test('the case the notification link exists for', () => {
+    // One creator, two collectives, the other one selected. Each link
+    // names its own, so the page cannot show the wrong People list.
+    assert.equal(
+      extractActiveSpaceSlug('/creator-studio/people', q('collective=collective-a')),
+      'collective-a',
+    )
+    assert.equal(
+      extractActiveSpaceSlug('/creator-studio/people', q('collective=collective-b')),
+      'collective-b',
+    )
+  })
+
+  test('no parameter leaves the cookie alone', () => {
+    assert.equal(extractActiveSpaceSlug('/creator-studio/people', q('')), null)
+    assert.equal(extractActiveSpaceSlug('/creator-studio/people'), null)
+  })
+
+  test('narrowed to Creator Studio — it cannot rewrite the cookie from anywhere', () => {
+    assert.equal(extractActiveSpaceSlug('/dashboard', q('collective=embody')), null)
+    assert.equal(extractActiveSpaceSlug('/spaces/embody', q('collective=other')), null)
+    assert.equal(extractActiveSpaceSlug('/', q('collective=embody')), null)
+  })
+
+  test('the value lands in a cookie, so its shape is checked', () => {
+    for (const bad of [
+      'a/b', '../etc', 'a b', 'a;b', '-leading', '', '   ',
+      'a'.repeat(101),
+    ]) {
+      assert.equal(
+        extractActiveSpaceSlug('/creator-studio/people', q(`collective=${encodeURIComponent(bad)}`)),
+        null,
+        `${JSON.stringify(bad)} must be refused`,
+      )
+    }
+  })
+
+  test('ordinary slugs are accepted', () => {
+    for (const ok of ['embody', 'still-water', 'world-builders', 'a', 'x1-2-3']) {
+      assert.equal(
+        extractActiveSpaceSlug('/creator-studio/people', q(`collective=${ok}`)),
+        ok,
+      )
+    }
+  })
+
+  test('every Creator Studio route, not only People', () => {
+    assert.equal(
+      extractActiveSpaceSlug('/creator-studio', q('collective=embody')), 'embody',
+    )
+    assert.equal(
+      extractActiveSpaceSlug('/creator-studio/payments', q('collective=embody')), 'embody',
+    )
+  })
+
+  test('a lookalike prefix is not Creator Studio', () => {
+    assert.equal(
+      extractActiveSpaceSlug('/creator-studio-x/people', q('collective=embody')),
+      null,
+    )
   })
 })

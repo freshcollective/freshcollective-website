@@ -229,7 +229,7 @@ def emit_member_joined(
         )
         return None
 
-    from app.core.public_url import public_app_url
+    from app.comms.recipients import people_url_for
 
     payload = {
         "space_id":        space.id,
@@ -243,10 +243,21 @@ def emit_member_joined(
         #
         # Creator Studio scopes by the Collective selected in the
         # sidebar rather than by a slug in the path
-        # (``CreatorStudioSidebar.tsx:129``), so this is the real route
-        # and not a constructed one. Verified rather than assumed —
-        # a notification whose link 404s is worse than none.
-        "people_url": public_app_url("/creator-studio/people"),
+        # (``CreatorStudioSidebar.tsx:129``), so the route is
+        # ``/creator-studio/people`` — verified rather than
+        # constructed, because a notification whose link 404s is worse
+        # than none.
+        #
+        # ``?collective=`` is what makes it the *right* People page.
+        # Without it a creator who runs two Collectives and has the
+        # other one selected lands on the wrong list and is told
+        # nobody joined. The proxy syncs the active-collective cookie
+        # from this parameter, the same way it already does from a
+        # path slug (``proxyRouting.extractActiveSpaceSlug``). It
+        # grants nothing: the cookie resolves only against the
+        # caller's own Collectives, and every page behind it still
+        # guards with ``_get_managed_space``.
+        "people_url": people_url_for(space),
     }
     return comms_emit(
         db,

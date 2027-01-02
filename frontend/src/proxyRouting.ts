@@ -185,6 +185,48 @@ export function extractCreatorSpaceSlug(pathname: string): string | null {
 }
 
 /**
+ * The Creator Studio equivalent, for routes that carry no slug.
+ *
+ * ``/creator-studio/people`` and its siblings resolve their collective
+ * from the active-collective cookie rather than from ``params`` —
+ * there is no ``[slug]`` segment to read. That is fine when somebody
+ * navigates there from the sidebar, and wrong when they arrive from a
+ * link about a *specific* collective: a creator who runs two and has
+ * the other one selected lands on the wrong People page.
+ *
+ * A notification email is exactly that kind of link. So those links
+ * carry ``?collective=<slug>`` and this names it, letting the proxy
+ * sync the cookie the same way it already does for a path slug. Same
+ * mechanism, same cookie, same reason — the link is authoritative
+ * about which collective it is about, and nothing else in the request
+ * knows.
+ *
+ * Narrowed to ``/creator-studio`` deliberately: a query parameter that
+ * could rewrite the active collective from anywhere is a wider thing
+ * than this needs to be.
+ *
+ * This grants nothing. ``getActiveCreatorSpace`` resolves the cookie
+ * against the caller's *own* collectives and falls back to their first
+ * one when the slug is not among them, so an unrecognised or
+ * hand-edited slug selects nothing it should not — and every page
+ * behind it still guards with ``_get_managed_space`` on the API side.
+ */
+const CREATOR_STUDIO_URL = /^\/creator-studio(?:\/|$)/
+
+export function extractActiveSpaceSlug(
+  pathname: string,
+  searchParams?: URLSearchParams,
+): string | null {
+  const fromPath = extractCreatorSpaceSlug(pathname)
+  if (fromPath) return fromPath
+  if (!CREATOR_STUDIO_URL.test(pathname)) return null
+  const slug = searchParams?.get('collective')?.trim()
+  // Slug shape only — the value lands in a cookie, so it must not be
+  // able to carry a path separator or anything else structural.
+  return slug && /^[a-z0-9][a-z0-9-]{0,99}$/i.test(slug) ? slug : null
+}
+
+/**
  * Pure routing decision for a given (pathname, authenticated) pair.
  * Exported for unit testing.
  */

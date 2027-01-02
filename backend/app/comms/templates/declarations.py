@@ -1140,22 +1140,25 @@ declare(TemplateDeclaration(
     merge_fields=(F_JOINING_MEMBER, F_COLLECTIVE),
     slots=(
         EditableSlot("subject", "Subject",
-                     "{{member_name}} joined {{collective_name}}",
+                     "{{member_name}} has joined {{collective_name}}!",
                      multiline=False, max_length=120,
                      required_fields=("member_name",)),
+        # The heading carries no merge field deliberately — the subject
+        # line has already named who and where, and the email opens on
+        # the thing the creator actually feels about it.
         EditableSlot("heading", "Heading",
-                     "{{member_name}} joined {{collective_name}}",
+                     "Your Collective is growing \U0001F331",
                      multiline=False,
-                     required_fields=("member_name", "collective_name")),
+                     required_fields=()),
         EditableSlot("body.opening", "Opening",
                      "{{member_name}} is now a member of "
                      "{{collective_name}}.",
                      required_fields=("member_name", "collective_name")),
         EditableSlot("body.invitation", "Second line",
-                     "You can see everyone who has joined, and welcome "
-                     "them, from People in Creator Studio.",
+                     "Pop into your Collective to welcome your newest "
+                     "member.",
                      required_fields=()),
-        EditableSlot("cta_label", "Button label", "See your People",
+        EditableSlot("cta_label", "Button label", "Meet your new member",
                      multiline=False),
     ),
 ))

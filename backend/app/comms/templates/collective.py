@@ -414,9 +414,12 @@ class CollectiveMembershipJoinedEmailTemplate:
         invitation = r.text("body.invitation")
         cta_label = r.text("cta_label")
 
+        # The label comes from the slot rather than being repeated
+        # here, so an admin editing the button cannot leave the plain
+        # text offering something the HTML no longer says.
         body_text = (
             f"Hi,\n\n{opening}\n\n{invitation}\n\n"
-            + (f"See your People:\n{people_url}\n" if people_url else "")
+            + (f"{cta_label}:\n{people_url}\n" if people_url else "")
         )
         body_html = render_email_shell(
             db=db,
@@ -497,9 +500,11 @@ class CollectiveAccessRequestReceivedEmailTemplate:
         invitation = r.text("body.invitation")
         cta_label = r.text("cta_label")
 
+        # Same reasoning as the arrival email: one source for the
+        # label, so the text and the button cannot drift apart.
         body_text = (
             f"Hi,\n\n{opening}\n\n{invitation}\n\n"
-            + (f"Review the request:\n{people_url}\n" if people_url else "")
+            + (f"{cta_label}:\n{people_url}\n" if people_url else "")
         )
         body_html = render_email_shell(
             db=db,

@@ -129,7 +129,7 @@ def emit_access_request_received(
         )
         return None
 
-    from app.core.public_url import public_app_url
+    from app.comms.recipients import people_url_for
 
     payload = {
         "space_id":          space.id,
@@ -141,8 +141,9 @@ def emit_access_request_received(
         # reason: the "Access requests" section lives on Creator Studio
         # → People (``PeopleClient.tsx:3612``), which is also where the
         # approve and decline controls are. Verified rather than
-        # constructed.
-        "people_url": public_app_url("/creator-studio/people"),
+        # constructed — and carrying the Collective, so a creator who
+        # runs several lands on the queue this request is actually in.
+        "people_url": people_url_for(space),
     }
     return comms_emit(
         db,

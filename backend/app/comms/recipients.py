@@ -223,8 +223,46 @@ def collective_financial_recipients(
     return [owner]
 
 
+def people_url_for(space: "Space") -> str:
+    """The People surface, for *this* Collective.
+
+    Creator Studio pages have no ``[slug]`` segment — they resolve
+    their Collective from the active-collective cookie, which is right
+    when somebody navigates from the sidebar and wrong when they
+    arrive from a link about a particular Collective. A creator who
+    runs two and has the other selected would land on the wrong
+    People list and read it as "nobody joined".
+
+    So the link names the Collective, and the proxy syncs the cookie
+    from it exactly as it already does from a path slug — see
+    ``proxyRouting.extractActiveSpaceSlug``. Reusing that mechanism
+    rather than adding a second one is deliberate: there is one answer
+    to "which Collective is this request about", and it belongs in one
+    place.
+
+    This widens no permission. The cookie is resolved against the
+    caller's own Collectives and falls back to their first when the
+    slug is not among them, and every surface behind it still guards
+    with ``_get_managed_space``. A link is a destination, never a
+    grant.
+
+    Falls back to the bare path for a Collective with no slug, which
+    is the pre-existing behaviour and still reaches a real page.
+    """
+    from urllib.parse import urlencode
+
+    from app.core.public_url import public_app_url
+
+    slug = (getattr(space, "slug", None) or "").strip()
+    path = "/creator-studio/people"
+    if slug:
+        path = f"{path}?{urlencode({'collective': slug})}"
+    return public_app_url(path)
+
+
 __all__ = [
     "collective_caretakers",
     "collective_financial_recipients",
     "collective_leaders",
+    "people_url_for",
 ]
