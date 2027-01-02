@@ -87,6 +87,75 @@
   is documented as returning **at most one plan id per member** and
   cannot be the basis for this — a new enumeration is needed.
 
+### Remediation, Phase 1 — 2 Jan 2027 · `51852bf`
+
+**Closed.** Removing a member now cancels the instalments for what the
+removal takes away, and leaves alone the instalments for what it does
+not.
+
+| Closure evidence required | State |
+|---|---|
+| Two live plans in one Collective, both cancelled | **Done** — `test_all_of_several_affected_plans_are_cancelled` |
+| Defect-locking tests replaced in the same commit | **Done** — four, not the two named |
+| Reconciliation check 4 returns no new rows | **Pending deployment** |
+
+- **Affectedness is one function.** `affected_live_plans_for_member`
+  is called by the warning, by the count inside it, and by the
+  cancellation. Previously the warning counted every live plan while
+  the action would have touched only some, so the number a creator
+  consented to could differ from the number that stopped.
+- **A plan is affected iff removal withdraws something it grants** —
+  an entitlement, a pass or a booking. Not Offerings, which survive a
+  removal untouched, so an Offerings-only plan keeps delivering and
+  keeps collecting. This is the "independent entitlements" requirement
+  and it is the half that protects the member: cancelling wrongly ends
+  a payment arrangement for an intact purchase and cannot be undone
+  once Stripe accepts it.
+- **An unreadable snapshot is classified `unknown`, not `unaffected`.**
+  Missing, unknown version, or granting nothing at all. It is left
+  collecting and flagged, because of that same asymmetry — a missed
+  cancellation an operator can still fix, a wrong one they cannot. A
+  snapshot granting *nothing* is deliberately `unknown` rather than
+  `unaffected`: it is not an Offerings-only purchase, it is a plan
+  that collects and delivers nothing, and calling it harmless would
+  be the wrong kind of confident.
+- **Not atomic, and not described as one.** Each plan is its own
+  provider call. On a partial failure the successes stay cancelled —
+  no local rollback can un-cancel them at Stripe — the failures stay
+  in a live status because that is what Stripe will do next, the
+  removal still completes because it is often a safety decision, and
+  `payment_action_required` is set. Recovery is the existing
+  convergent admin cancel endpoint; re-running the sweep is a no-op
+  because a cancelled plan is no longer live and is not enumerated.
+- **Voluntary departure is unaffected.** Wired to
+  `revoke_purchased_access`, which is the caller's own statement of
+  what this ending is allowed to destroy, so a member who leaves keeps
+  both their purchase and their payment arrangement.
+- **The hard block was removed and the acknowledgement kept**
+  (approved 2 Jan 2027). The block refused ordinary removals outright
+  unless the reason was urgent behaviour; its only purpose was
+  containing this defect. `may_override_live_plan` and
+  `URGENT_REASONS` were deleted with it rather than left describing
+  behaviour that no longer exists. The new wording states that
+  remaining payments are cancelled and that money already paid is not
+  automatically refunded.
+- **Four defect-locking tests replaced, not two.** The register named
+  `test_removal_never_calls_stripe` and
+  `test_no_stripe_schedule_is_touched`. Two more asserted the same
+  defect and were found during implementation:
+  `test_the_warning_says_billing_continues` and
+  `test_an_ordinary_removal_is_blocked`. Each was replaced with a test
+  of the approved outcome, and the surviving half of the old
+  no-provider-call rule — that removal issues no **refund** — is
+  pinned separately.
+- **`LIVE_PLAN_STATUSES` moved to `models/purchase_plan.py`.** Three
+  callers now ask which statuses Stripe may still charge; a drifting
+  second copy would either keep charging a removed member or block a
+  departure for a plan that had already ended.
+- **Status.** `closed`.
+- **Commit references.** Identified in the Commerce Integrity Review,
+  2 Jan 2027. Remediated `51852bf` (2 Jan 2027).
+
 ---
 
 ## F2 — A blocked first invoice leaves the Stripe schedule collecting
@@ -223,9 +292,60 @@ charged, and the creator is not paid.
   refund. `purchase.first_payment_failed` is the opposite error: it
   says nothing was charged. Emitting either would be a false statement
   about money. A new event is required; see Outstanding dependencies.
-- **Status.** `mechanically closed; member notification outstanding`.
+### Remediation completed — 2 Jan 2027 · `9352a5c`, `59b78d6`
+
+The three items left open above are closed.
+
+- **The member is told.** A new narrowly scoped transactional event,
+  `purchase.collected_not_delivered`. Neither neighbour could be
+  reused and both would have lied — `purchase.first_payment_failed`
+  states nothing was charged, `collective.membership.purchase
+  _undeliverable` states a refund is on its way. The new message
+  states only what is true: payment collected, purchase not completed,
+  no access granted, **no refund issued**, a person is reviewing it,
+  and don't buy it again meanwhile. It names the amount.
+  - *"No further payments will be taken"* appears only on a
+    **confirmed** provider cancellation. On a cancellation failure the
+    sentence is omitted rather than softened — the schedule really is
+    still live and the promise would be found false at the next
+    instalment.
+  - It discloses no moderation reason. The reason code never enters
+    the payload, so a later template change cannot leak it either.
+  - Deduped on the plan, because a failed cancellation leaves the plan
+    live and a redelivered first invoice re-enters the branch. One
+    undeliverable purchase, one message.
+  - Registered in the delivery-classification audit as locked and
+    system-authored; the transactional count moved 31 → 32.
+- **A late invoice is recorded, not discarded.** The terminal guard
+  still grants nothing, but the payment is now written like any other
+  instalment and marked `blocked` — which keeps it out of both payout
+  routes and puts it in the admin blocked filter. Idempotent on the
+  invoice id. Previously it existed only in an ERROR log, which is a
+  payment nobody reconciles.
+- **The two blocked outcomes are distinguishable.**
+  `PaymentTransactionOut` gained `purchase_plan_status`,
+  `further_collection_possible` and `refunded_amount_cents`. An
+  operator can now tell a confirmed cancellation from a failed one —
+  that is, whether Stripe is still collecting — without reading a log.
+  `None` rather than `False` where there is no plan.
+- **Resolving a block cannot leak money.** Verified by test for both
+  routes: eligibility is read from `fulfilment_status` at the moment
+  of payout, so there is no "cleared" flag an operator can set by
+  mistake. Marking a row `applied` is what makes it payable, and that
+  means the purchase was actually delivered.
+- **Known limitation — test coverage shape.** The notification is
+  asserted at two levels rather than one end-to-end: the handler's
+  deliberate commit-first ordering closes the test harness's outer
+  transaction, after which `comms.emit` cannot open its dedupe
+  SAVEPOINT. The wiring (including that
+  `further_payments_stopped` tracks a *confirmed* cancellation) is
+  pinned with a patched emitter; the copy is pinned by running the
+  real resolver and template over a real event. This is a harness
+  artifact, not a production path, and is documented in the test file.
+- **Status.** `closed`.
 - **Commit references.** Identified in the Commerce Integrity Review,
-  2 Jan 2027. Remediated `715cd54`, `750f81c` (2 Jan 2027).
+  2 Jan 2027. Remediated `715cd54`, `750f81c`, `9352a5c`, `59b78d6`
+  (2 Jan 2027).
 
 ---
 
