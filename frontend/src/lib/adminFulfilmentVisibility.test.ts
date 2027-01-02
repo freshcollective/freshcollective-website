@@ -432,3 +432,48 @@ describe('financial action is its own filter', () => {
     assert.match(has[0], /financialAction !== 'all'/)
   })
 })
+
+/**
+ * F8 — the two amount-verification states, in the existing interface.
+ *
+ * They demand opposite responses, so showing them the same way would
+ * be worse than showing neither:
+ *
+ *   * `amount_mismatch` — Stripe collected something other than what
+ *     was agreed. A redelivery is *refused*, so it is always a
+ *     decision: refund, or deliver deliberately.
+ *   * `amount_unverifiable` — the amount could not be checked.
+ *     Nothing is known to be wrong, and the next delivery resolves it.
+ */
+describe('amount verification states are meaningful on the row', () => {
+  test('a mismatch reads as a difference from the agreed amount', () => {
+    assert.match(page, /Collected amount differs from the agreed/)
+  })
+
+  test('a mismatch is classified as needing a decision', () => {
+    const idx = page.indexOf("reason.startsWith('amount_mismatch')")
+    assert.ok(idx > -1, 'the mismatch branch is missing')
+    assert.match(page.slice(idx, idx + 400), /needsDecision: true/)
+  })
+
+  test('the agreed figure is shown, not just the collected one', () => {
+    // It is carried in the reason suffix precisely so an administrator
+    // sees both without opening the note.
+    assert.match(page, /expected=/)
+    assert.match(page, /function formatAgreed/)
+  })
+
+  test('an unverifiable amount is NOT presented as a decision', () => {
+    const idx = page.indexOf("reason === 'amount_unverifiable'")
+    assert.ok(idx > -1, 'the unverifiable branch is missing')
+    assert.match(page.slice(idx, idx + 300), /needsDecision: false/)
+    assert.match(page, /Amount not yet verified/)
+  })
+
+  test('the mismatch tooltip says a redelivery will not fix it', () => {
+    // The generic "permanent" copy is not enough here: the difference
+    // is that the webhook actively refuses, which is what tells an
+    // administrator not to wait.
+    assert.match(page, /A redelivery will NOT fulfil this/)
+  })
+})

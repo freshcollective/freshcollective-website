@@ -174,26 +174,58 @@ def _txn(db, *, payer, space, fulfilment, reason=None, plan_id=None):
 class TestBlockedReasonPersistence:
 
     def test_every_blocking_site_records_one(self):
-        """Nine paths set ``blocked``; every one must say why, or an
-        administrator is back to guessing."""
+        """Every path that sets ``blocked`` must say why, or an
+        administrator is back to guessing.
+
+        Counted per function, and as *at least* one reason per block
+        rather than exactly one. The earlier version demanded equality
+        across the whole file, which broke the moment a single block
+        chose between two reasons — F8 sets the status once and then
+        picks ``amount_mismatch`` or ``amount_unverifiable``, which
+        satisfies the rule and failed the arithmetic.
+
+        What must never happen is the reverse: a status set with no
+        reason beside it.
+        """
+        import ast
         from pathlib import Path
 
         for name in ("app/webhooks/routes.py",
                      "app/webhooks/finite_plan_handlers.py"):
-            src = Path(name).read_text()
-            blocks = src.count("fulfilment_status = PaymentFulfilmentStatus.blocked")
-            reasons = src.count("fulfilment_blocked_reason = ")
-            assert blocks == reasons, f"{name}: {blocks} blocks, {reasons} reasons"
+            tree = ast.parse(Path(name).read_text())
+            for fn in ast.walk(tree):
+                if not isinstance(
+                    fn, (ast.FunctionDef, ast.AsyncFunctionDef),
+                ):
+                    continue
+                blocks = reasons = 0
+                for node in ast.walk(fn):
+                    if not isinstance(node, ast.Assign):
+                        continue
+                    for t in node.targets:
+                        if not isinstance(t, ast.Attribute):
+                            continue
+                        if t.attr == "fulfilment_status":
+                            if "blocked" in ast.unparse(node.value):
+                                blocks += 1
+                        elif t.attr == "fulfilment_blocked_reason":
+                            reasons += 1
+                assert reasons >= blocks, (
+                    f"{name}:{fn.name}() sets blocked {blocks} time(s) "
+                    f"but records only {reasons} reason(s)"
+                )
 
     def test_the_site_count_is_known(self):
         """A tripwire, not a rule: the number is written down so a new
         blocking path is read about rather than merely added.
 
-        Was nine at the Commerce Integrity Review. Ten since F8 (2 Jan
-        2027), which blocks when Stripe collects an amount or currency
-        that disagrees with the purchase snapshot. The sibling
-        "unverifiable" case shares that single assignment, so it adds
-        no site of its own.
+        Was nine at the Commerce Integrity Review. Eleven since F8
+        (2 Jan 2027): it blocks once when Stripe collects an amount or
+        currency that disagrees with the purchase, and then chooses
+        between two reasons — ``amount_mismatch`` for a confirmed
+        disagreement and ``amount_unverifiable`` for a payload that
+        carried no amount — because the two need opposite responses.
+        One blocking site, two reason assignments.
 
         Note what is *not* counted: the late-invoice recorder added in
         Phase 1 sets the reason as a constructor keyword rather than by
@@ -208,7 +240,7 @@ class TestBlockedReasonPersistence:
             for n in ("app/webhooks/routes.py",
                       "app/webhooks/finite_plan_handlers.py")
         )
-        assert total == 10
+        assert total == 11
 
     def test_the_column_is_nullable_and_unset_by_default(
         self, db, space, member,

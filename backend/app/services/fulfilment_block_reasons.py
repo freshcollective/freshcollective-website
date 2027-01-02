@@ -101,7 +101,12 @@ def needs_a_decision(stored: str | None) -> bool:
         return False
     return (
         stored.startswith(INELIGIBLE_MEMBERSHIP)
-        or stored == MISMATCHED_AMOUNT
+        # ``startswith``, not equality: the reason carries the agreed
+        # figure as a suffix. Matching exactly classified every
+        # suffixed row as needing no decision — which is the opposite
+        # of true, and was caught by a helper round-trip rather than
+        # by a test of the classifier.
+        or stored.startswith(MISMATCHED_AMOUNT)
     )
 
 
@@ -142,9 +147,45 @@ TERMINAL_PLAN_CANCELLED = "plan_cancelled_late_invoice"
 #: blocked state is about the *access*, never about pretending the
 #: payment did not happen.
 #:
-#: ``notes`` carries both figures; see
-#: ``services.payment_amount_verification.AmountCheck.describe``.
+#: The amount actually collected becomes the transaction's
+#: ``gross_amount_cents``, because every surface that reads that column
+#: is reporting money received — revenue totals, creator earnings, the
+#: member's notification, and the refundable ceiling. The **agreed**
+#: figure is preserved in this reason's suffix (see
+#: :func:`amount_mismatch`) and in full in ``notes``: history, not the
+#: amount of a payment.
 MISMATCHED_AMOUNT = "amount_mismatch"
+
+
+def amount_mismatch(*, expected_cents: int, expected_currency: str) -> str:
+    """``amount_mismatch:expected=10000AUD``.
+
+    The agreement, kept as data rather than only as prose, so an
+    administrator — and any later query — can see what the member
+    signed up for beside what arrived, without parsing a note.
+
+    Deliberately not the *collected* figure: that is on the row, as
+    ``gross_amount_cents``. Recording it twice invites the two to
+    disagree.
+    """
+    return f"{MISMATCHED_AMOUNT}:expected={expected_cents}{(expected_currency or '').upper()}"
+
+
+def expected_amount_from_reason(stored: str | None) -> tuple[int, str] | None:
+    """Inverse of :func:`amount_mismatch`, or ``None``.
+
+    Tolerates the bare ``amount_mismatch`` written before the suffix
+    existed — those rows genuinely carry no agreed figure, and
+    inventing one would be worse than admitting it.
+    """
+    if not stored or not stored.startswith(f"{MISMATCHED_AMOUNT}:expected="):
+        return None
+    raw = stored.split("=", 1)[1]
+    digits = "".join(c for c in raw if c.isdigit())
+    currency = "".join(c for c in raw if c.isalpha()).upper()
+    if not digits:
+        return None
+    return int(digits), currency
 
 #: F8, the other half — Stripe's payload carried no amount, so the
 #: purchase could not be checked at all.
@@ -155,3 +196,21 @@ MISMATCHED_AMOUNT = "amount_mismatch"
 #: good purchases over a malformed delivery, and collapsing it into
 #: success would grant access on no evidence.
 TEMPORARY_AMOUNT_UNVERIFIABLE = "amount_unverifiable"
+
+
+def is_amount_mismatch(stored: str | None) -> bool:
+    """Whether this row is blocked on a **confirmed** amount mismatch.
+
+    Separate from :func:`is_temporary` and asked as its own question
+    because it gates something neither of the other two do: the
+    checkout webhook refuses to fulfil such a row at all, however many
+    times Stripe redelivers it.
+
+    That refusal is necessary rather than cautious. The mismatch
+    branch rewrites ``gross_amount_cents`` to the amount actually
+    collected — right for every figure that reads it — which means a
+    later delivery would compare the collected amount against itself
+    and find them equal. Without this, the purchase would complete at
+    a price nobody agreed to.
+    """
+    return bool(stored) and stored.startswith(MISMATCHED_AMOUNT)

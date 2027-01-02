@@ -43,6 +43,7 @@ from app.models.payment import (
 )
 from app.services import checkout_orchestration as _co
 from app.services import fulfilment_block_reasons as _fbr
+from app.services import platform_fee as _platform_fee
 from app.services import payment_amount_verification as _amount_verification
 from app.services.webhook_idempotency import (
     SkipWebhookEvent,
@@ -976,6 +977,34 @@ def _handle_checkout_completed(
         )
         return
 
+    # F8 — a confirmed amount mismatch needs a person, and keeps
+    # needing one however many times Stripe redelivers.
+    #
+    # This guard is load-bearing in a way that is easy to miss. The
+    # mismatch branch below rewrites ``gross_amount_cents`` to the
+    # amount actually collected, which is correct for every figure
+    # that reads it — and means the *next* delivery would compare the
+    # collected amount against itself, find them equal, and fulfil.
+    # The purchase would quietly complete at a price nobody agreed to.
+    #
+    # So once a mismatch is recorded, this path refuses outright.
+    # Resolution is deliberately outside the webhook: refund through
+    # Stripe, or deliver the purchase by hand through the existing
+    # Grant Access flow, which writes ``applied`` only after really
+    # creating the entitlements. Neither happens by redelivery.
+    #
+    # ``amount_unverifiable`` is deliberately NOT caught here — that
+    # is the case a redelivery is supposed to resolve.
+    if _fbr.is_amount_mismatch(txn.fulfilment_blocked_reason):
+        logger.error(
+            "checkout.session.completed: txn=%s is blocked on a "
+            "confirmed amount mismatch (%s) and will not be fulfilled "
+            "by redelivery. Resolve it by refunding in Stripe or "
+            "granting access deliberately.",
+            txn.id, txn.fulfilment_blocked_reason,
+        )
+        return
+
     # --- F8: did Stripe collect what this purchase expected? ---------------
     #
     # Until this check existed, the Payment Option path read
@@ -1005,36 +1034,83 @@ def _handle_checkout_completed(
         actual_currency=session.get("currency"),
     )
     if not _amount_check.ok:
+        _unverifiable = (
+            _amount_check.verdict
+            is _amount_verification.AmountVerdict.UNAVAILABLE
+        )
+
         # Money was collected either way, so the payment is recorded as
         # succeeded and the *access* is what gets withheld. Writing the
         # record first and committing it is the Phase 1 rule: the
         # durable fact that money arrived must not depend on anything
         # that happens afterwards.
-        #
-        # ``gross_amount_cents`` is deliberately NOT overwritten with
-        # the collected figure. It is the snapshot of what was agreed,
-        # and an administrator resolving this needs both numbers —
-        # ``notes`` carries the collected one.
         txn.status = PaymentTransactionStatus.succeeded
         txn.provider_checkout_session_id = session_id
         txn.provider_payment_intent_id = payment_intent_id
         txn.fulfilment_status = PaymentFulfilmentStatus.blocked
-        txn.fulfilment_blocked_reason = (
-            _fbr.TEMPORARY_AMOUNT_UNVERIFIABLE
-            if _amount_check.verdict is _amount_verification.AmountVerdict.UNAVAILABLE
-            else _fbr.MISMATCHED_AMOUNT
-        )
+
+        if _unverifiable:
+            # Nothing is known about the money except that it arrived.
+            # The amounts are left exactly as the purchase recorded
+            # them, because inventing a figure would be worse than
+            # carrying the agreed one through a retry that is expected
+            # to resolve it.
+            txn.fulfilment_blocked_reason = (
+                _fbr.TEMPORARY_AMOUNT_UNVERIFIABLE
+            )
+        else:
+            # A confirmed mismatch. ``gross_amount_cents`` becomes the
+            # amount **actually collected**, and this is the
+            # correction the first version of F8 got wrong.
+            #
+            # Keeping the agreed figure here looked like preserving
+            # evidence and was in fact mis-stating money in every
+            # surface that reads this column: admin revenue totals,
+            # Creator Studio "Payments received", gross transaction
+            # volume, the member's own notification, and — worst —
+            # ``refund_routes``, where the refundable ceiling is
+            # ``gross_amount_cents - refunded_amount_cents``. On an
+            # expected A$100 against a collected A$90 that ceiling
+            # would have permitted refunding ten dollars Fresh
+            # Collective never received.
+            #
+            # The agreed figure is preserved in the reason suffix
+            # below and in full in ``notes`` — but it is preserved as
+            # *history*, not used as the amount of a payment.
+            _agreed_cents = txn.gross_amount_cents
+            _agreed_currency = txn.currency
+
+            txn.gross_amount_cents = _amount_check.actual_cents
+            if _amount_check.actual_currency:
+                # Accurate over convenient: a row must not report an
+                # amount in a currency it does not name. A
+                # non-AUD row is excluded from AUD payout queries by
+                # construction, and is blocked besides.
+                txn.currency = _amount_check.actual_currency
+            # Derived figures follow the money they are derived from.
+            # Left as-is they would describe a payment that did not
+            # happen, and would be the numbers used if an
+            # administrator later resolved this by delivering the
+            # purchase.
+            _fee, _net = _platform_fee.split(
+                txn.gross_amount_cents, txn.platform_fee_basis_points or 0,
+            )
+            txn.platform_fee_cents = _fee
+            txn.net_creator_amount_cents = _net
+            txn.net_platform_amount_cents = _fee
+            # Machine-readable, within the column's 200 characters, so
+            # the agreement survives as data rather than only as prose.
+            txn.fulfilment_blocked_reason = _fbr.amount_mismatch(
+                expected_cents=_agreed_cents,
+                expected_currency=_agreed_currency,
+            )
+
         txn.notes = (
             f"{(txn.notes + chr(10)) if txn.notes else ''}"
             f"{_amount_check.describe()}"
         )[:4000]
         txn.updated_at = datetime.utcnow()
         db.commit()
-
-        _unverifiable = (
-            _amount_check.verdict
-            is _amount_verification.AmountVerdict.UNAVAILABLE
-        )
         logger.error(
             "checkout.session.completed: F8 %s session=%s txn=%s — %s "
             "No access granted and no creator earnings released.",

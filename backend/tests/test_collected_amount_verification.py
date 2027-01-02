@@ -334,7 +334,7 @@ class TestAMismatchWithholdsAccessButKeepsTheMoney:
 
         txn = _reread(db, purchase)
         assert txn.fulfilment_status == PaymentFulfilmentStatus.blocked
-        assert txn.fulfilment_blocked_reason == "amount_mismatch"
+        assert txn.fulfilment_blocked_reason.startswith("amount_mismatch")
         assert _entitlements(db, purchase) == []
 
     def test_a_currency_mismatch_blocks_fulfilment(self, db, purchase):
@@ -342,7 +342,7 @@ class TestAMismatchWithholdsAccessButKeepsTheMoney:
 
         txn = _reread(db, purchase)
         assert txn.fulfilment_status == PaymentFulfilmentStatus.blocked
-        assert txn.fulfilment_blocked_reason == "amount_mismatch"
+        assert txn.fulfilment_blocked_reason.startswith("amount_mismatch")
         assert _entitlements(db, purchase) == []
 
     def test_the_payment_is_still_recorded_as_received(self, db, purchase):
@@ -356,13 +356,86 @@ class TestAMismatchWithholdsAccessButKeepsTheMoney:
         assert txn.provider_payment_intent_id is not None
         assert txn.provider_checkout_session_id == purchase.session_id
 
-    def test_the_expected_figure_is_not_overwritten(self, db, purchase):
-        """``gross_amount_cents`` is the snapshot of what was agreed.
-        Replacing it with the collected figure would destroy the
-        evidence of the discrepancy and quietly make the purchase
-        'correct'."""
+    def test_the_row_reports_the_money_actually_received(
+        self, db, purchase,
+    ):
+        """The correction to F8's first design.
+
+        ``gross_amount_cents`` is read by admin revenue totals,
+        Creator Studio "Payments received", gross transaction volume,
+        the member's own notification, and — worst — the refundable
+        ceiling in ``refund_routes``, which is
+        ``gross_amount_cents - refunded_amount_cents``. Holding the
+        *agreed* figure there looked like preserving evidence and was
+        in fact mis-stating money in all of them: on an expected
+        A$19.99 against a collected A$15.00 the ceiling would have
+        permitted refunding A$4.99 Fresh Collective never received.
+        """
         _deliver(db, purchase, amount=1500)
-        assert _reread(db, purchase).gross_amount_cents == 1999
+        assert _reread(db, purchase).gross_amount_cents == 1500
+
+    def test_the_agreed_figure_is_preserved_as_data(self, db, purchase):
+        """Preserved, but as history rather than as the amount of a
+        payment — machine-readable in the reason, in full in notes."""
+        from app.services import fulfilment_block_reasons as fbr
+
+        _deliver(db, purchase, amount=1500)
+        txn = _reread(db, purchase)
+        assert fbr.expected_amount_from_reason(
+            txn.fulfilment_blocked_reason,
+        ) == (1999, "AUD")
+        assert "1999" in (txn.notes or "")
+
+    def test_the_derived_figures_follow_the_money(self, db, purchase):
+        """Fee and creator earnings are recomputed from what arrived.
+        Left alone they would describe a payment that did not happen —
+        and they are the numbers that would be used if an
+        administrator later resolved this by delivering the purchase.
+        """
+        # The fixture's Collective has no Creator Plan, so its rate is
+        # 0 bps and the arithmetic would prove nothing. Set the live
+        # 8% explicitly.
+        purchase.txn.platform_fee_basis_points = 800
+        db.commit()
+
+        _deliver(db, purchase, amount=1500)
+        txn = _reread(db, purchase)
+        # 1500 at 8% = 120.00 exactly. Worked from the money, not from
+        # the function under test.
+        assert txn.platform_fee_cents == 120
+        assert txn.net_creator_amount_cents == 1380
+        assert txn.platform_fee_cents + txn.net_creator_amount_cents == 1500
+
+    def test_a_zero_rate_stays_zero(self, db, purchase):
+        """The fixture's own case, asserted rather than assumed: a
+        Collective with no Creator Plan takes no fee, and recomputing
+        from a smaller gross must not invent one."""
+        _deliver(db, purchase, amount=1500)
+        txn = _reread(db, purchase)
+        assert txn.platform_fee_basis_points == 0
+        assert txn.platform_fee_cents == 0
+        assert txn.net_creator_amount_cents == 1500
+
+    def test_the_refundable_ceiling_is_what_was_collected(
+        self, db, purchase,
+    ):
+        """The consequence that matters most, asserted against the real
+        refund guard rather than inferred from the column."""
+        _deliver(db, purchase, amount=1500)
+        txn = _reread(db, purchase)
+        refundable = txn.gross_amount_cents - txn.refunded_amount_cents
+        assert refundable == 1500
+
+    def test_a_currency_mismatch_records_the_currency_received(
+        self, db, purchase,
+    ):
+        """A row must not state an amount in a currency it does not
+        name. A non-AUD row falls outside AUD payout queries by
+        construction, and is blocked besides."""
+        _deliver(db, purchase, amount=1999, currency="usd")
+        txn = _reread(db, purchase)
+        assert txn.currency == "USD"
+        assert txn.gross_amount_cents == 1999
 
     def test_both_figures_are_visible_to_an_administrator(
         self, db, purchase,
@@ -443,27 +516,53 @@ class TestAMismatchWithholdsAccessButKeepsTheMoney:
         # deliveries rather than of payments — acceptable, and bounded.
         assert len(second.notes or "") >= notes_len
 
-    def test_resolving_it_by_correcting_the_snapshot_fulfils_on_replay(
-        self, db, purchase,
-    ):
-        """The recovery path, and the reason ``blocked`` rather than a
-        terminal refusal: an administrator who establishes that the
-        collected amount is the right one corrects the record, and the
-        next delivery fulfils normally."""
+    def test_no_redelivery_can_fulfil_it(self, db, purchase):
+        """The guard that makes the correction above safe.
+
+        Because the row now carries the collected amount, a later
+        delivery compares that amount against itself and finds them
+        equal — so without an explicit refusal the purchase would
+        quietly complete at a price nobody agreed to. An earlier draft
+        of this file asserted exactly that as the *recovery* path,
+        which is the thing the review rightly objected to.
+        """
         _deliver(db, purchase, amount=1500)
         assert _reread(db, purchase).fulfilment_status == (
             PaymentFulfilmentStatus.blocked
         )
 
+        for _ in range(3):
+            _deliver(db, purchase, amount=1500)
+
         txn = _reread(db, purchase)
-        txn.gross_amount_cents = 1500
-        db.commit()
+        assert txn.fulfilment_status == PaymentFulfilmentStatus.blocked
+        assert _entitlements(db, purchase) == []
+
+    def test_even_a_matching_redelivery_cannot_fulfil_it(
+        self, db, purchase,
+    ):
+        """The sharpest form: Stripe redelivers with the *agreed*
+        amount. The figures now disagree with the row (which holds the
+        collected one), but the point is that it does not matter —
+        once a mismatch is recorded, this path refuses regardless."""
+        _deliver(db, purchase, amount=1500)
+        _deliver(db, purchase, amount=1999)
+
+        assert _reread(db, purchase).fulfilment_status == (
+            PaymentFulfilmentStatus.blocked
+        )
+        assert _entitlements(db, purchase) == []
+
+    def test_it_is_classified_as_needing_a_person(self, db, purchase):
+        """Not temporary, and not replayable — the two classifications
+        an administrator's tooling reads."""
+        from app.services import fulfilment_block_reasons as fbr
 
         _deliver(db, purchase, amount=1500)
-        assert _reread(db, purchase).fulfilment_status == (
-            PaymentFulfilmentStatus.applied
-        )
-        assert len(_entitlements(db, purchase)) == 1
+        reason = _reread(db, purchase).fulfilment_blocked_reason
+        assert fbr.needs_a_decision(reason) is True
+        assert fbr.is_temporary(reason) is False
+        assert fbr.is_amount_mismatch(reason) is True
 
 
 class TestAMissingAmountIsRetriedNotRefused:
@@ -552,3 +651,209 @@ class TestOtherMechanismsAreUnaffected:
         txn = _reread(db, purchase)
         assert txn.fulfilment_status == PaymentFulfilmentStatus.applied
         assert len(_entitlements(db, purchase)) == 1
+
+
+class TestNeitherStateCanReachACreator:
+    """Both blocked shapes must be invisible to every payout route.
+
+    Phase 1 built the exclusions; this confirms the two F8 states
+    inherit them rather than relying on that being obvious. They are
+    asserted separately because they are different reasons with
+    different classifications, and a guard keyed on the wrong one
+    would pass for the other.
+    """
+
+    def _payable(self, db, txn):
+        from app.services.payout_batch_orchestration import (
+            compute_payable_summary,
+        )
+        return compute_payable_summary(
+            db, creator_user_id=txn.creator_user_id,
+            currency=txn.currency,
+        )["payable_cents"]
+
+    def test_a_mismatch_is_not_manually_payable(self, db, purchase):
+        from app.models.payment import PayoutStatus
+
+        _deliver(db, purchase, amount=1500)
+        txn = _reread(db, purchase)
+        txn.payout_status = PayoutStatus.pending
+        db.commit()
+        assert self._payable(db, txn) == 0
+
+    def test_an_unverifiable_row_is_not_manually_payable(
+        self, db, purchase,
+    ):
+        from app.models.payment import PayoutStatus
+
+        with pytest.raises(RuntimeError):
+            _deliver(db, purchase, omit_amount=True)
+        txn = _reread(db, purchase)
+        txn.payout_status = PayoutStatus.pending
+        db.commit()
+        assert self._payable(db, txn) == 0
+
+    @pytest.mark.parametrize("omit", [False, True])
+    def test_neither_is_transferred_over_connect(self, db, purchase, omit):
+        from unittest.mock import patch as _patch
+
+        from app.models.payment import ConnectTransferStatus, PayoutModel
+        from app.services import connect_transfers as ct
+
+        if omit:
+            with pytest.raises(RuntimeError):
+                _deliver(db, purchase, omit_amount=True)
+        else:
+            _deliver(db, purchase, amount=1500)
+
+        txn = _reread(db, purchase)
+        txn.payout_model = PayoutModel.connect.value
+        txn.connect_destination_account_id = "acct_1Test"
+        txn.connect_transfer_status = ConnectTransferStatus.pending.value
+        txn.provider_charge_id = "ch_test"
+        db.commit()
+
+        class _Fake:
+            def __init__(self):
+                self.calls = []
+                outer = self
+
+                class _T:
+                    @staticmethod
+                    def create(**kw):
+                        outer.calls.append(kw)
+                        return {"id": "tr_x"}
+                self.Transfer = _T
+
+        fake = _Fake()
+        with _patch(
+            "app.services.connect_transfers.get_stripe", return_value=fake,
+        ):
+            outcome = ct.execute_transfer(db, payment_transaction_id=txn.id)
+        assert outcome.status == ct.SKIPPED
+        assert fake.calls == []
+
+    @pytest.mark.parametrize("omit", [False, True])
+    def test_neither_is_claimed_by_the_transfer_sweeper(
+        self, db, purchase, omit,
+    ):
+        """The retry and recovery mechanism, which reaches
+        ``execute_transfer`` by its own query rather than through the
+        inline callers."""
+        from app.models.payment import ConnectTransferStatus, PayoutModel
+        from app.services import connect_transfer_sweeper as sweeper
+
+        if omit:
+            with pytest.raises(RuntimeError):
+                _deliver(db, purchase, omit_amount=True)
+        else:
+            _deliver(db, purchase, amount=1500)
+
+        txn = _reread(db, purchase)
+        txn.payout_model = PayoutModel.connect.value
+        txn.connect_destination_account_id = "acct_1Test"
+        txn.connect_transfer_status = ConnectTransferStatus.pending.value
+        txn.provider_charge_id = "ch_test"
+        db.commit()
+
+        assert txn.id not in sweeper._claim_ids(db, limit=50)
+
+
+class TestTheMemberHearsTheRealFigure:
+    def test_the_notification_names_what_was_collected(self, db, purchase):
+        """Not what was agreed. The member is being told about their
+        money, and the amount passed to the template is read from
+        ``gross_amount_cents`` — which now holds the collected figure,
+        so this is correct by construction rather than by a second
+        code path."""
+        from app.webhooks.routes import _handle_checkout_completed
+
+        payload = {
+            "id": purchase.session_id,
+            "payment_status": "paid",
+            "payment_intent": f"pi_{purchase.session_id}",
+            "amount_total": 1500,
+            "currency": "aud",
+            "metadata": purchase.metadata,
+        }
+        with patch("stripe.PaymentIntent.retrieve") as pi, \
+                patch(EMIT, return_value=None) as emit:
+            pi.return_value = SimpleNamespace(
+                status="succeeded", latest_charge=None,
+            )
+            _handle_checkout_completed(payload, db)
+
+        assert emit.call_args.kwargs["amount_cents"] == 1500
+        assert emit.call_args.kwargs["currency"] == "AUD"
+
+    def test_an_unverifiable_payment_tells_the_member_nothing_yet(
+        self, db, purchase,
+    ):
+        """No message on the retryable case. Nothing is known to be
+        wrong, the next delivery is expected to resolve it, and an
+        email saying "we are reviewing your payment" would be alarming
+        and probably obsolete within the minute."""
+        with patch(EMIT, return_value=None) as emit:
+            with pytest.raises(RuntimeError):
+                _deliver(db, purchase, omit_amount=True)
+        emit.assert_not_called()
+
+
+class TestRetriesCannotDuplicateOrPreemptVerification:
+    def test_no_redelivery_creates_a_second_transaction(
+        self, db, purchase,
+    ):
+        """The handler looks its transaction up; it never creates one.
+        Asserted because "blocked falls through on redelivery" makes
+        this path run repeatedly by design."""
+        for _ in range(4):
+            _deliver(db, purchase, amount=1500)
+
+        rows = (
+            db.query(PaymentTransaction)
+            .filter(
+                PaymentTransaction.provider_checkout_session_id
+                == purchase.session_id,
+            )
+            .all()
+        )
+        assert len(rows) == 1
+
+    def test_the_check_runs_before_anything_is_granted(self):
+        """Ordering, not presence. A verification that ran after
+        ``apply_intent`` would confirm the amount of a purchase it had
+        already delivered.
+        """
+        import ast
+        import inspect
+
+        from app.webhooks import routes
+
+        tree = ast.parse(inspect.getsource(routes._handle_checkout_completed))
+        verify = apply = None
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+            if name == "verify_collected_amount":
+                verify = node.lineno
+            elif name == "apply_intent":
+                apply = node.lineno
+        assert verify is not None and apply is not None
+        assert verify < apply, (
+            "the amount is verified after fulfilment, which verifies "
+            "the price of something already delivered"
+        )
+
+    def test_an_unverifiable_amount_grants_nothing_while_it_retries(
+        self, db, purchase,
+    ):
+        """Three failed deliveries, nothing granted, one transaction."""
+        for _ in range(3):
+            with pytest.raises(RuntimeError):
+                _deliver(db, purchase, omit_amount=True)
+
+        assert _entitlements(db, purchase) == []
+        txn = _reread(db, purchase)
+        assert txn.fulfilment_status == PaymentFulfilmentStatus.blocked
+        assert txn.fulfilment_blocked_reason == "amount_unverifiable"

@@ -288,7 +288,41 @@ function classifyBlock(reason: string | null): {
       needsDecision: true,
     }
   }
+  // F8 — Stripe collected something other than what was agreed.
+  //
+  // The row's own amount is the amount *collected*; the agreed figure
+  // is carried in the reason's suffix, so it can be shown beside it
+  // rather than requiring a note to be read. A purchase cannot
+  // complete while this stands — redelivery is refused — so it is
+  // always a decision: refund it in Stripe, or deliver it
+  // deliberately through Grant Access.
+  if (reason.startsWith('amount_mismatch')) {
+    const agreed = reason.split('expected=')[1]
+    return {
+      label: agreed
+        ? `Collected amount differs from the agreed ${formatAgreed(agreed)}`
+        : 'Collected amount differs from the agreed purchase',
+      needsDecision: true,
+    }
+  }
+  // The other half, and deliberately not a decision: nothing is known
+  // to be wrong, only that the amount could not be checked. Stripe
+  // redelivers and it resolves itself.
+  if (reason === 'amount_unverifiable') {
+    return {
+      label: 'Amount not yet verified — awaiting a complete Stripe delivery',
+      needsDecision: false,
+    }
+  }
   return { label: prettify(reason), needsDecision: false }
+}
+
+/** ``10000AUD`` → ``AUD 100.00``. Cents, as everything here is. */
+function formatAgreed(raw: string): string {
+  const cents = parseInt(raw.replace(/[^0-9]/g, ''), 10)
+  const currency = raw.replace(/[^A-Za-z]/g, '').toUpperCase() || 'AUD'
+  if (!Number.isFinite(cents)) return raw
+  return fmtMoney(cents, currency)
 }
 
 const PAYOUT_HUE: Record<string, WMHue> = {
@@ -872,9 +906,13 @@ function FulfilmentCell({ row, blockedRefs }: {
             color: classified.needsDecision ? WM_HUE.coral.text : INK_MUTED,
           }}
           title={
-            classified.needsDecision
-              ? 'Permanent — a replay will not fix this. Readmit the buyer or cancel their plan.'
-              : 'Fix the cause and re-send the Stripe event; the handler is idempotent.'
+            detail?.reason?.startsWith('amount_mismatch')
+              ? 'A redelivery will NOT fulfil this — the webhook refuses '
+                + 'it outright. Refund in Stripe, or deliver the purchase '
+                + 'deliberately through Grant Access.'
+              : classified.needsDecision
+                ? 'Permanent — a replay will not fix this. Readmit the buyer or cancel their plan.'
+                : 'Fix the cause and re-send the Stripe event; the handler is idempotent.'
           }
         >
           {classified.label}
