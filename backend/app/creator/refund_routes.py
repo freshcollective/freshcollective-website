@@ -254,6 +254,37 @@ def creator_refund_payment(
             detail="This payment is not in a refundable state.",
         )
 
+    # F8 — refusing to refund against an unverified figure.
+    #
+    # ``refund_eligibility`` below carries the same check, but it only
+    # drives the ``can_refund`` display flag — this endpoint has
+    # always enforced its own inline copy of the gate, which is
+    # exactly the kind of duplication its own docstring warns about.
+    # Both must refuse, or a creator sees no button yet the request
+    # still 200s.
+    #
+    # While ``amount_unverifiable``, ``gross_amount_cents`` still
+    # holds the AGREED figure — left untouched deliberately so a
+    # retry can carry it through — which is the wrong number to
+    # refund against: nobody has confirmed Stripe actually collected
+    # that much. A *confirmed* mismatch is not caught here: by the
+    # time that reason is recorded, ``gross_amount_cents`` has already
+    # been rewritten to the amount actually collected, so refunding
+    # against it is accurate and is one of the two ways an
+    # administrator resolves it.
+    from app.services import fulfilment_block_reasons as _fbr
+
+    if txn.fulfilment_blocked_reason == _fbr.TEMPORARY_AMOUNT_UNVERIFIABLE:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Fresh Collective has not yet confirmed the amount "
+                "Stripe collected for this payment, so it cannot be "
+                "refunded from here yet. This resolves on its own "
+                "shortly."
+            ),
+        )
+
     # Reason must be a known enum value; note is free-text.
     try:
         reason_enum = RefundOperationReason(body.reason)
@@ -492,6 +523,11 @@ def creator_refund_payment(
 REFUND_BLOCKED_REASONS: dict[str, str] = {
     "not_stripe": "Only Stripe payments can be refunded here.",
     "not_refundable_status": "This payment is not in a refundable state.",
+    "amount_unverified": (
+        "Fresh Collective has not yet confirmed the amount Stripe "
+        "collected for this payment, so a refund is not available "
+        "from here yet. This resolves on its own shortly."
+    ),
     "nothing_left": "This payment has already been fully refunded.",
     "payout_not_applicable": (
         "This Collective's payouts are handled outside Fresh Collective's "
@@ -525,6 +561,7 @@ def refund_eligibility(txn, *, actor_is_admin: bool) -> tuple[bool, str | None]:
     being a bundle.
     """
     from app.models.payment import PaymentProvider, PaymentTransactionStatus
+    from app.services import fulfilment_block_reasons as _fbr
 
     if txn.payment_provider != PaymentProvider.stripe:
         return False, "not_stripe"
@@ -533,6 +570,29 @@ def refund_eligibility(txn, *, actor_is_admin: bool) -> tuple[bool, str | None]:
         PaymentTransactionStatus.partially_refunded,
     ):
         return False, "not_refundable_status"
+
+    # F8 — refusing to refund against an unverified figure.
+    #
+    # While ``fulfilment_blocked_reason`` is ``amount_unverifiable``,
+    # ``gross_amount_cents`` still holds the AGREED amount — left
+    # untouched deliberately, because inventing a collected figure
+    # would be worse than carrying the agreed one through a retry.
+    # That is the right call for fulfilment, and the wrong one for a
+    # refund ceiling: ``status`` is already ``succeeded`` at this
+    # point, so without this check an administrator could refund up
+    # to an amount nobody has confirmed Stripe actually collected,
+    # possibly more than arrived.
+    #
+    # A *confirmed* mismatch (``amount_mismatch``) is deliberately NOT
+    # caught here. By the time that reason is recorded,
+    # ``gross_amount_cents`` has already been rewritten to the amount
+    # actually collected — refunding against it is accurate, and is
+    # one of the two ways an administrator resolves the mismatch.
+    if _fbr.is_temporary(txn.fulfilment_blocked_reason) and (
+        txn.fulfilment_blocked_reason == _fbr.TEMPORARY_AMOUNT_UNVERIFIABLE
+    ):
+        return False, "amount_unverified"
+
     remaining = (txn.gross_amount_cents or 0) - (txn.refunded_amount_cents or 0)
     if remaining <= 0:
         return False, "nothing_left"

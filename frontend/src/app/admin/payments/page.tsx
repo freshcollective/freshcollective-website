@@ -717,6 +717,11 @@ function TransactionsTable({ rows, blockedRefs }: { rows: LedgerRow[]; blockedRe
 
 function TransactionRow({ row, first, blockedRefs }: { row: LedgerRow; first: boolean; blockedRefs: BlockedRefs }) {
   const item = row.pathway_title ?? row.space_name ?? itemFallback(row.transaction_type)
+  // F8 — while unverifiable, the Gross figure is the agreed amount,
+  // not a confirmed collected one. Marked here rather than only in
+  // the Fulfilment cell, because the Gross column is where a reader
+  // would otherwise take it as fact.
+  const unverified = blockedRefs[row.id]?.reason === 'amount_unverifiable'
   return (
     <tr
       className="transition-colors hover:bg-slate-50/60"
@@ -745,6 +750,15 @@ function TransactionRow({ row, first, blockedRefs }: { row: LedgerRow; first: bo
       </td>
       <td className="px-4 py-3.5 align-top whitespace-nowrap tabular-nums text-[13px]" style={{ color: INK }}>
         {fmtMoney(row.gross_amount_cents, row.currency)}
+        {unverified && (
+          <span
+            className="ml-1 text-[10.5px] font-normal"
+            style={{ color: INK_MUTED }}
+            title="Stripe has not confirmed this amount yet — this is the agreed purchase figure, not a verified collected one."
+          >
+            (unverified)
+          </span>
+        )}
       </td>
       <td className="px-4 py-3.5 align-top whitespace-nowrap tabular-nums text-[13px]" style={{ color: WM_HUE.teal.text }}>
         {fmtMoney(row.platform_fee_cents, row.currency)}
@@ -771,6 +785,7 @@ function TransactionRow({ row, first, blockedRefs }: { row: LedgerRow; first: bo
 
 function TransactionMobileRow({ row, first, blockedRefs }: { row: LedgerRow; first: boolean; blockedRefs: BlockedRefs }) {
   const item = row.pathway_title ?? row.space_name ?? itemFallback(row.transaction_type)
+  const unverified = blockedRefs[row.id]?.reason === 'amount_unverifiable'
   return (
     <div
       className="px-5 py-4"
@@ -800,6 +815,14 @@ function TransactionMobileRow({ row, first, blockedRefs }: { row: LedgerRow; fir
       <div className="mt-2 flex items-baseline justify-between gap-3">
         <span className="text-[12.5px]" style={{ color: INK_MUTED }}>
           Gross <span className="tabular-nums" style={{ color: INK }}>{fmtMoney(row.gross_amount_cents, row.currency)}</span>
+          {unverified && (
+            <span
+              className="font-normal"
+              title="Stripe has not confirmed this amount yet — this is the agreed purchase figure, not a verified collected one."
+            >
+              {' '}(unverified)
+            </span>
+          )}
           {(row.refunded_amount_cents ?? 0) > 0 && (
             <>
               {' · '}

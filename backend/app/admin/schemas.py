@@ -76,6 +76,20 @@ class AdminPaymentSummary(BaseModel):
     pending_count: int
     failed_count: int
 
+    # F8 — blocked rows (money collected, not delivered — an amount
+    # mismatch, or still unverified) are excluded from every total
+    # above rather than counted as settled revenue, because a
+    # confirmed mismatch carries the amount actually collected, which
+    # may be in a currency the totals above are not grouped by. This
+    # keeps them from silently distorting an AUD figure, without
+    # guessing an exchange rate or regrouping the totals by currency.
+    #
+    # Deliberately visible rather than simply dropped: a reader must
+    # be able to tell "lower revenue than last period" from "some
+    # transactions are excluded pending resolution".
+    blocked_transactions_excluded: int = 0
+    blocked_gross_excluded_cents: int = 0
+
 
 class PaymentTransactionOut(BaseModel):
     model_config = {"from_attributes": True}
@@ -373,6 +387,12 @@ class AdminPlatformOverview(BaseModel):
     # Revenue (succeeded member-purchase transactions)
     total_gross_cents: int
     succeeded_transactions: int
+    #: F8 — succeeded transactions excluded from every revenue figure
+    #: above because they are ``fulfilment_status='blocked'``: money
+    #: collected, not delivered. Visible here so a lower total reads
+    #: as "some transactions are excluded pending resolution" rather
+    #: than as a real revenue drop, and never silently.
+    blocked_transactions_excluded: int = 0
     # Stage 2 (Mother World redesign) additions ------------------------------
     upcoming_gatherings: int = 0
     total_gross_cents_today: int = 0
@@ -765,6 +785,14 @@ class AdminRevenueSummary(BaseModel):
     succeeded_transactions: int
     refunded_transactions: int
     failed_transactions: int
+    #: F8 — succeeded member-purchase transactions excluded from
+    #: Platform Fee Revenue, Gross Sales and Creator Earnings above
+    #: because ``fulfilment_status='blocked'``: money collected, not
+    #: delivered, and — for a confirmed mismatch — possibly in a
+    #: currency these totals are not grouped by. Surfaced rather than
+    #: dropped silently, mirroring ``pending_payout_cents``'s existing
+    #: exclusion of the same rows.
+    blocked_transactions_excluded: int = 0
 
 
 # ---------------------------------------------------------------------------

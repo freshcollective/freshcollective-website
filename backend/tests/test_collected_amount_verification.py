@@ -857,3 +857,106 @@ class TestRetriesCannotDuplicateOrPreemptVerification:
         txn = _reread(db, purchase)
         assert txn.fulfilment_status == PaymentFulfilmentStatus.blocked
         assert txn.fulfilment_blocked_reason == "amount_unverifiable"
+
+
+class TestBlockedRowsDoNotDistortRevenueAggregates:
+    """The review's currency-distortion concern, generalised.
+
+    A confirmed F8 mismatch writes the amount *actually collected* —
+    correct for every figure that reads it — but it also means such a
+    row can carry a currency this dashboard's totals do not group by.
+    Rather than add currency grouping (a reporting redesign, out of
+    scope), every aggregate that read a blocked row as settled money
+    now excludes it outright. That is correct independent of currency
+    — a blocked row is money collected, not delivered — and it is
+    what actually prevents the distortion: the only way a "confirmed
+    non-AUD" figure reaches ``gross_amount_cents`` is through this
+    exact branch, and it is always blocked.
+
+    Excluded, not dropped: each surface also reports a count so a
+    lower total reads as "something is excluded pending resolution"
+    rather than as a silent revenue drop.
+    """
+
+    def _admin(self, make_user):
+        return make_user(role="admin")
+
+    def test_payment_summary_excludes_a_mismatch(
+        self, db, purchase, make_user,
+    ):
+        from app.admin.routes import get_admin_payment_summary
+
+        _deliver(db, purchase, amount=1500)
+        admin = self._admin(make_user)
+        summary = get_admin_payment_summary(_=admin, db=db)
+
+        assert summary.blocked_transactions_excluded >= 1
+        # And the collected 1500 cents is not hiding inside the total.
+        assert summary.total_gross_amount_cents < 1500 or (
+            summary.total_gross_amount_cents == 0
+        )
+
+    def test_payment_summary_excludes_an_unverifiable_row(
+        self, db, purchase, make_user,
+    ):
+        from app.admin.routes import get_admin_payment_summary
+
+        with pytest.raises(RuntimeError):
+            _deliver(db, purchase, omit_amount=True)
+        admin = self._admin(make_user)
+        summary = get_admin_payment_summary(_=admin, db=db)
+
+        assert summary.blocked_transactions_excluded >= 1
+
+    def test_a_correctly_fulfilled_purchase_is_still_counted(
+        self, db, purchase, make_user,
+    ):
+        """The safeguard must not swallow ordinary revenue."""
+        from app.admin.routes import get_admin_payment_summary
+
+        _deliver(db, purchase)
+        admin = self._admin(make_user)
+        summary = get_admin_payment_summary(
+            _=admin, db=db, creator_user_id=purchase.txn.creator_user_id,
+        )
+        assert summary.succeeded_count >= 1
+        assert summary.blocked_transactions_excluded == 0
+
+    def test_platform_overview_excludes_a_mismatch(
+        self, db, purchase, make_user,
+    ):
+        from app.admin.routes import get_platform_overview
+
+        _deliver(db, purchase, amount=1500)
+        admin = self._admin(make_user)
+        overview = get_platform_overview(_=admin, db=db)
+        assert overview.blocked_transactions_excluded >= 1
+
+    def test_revenue_summary_excludes_a_mismatch(
+        self, db, purchase, make_user,
+    ):
+        from app.admin.routes import get_revenue_summary
+
+        _deliver(db, purchase, amount=1500)
+        admin = self._admin(make_user)
+        summary = get_revenue_summary(_=admin, db=db)
+        assert summary.blocked_transactions_excluded >= 1
+
+    def test_revenue_by_creator_excludes_a_mismatch_for_that_creator(
+        self, db, purchase, make_user,
+    ):
+        """The per-creator table specifically — checked because it is
+        a separate query, not a view over the summary above."""
+        from app.admin.routes import get_revenue_by_creator
+
+        creator_id = purchase.txn.creator_user_id
+        _deliver(db, purchase, amount=1500)
+        admin = self._admin(make_user)
+        rows = get_revenue_by_creator(_=admin, db=db)
+        mine = next(
+            (r for r in rows if r.creator_id == creator_id), None,
+        )
+        # Either absent (no OTHER revenue to report) or present with
+        # the mismatched money excluded from its gross figure.
+        if mine is not None:
+            assert mine.total_gross_sales_cents < 1500

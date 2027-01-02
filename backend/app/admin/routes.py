@@ -916,7 +916,22 @@ def _compute_payment_summary(
             q = q.filter(PaymentTransaction.stripe_mode == stripe_mode)
         return q
 
-    succeeded = _base_q({PaymentTransactionStatus.succeeded}).all()
+    succeeded_all = _base_q({PaymentTransactionStatus.succeeded}).all()
+    # F8 — a blocked row is money collected, not money delivered, and
+    # never counted here as settled revenue. This is also what keeps
+    # a confirmed amount-mismatch row (which carries the amount
+    # ACTUALLY collected, possibly in a different currency than this
+    # platform-wide figure assumes) from silently distorting it — the
+    # exclusion is correct regardless of currency, so no currency
+    # logic is needed to get the protection.
+    succeeded = [
+        r for r in succeeded_all
+        if r.fulfilment_status != PaymentFulfilmentStatus.blocked
+    ]
+    blocked = [
+        r for r in succeeded_all
+        if r.fulfilment_status == PaymentFulfilmentStatus.blocked
+    ]
     total_gross = sum(r.gross_amount_cents for r in succeeded)
     total_fee = sum(r.platform_fee_cents for r in succeeded)
     total_net = sum(r.net_creator_amount_cents or 0 for r in succeeded)
@@ -941,6 +956,11 @@ def _compute_payment_summary(
         disputed_count=sum(1 for r in all_rows if r.status == PaymentTransactionStatus.disputed),
         pending_count=sum(1 for r in all_rows if r.status == PaymentTransactionStatus.pending),
         failed_count=sum(1 for r in all_rows if r.status == PaymentTransactionStatus.failed),
+        blocked_transactions_excluded=len(blocked),
+        # Not currency-grouped, deliberately: this is a visibility
+        # count, not a second revenue total, so it does not need the
+        # grouping this fix is explicitly avoiding.
+        blocked_gross_excluded_cents=sum(r.gross_amount_cents for r in blocked),
     )
 
 
@@ -1620,11 +1640,22 @@ def get_platform_overview(
         .scalar() or 0
     )
 
+    # F8 — a blocked row is money collected, not delivered, so it is
+    # never counted as settled revenue here. This also keeps a
+    # confirmed amount-mismatch row — which carries the amount
+    # ACTUALLY collected, possibly in a currency this platform-wide
+    # total does not group by — from silently distorting it. The
+    # exclusion is correct independent of currency, so no currency
+    # grouping is needed to get the protection.
+    _not_blocked = (
+        PaymentTransaction.fulfilment_status != PaymentFulfilmentStatus.blocked
+    )
     succeeded_transactions = (
         db.query(func.count(PaymentTransaction.id))
         .filter(
             PaymentTransaction.status == PaymentTransactionStatus.succeeded,
             PaymentTransaction.transaction_type.in_([t.value for t in _MEMBER_TXN_TYPES]),
+            _not_blocked,
         )
         .scalar() or 0
     )
@@ -1633,6 +1664,16 @@ def get_platform_overview(
         .filter(
             PaymentTransaction.status == PaymentTransactionStatus.succeeded,
             PaymentTransaction.transaction_type.in_([t.value for t in _MEMBER_TXN_TYPES]),
+            _not_blocked,
+        )
+        .scalar() or 0
+    )
+    blocked_transactions_excluded = (
+        db.query(func.count(PaymentTransaction.id))
+        .filter(
+            PaymentTransaction.status == PaymentTransactionStatus.succeeded,
+            PaymentTransaction.transaction_type.in_([t.value for t in _MEMBER_TXN_TYPES]),
+            PaymentTransaction.fulfilment_status == PaymentFulfilmentStatus.blocked,
         )
         .scalar() or 0
     )
@@ -1679,6 +1720,7 @@ def get_platform_overview(
         .filter(
             PaymentTransaction.status == PaymentTransactionStatus.succeeded,
             PaymentTransaction.transaction_type.in_([t.value for t in _MEMBER_TXN_TYPES]),
+            _not_blocked,
             _settled >= start_of_day,
         )
         .scalar() or 0
@@ -1688,6 +1730,7 @@ def get_platform_overview(
         .filter(
             PaymentTransaction.status == PaymentTransactionStatus.succeeded,
             PaymentTransaction.transaction_type.in_([t.value for t in _MEMBER_TXN_TYPES]),
+            _not_blocked,
             _settled >= seven_days_ago,
         )
         .scalar() or 0
@@ -1778,6 +1821,7 @@ def get_platform_overview(
         pending_invitations=pending_invitations,
         total_gross_cents=total_gross_cents,
         succeeded_transactions=succeeded_transactions,
+        blocked_transactions_excluded=blocked_transactions_excluded,
         upcoming_gatherings=upcoming_gatherings,
         total_gross_cents_today=total_gross_cents_today,
         total_gross_cents_7d=total_gross_cents_7d,
@@ -3263,6 +3307,13 @@ def _compute_revenue_summary(
     # Platform-owned rows (creator_user_id IS NULL) contribute zero
     # here because their entire retained gross flows to FC via the
     # platform_owned_retained bucket below.
+    # F8 — excludes ``fulfilment_status='blocked'`` rows, the same
+    # safeguard ``pending_payout`` below already applies: money
+    # collected, not delivered, should not inflate a revenue figure,
+    # and a confirmed mismatch carries the amount ACTUALLY collected,
+    # possibly in a currency this total does not group by. The
+    # exclusion protects the figure regardless of currency, without
+    # any currency-grouping logic.
     third_party_fee_revenue = int(
         _mode_filter(
             db.query(func.sum(_retained(
@@ -3274,6 +3325,8 @@ def _compute_revenue_summary(
                     [t.value for t in _MEMBER_TXN_TYPES],
                 ),
                 PaymentTransaction.creator_user_id.isnot(None),
+                PaymentTransaction.fulfilment_status
+                != PaymentFulfilmentStatus.blocked,
             )
         ).scalar() or 0
     )
@@ -3291,6 +3344,8 @@ def _compute_revenue_summary(
                     [t.value for t in _MEMBER_TXN_TYPES],
                 ),
                 PaymentTransaction.creator_user_id.is_(None),
+                PaymentTransaction.fulfilment_status
+                != PaymentFulfilmentStatus.blocked,
             )
         ).scalar() or 0
     )
@@ -3310,6 +3365,24 @@ def _compute_revenue_summary(
                 PaymentTransaction.transaction_type.in_(
                     [t.value for t in _MEMBER_TXN_TYPES],
                 ),
+                # F8 — same safeguard as above: excludes blocked rows
+                # so a confirmed mismatch's actually-collected figure,
+                # possibly in another currency, cannot distort this.
+                PaymentTransaction.fulfilment_status
+                != PaymentFulfilmentStatus.blocked,
+            )
+        ).scalar() or 0
+    )
+    blocked_revenue_excluded = int(
+        _mode_filter(
+            db.query(func.count(PaymentTransaction.id))
+            .filter(
+                PaymentTransaction.status.in_(money_statuses),
+                PaymentTransaction.transaction_type.in_(
+                    [t.value for t in _MEMBER_TXN_TYPES],
+                ),
+                PaymentTransaction.fulfilment_status
+                == PaymentFulfilmentStatus.blocked,
             )
         ).scalar() or 0
     )
@@ -3330,6 +3403,9 @@ def _compute_revenue_summary(
                 ),
                 PaymentTransaction.creator_user_id.isnot(None),
                 PaymentTransaction.net_creator_amount_cents.isnot(None),
+                # F8 — same safeguard.
+                PaymentTransaction.fulfilment_status
+                != PaymentFulfilmentStatus.blocked,
             )
         ).scalar() or 0
     )
@@ -3419,6 +3495,7 @@ def _compute_revenue_summary(
         succeeded_transactions=succeeded_count,
         refunded_transactions=refunded_count,
         failed_transactions=failed_count,
+        blocked_transactions_excluded=blocked_revenue_excluded,
     )
 
 
@@ -3771,6 +3848,12 @@ def get_revenue_by_creator(
         return q
 
     # Member sales by creator_user_id (gross, FC fee, creator net)
+    #
+    # F8 — excludes ``fulfilment_status='blocked'``, the same
+    # safeguard ``pending_rows`` below already applies: money
+    # collected, not delivered, is not revenue yet, and a confirmed
+    # mismatch carries the amount ACTUALLY collected, possibly in a
+    # currency this per-creator total does not group by.
     member_sales = (
         _mf(
             db.query(
@@ -3783,6 +3866,8 @@ def get_revenue_by_creator(
                 PaymentTransaction.status == succeeded,
                 PaymentTransaction.transaction_type.in_([t.value for t in _MEMBER_TXN_TYPES]),
                 PaymentTransaction.creator_user_id.isnot(None),
+                PaymentTransaction.fulfilment_status
+                != PaymentFulfilmentStatus.blocked,
             )
         )
         .group_by(PaymentTransaction.creator_user_id)

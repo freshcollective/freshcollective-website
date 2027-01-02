@@ -46,6 +46,14 @@ export interface RefundGateRow {
   payout_status: string
   payout_model?: string | null
   connect?: { status: string } | null
+  /** F8. While this is ``'amount_unverifiable'``, ``gross_amount_cents``
+   *  still holds the agreed figure — deliberately, so a retry can
+   *  carry it through — which makes it the wrong number to refund
+   *  against: nobody has confirmed Stripe collected that much. The
+   *  backend's ``can_refund`` already reflects this; this fallback
+   *  exists only for a payload served by a build old enough to lack
+   *  that field, and must agree with it. */
+  fulfilment_blocked_reason?: string | null
 }
 
 /** Connect states where the creator's share has left Fresh Collective.
@@ -77,6 +85,7 @@ export function canRefundRow(
 ): boolean {
   if (row.payment_provider !== 'stripe') return false
   if (row.status !== 'succeeded' && row.status !== 'partially_refunded') return false
+  if (row.fulfilment_blocked_reason === 'amount_unverifiable') return false
   if (row.gross_amount_cents - row.refunded_amount_cents <= 0) return false
 
   if (isConnectRow(row)) {
