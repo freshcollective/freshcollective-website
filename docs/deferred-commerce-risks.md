@@ -658,9 +658,29 @@ fixed, so the auto-reopen condition above is moot.
   - Reconciliation check 2 returns no *new* `test`-mode $0 rows after
     the fix ships; existing mislabelled rows are a separate,
     explicitly-approved backfill decision, not part of this fix.
-- **Status.** `reachable`.
+
+### Remediation, Phase 3 — 2 Jan 2027 · `b04a4fe`
+
+**Closed.** `stripe_mode=settings.stripe_mode` — the derivation every
+other transaction-creating site in the codebase already uses.
+Confirmed by test: access, allowances and the A$0 invariant hold
+identically under a simulated live key; editing grant metadata and an
+unrelated later grant never rewrite an already-recorded row's mode.
+
+- **Historical records are untouched by construction.** The fix
+  changes what NEW rows are stamped with; nothing in this change
+  reads or rewrites a row already on disk. Identifying which
+  historical rows are affected is a **read-only** question —
+  `WHERE payment_provider = 'manual' AND stripe_mode = 'test'`
+  — and any correction to them is an explicitly separate decision not
+  authorised by this entry. Not inferred that a zero-amount historical
+  row belongs in live mode merely because it is zero: a genuinely
+  test-mode grant (made during a rehearsal, a demo, a support
+  investigation) is zero for the same reason a live one is, and the
+  amount alone cannot tell the two apart.
+- **Status.** `closed`.
 - **Commit references.** Identified in the Commerce Integrity Review,
-  2 Jan 2027.
+  2 Jan 2027. Remediated `b04a4fe` (2 Jan 2027).
 
 ---
 
@@ -690,9 +710,44 @@ fixed, so the auto-reopen condition above is moot.
   cannot enter the system at all; a count of existing non-zero rows
   recorded (expected zero or a small handful) before the refusal
   ships.
-- **Status.** `deferred (accepted)`.
+
+### Remediation, Phase 3 — 2 Jan 2027 · `89948c0`
+
+**Closed.** No longer deferred: brought forward into Phase 3 and
+fixed.
+
+`services.schedule_validation.reject_unsupported_upfront_amount`,
+called from all six creation/update call sites across the three
+creator surfaces (legacy Pathway route, generic Commerce schedule
+route, Gathering-Series wrapper), independent of schedule type and
+of publish status. `None` and `0` are accepted; any other value is
+refused with 422.
+
+- **A design mistake caught by its own test, not by inspection.** The
+  first draft validated the schedule's *merged* post-update value
+  unconditionally — matching the pattern the existing
+  recurring-installments checks use for `status`. For THIS field that
+  was wrong: it refused every unrelated edit (a rename, a note
+  correction) to a row that already carried a legacy non-zero figure,
+  directly against the approved outcome that legacy configurations
+  may be corrected "without requiring unrelated changes" — and its
+  necessary mirror, that an unrelated change must not be blocked by a
+  value nobody touched. Fixed to validate only when the request
+  itself sets the field.
+- **Existing active agreements are not silently altered.** The check
+  runs on the incoming payload before anything is persisted, never
+  rewrites a stored value on its own, and a refused update leaves the
+  whole row — not only the one field — exactly as it was. Confirmed
+  by test.
+- **The outstanding count has not been run.** "A count of existing
+  non-zero rows... before the refusal ships" needs production
+  database access. Read-only and unexecuted — see F5's closure for
+  the identical dependency and the identical caution about inferring
+  an environment from an amount.
+- **Status.** `closed` (was `deferred (accepted)`; brought forward and
+  fixed in Phase 3).
 - **Commit references.** Identified in the Commerce Integrity Review,
-  2 Jan 2027.
+  2 Jan 2027. Remediated `89948c0` (2 Jan 2027).
 
 ---
 
@@ -926,9 +981,28 @@ Fresh Collective never received.
   `assert txn.stripe_mode == settings.stripe_mode`, closing F5 in the
   same pass); duplicate-grant refusal; archived-Option refusal; the
   edit and cancel siblings.
-- **Status.** `reachable`.
+
+### Remediation, Phase 3 — 2 Jan 2027 · `b04a4fe`
+
+**Closed.** 40 route-level tests against real database rows, covering
+every bullet this entry named plus the items added to the Phase 3
+brief: cross-Collective isolation, historical attendance/booking
+integrity on cancellation, failed-operation/safe-retry behaviour, and
+explicit proof that complimentary grants cannot reach Stripe, cannot
+create a payout obligation, and are excluded from both the creator's
+own Payments received list and the admin per-creator revenue query.
+
+One finding recorded rather than silently fixed: a **draft** Payment
+Option is currently grantable through this endpoint — the route
+refuses only `archived` explicitly, with no additional check for
+`draft`. Pinned as the documented existing behaviour; introducing a
+new restriction here was outside this phase's scope (coverage for the
+existing mechanism, not a new product decision) and is left for a
+future pass if a creator-facing need for it emerges.
+
+- **Status.** `closed`.
 - **Commit references.** Identified in the Commerce Integrity Review,
-  2 Jan 2027.
+  2 Jan 2027. Remediated `b04a4fe` (2 Jan 2027).
 
 ---
 
@@ -971,6 +1045,43 @@ substitutes for it.
 
 ---
 
+## Phase 3 verification — the EMBODY refund action
+
+2 Jan 2027, investigated rather than fixed, no code change authorised
+or made.
+
+A creator reported every historical EMBODY transaction missing its
+Refund action in Creator Studio → Payments received, raised alongside
+the question of whether Phase 2's `amount_unverifiable` guard was
+responsible.
+
+**Ruled out by code inspection.** That guard fires only inside the
+mismatch branch of `_handle_checkout_completed`, which an
+already-`applied` transaction can never re-enter — the idempotency
+check above it returns immediately. A historical, long-fulfilled
+purchase was never touched by it and cannot be touched by it now.
+`git diff` across every Phase 2 commit confirms `_payout_gate_action`
+and the `payout_status`/`payout_model` logic it reads were never
+modified — the only change to `creator_refund_payment` in this phase
+is the new, narrowly-scoped `amount_unverifiable` early-return, pinned
+separately in `test_collected_amount_verification.py` as
+`TestTheGuardDoesNotSuppressOrdinaryRefunds`.
+
+**Most likely cause, pre-existing and unrelated to any Phase 1/2/3
+work:** `payout_settled` (`refund_eligibility` refuses outright for a
+non-admin viewer once `payout_status == paid`) or `payout_not_
+applicable` — both existing, unchanged refusal reasons, both already
+surfaced to the creator via the `refund_blocked_reason` tooltip on the
+"Refund unavailable" label next to the row. Series completion is not
+a direct code dependency anywhere in the gate; the correlation is
+timing — a finished term's revenue has usually already been through a
+manual payout batch by the time the term ends.
+
+**Closure:** no code change. Checkable without database access by
+hovering the tooltip on an affected EMBODY row.
+
+---
+
 ## Testing improvements
 
 Not commerce risks. Recorded here because they were found while
@@ -993,6 +1104,23 @@ closing one and would otherwise be forgotten.
   instruction was not to fix unrelated tests, and the failure mode is
   a false red rather than a missed defect.
 - **Status.** `open, deferred`.
+
+---
+
+## Carried forward to Phase 4
+
+- **Confirm that resolving a non-AUD blocked transaction cannot cause
+  its amount to be combined incorrectly with AUD financial
+  aggregates.** Raised during Phase 3 review; not investigated or
+  implemented here — explicitly deferred to Phase 4 by instruction.
+  Context: Phase 2's currency-distortion safeguard (F8) excludes a
+  `blocked` row from every revenue aggregate outright, which is why
+  no currency-grouping logic exists today. The open question for
+  Phase 4 is the *other* side of that — once an administrator
+  resolves a non-AUD mismatch (by delivering the purchase or
+  otherwise un-blocking it), does it re-enter an AUD-only aggregate
+  correctly, or does resolution itself need a currency check the
+  exclusion never required.
 
 ---
 
