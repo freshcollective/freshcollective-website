@@ -98,6 +98,11 @@ _NON_MERGE_SAMPLES: dict[str, Any] = {
     "repair_url":        "https://example.test/purchases/sample",
     "retry_url":         "https://example.test/offers/sample",
     "billing_url":       "https://example.test/creator-studio/billing",
+    # Creator Studio → People, where both the member list and the
+    # access-request queue live. A non-merge key like every other URL
+    # here: the destination is fixed by the product, not substituted
+    # per recipient, so it is not something an admin edits.
+    "people_url":        "https://example.test/creator-studio/people",
     "first_name":        "Ada",
     "is_fresh_creator":  False,
     "was_reactivated":   False,

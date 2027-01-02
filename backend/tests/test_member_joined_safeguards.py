@@ -36,6 +36,7 @@ from app.auth.dependencies import (
     get_verified_current_user,
 )
 from app.comms.categories import (
+    CATEGORY_COLLECTIVE_MANAGEMENT,
     CATEGORY_COMMUNITY,
     CHANNEL_EMAIL_TRANSACTIONAL,
     CHANNEL_IN_APP,
@@ -111,6 +112,42 @@ def _events(db, space_id, event_type=JOINED) -> list[CommunicationEvent]:
         )
         .all()
     )
+
+
+class _NoClose:
+    """Keeps the routing wrapper and the in-app provider from tearing
+    down the test's SAVEPOINT when they close their own session."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def close(self):
+        pass
+
+
+def _route_in_session(db, event_id: str) -> None:
+    """Route inside the test's session rather than a fresh one.
+
+    ``schedule_routing_if_needed`` runs synchronously without a
+    BackgroundTasks and opens its own ``SessionLocal``, which cannot
+    see SAVEPOINT-scoped rows. Same harness as
+    ``test_member_joined_notification.py``.
+    """
+    from app.comms.providers import get as _get_provider
+
+    inapp = _get_provider("in_app")
+    original = inapp._session_factory
+    inapp._session_factory = lambda: _NoClose(db)
+    patcher = patch("app.comms.rollout.SessionLocal", return_value=_NoClose(db))
+    patcher.start()
+    try:
+        _route_event_bg(event_id, "live")
+    finally:
+        patcher.stop()
+        inapp._session_factory = original
 
 
 def _paid_space(db, make_space, owner, **kw):
@@ -466,7 +503,7 @@ class TestPreferences:
         user = make_user(role="creator")
         priority, _locked, origin = get_effective_preference(
             db, user_id=user.id,
-            category_key=CATEGORY_COMMUNITY, channel=channel,
+            category_key=CATEGORY_COLLECTIVE_MANAGEMENT, channel=channel,
         )
         assert origin == "default"
         assert priority != "silent"
@@ -485,37 +522,38 @@ class TestPreferences:
             set_preference,
         )
 
-        assert CATEGORY_COMMUNITY not in locked_categories_for_channel(
-            db, channel=channel,
+        assert CATEGORY_COLLECTIVE_MANAGEMENT not in (
+            locked_categories_for_channel(db, channel=channel)
         )
         user = make_user(role="creator")
         set_preference(
-            db, user_id=user.id, category_key=CATEGORY_COMMUNITY,
+            db, user_id=user.id, category_key=CATEGORY_COLLECTIVE_MANAGEMENT,
             channel=channel, priority="silent",
         )
         priority, _locked, origin = get_effective_preference(
             db, user_id=user.id,
-            category_key=CATEGORY_COMMUNITY, channel=channel,
+            category_key=CATEGORY_COLLECTIVE_MANAGEMENT, channel=channel,
         )
         assert priority == "silent"
         assert origin == "override"
 
     def test_an_explicit_choice_survives(self, db, make_user):
         """§5: defaulting to enabled must not override an explicit
-        choice. Somebody who already silenced community email keeps
-        it silenced — the new event joins an existing category rather than
-        introducing one that would need a fresh default."""
+        choice. Somebody who silences creator-management email keeps it
+        silenced — the default applies only where no row exists."""
         from app.comms.preferences import get_effective_preference, set_preference
 
         user = make_user(role="creator")
         set_preference(
-            db, user_id=user.id, category_key=CATEGORY_COMMUNITY,
+            db, user_id=user.id,
+            category_key=CATEGORY_COLLECTIVE_MANAGEMENT,
             channel=CHANNEL_EMAIL_TRANSACTIONAL, priority="silent",
         )
         db.flush()
 
         priority, _locked, _origin = get_effective_preference(
-            db, user_id=user.id, category_key=CATEGORY_COMMUNITY,
+            db, user_id=user.id,
+            category_key=CATEGORY_COLLECTIVE_MANAGEMENT,
             channel=CHANNEL_EMAIL_TRANSACTIONAL,
         )
         assert priority == "silent"
@@ -523,9 +561,81 @@ class TestPreferences:
     def test_a_suppressed_recipient_is_not_emailed(
         self, db, make_space, make_user,
     ):
-        """A creator who silenced community email still gets the
+        """A creator who silences the management email still gets the
         in-app notification. Asserted end to end, because the decision
-        is made in the routing layer rather than by the resolver."""
+        is made in the routing layer rather than by the resolver — and
+        the two channels are independent, which is half the point of
+        giving this its own category."""
+        from app.comms.preferences import set_preference
+
+        owner = make_user(role="creator", name="Ada Owner")
+        space = make_space(creator=owner, name="EMBODY")
+        db.add(SpaceMembership(
+            id=_uid("sm"), user_id=owner.id, space_id=space.id,
+            role=SpaceRole.creator, status=SpaceMembershipStatus.active,
+        ))
+        db.flush()
+        set_preference(
+            db, user_id=owner.id,
+            category_key=CATEGORY_COLLECTIVE_MANAGEMENT,
+            channel=CHANNEL_EMAIL_TRANSACTIONAL, priority="silent",
+        )
+        db.flush()
+
+        event = emit_member_joined(
+            db, space=space, member=make_user(), join_source="joined",
+        )
+        db.flush()
+
+        _route_in_session(db, event.id)
+
+        intents = (
+            db.query(CommunicationIntent)
+            .filter(CommunicationIntent.event_id == event.id)
+            .all()
+        )
+        by_channel = {i.channel: i for i in intents}
+        assert CHANNEL_IN_APP in by_channel, (
+            "silencing email silenced the in-app notification too"
+        )
+        email = by_channel.get(CHANNEL_EMAIL_TRANSACTIONAL)
+        assert email is None or email.state != "sent", (
+            f"email was sent despite the preference: {email.state}"
+        )
+
+
+class TestTheTwoPreferencesAreIndependent:
+    """Migration 196 — the creator half and the member half.
+
+    Topic ``collective_updates`` used to map to category ``community``,
+    which also carries ``conversations``. One switch governed a post in
+    a channel you follow (you, as a member) and somebody joining a
+    Collective (you, as the person who runs it). These tests are what
+    stops them being recombined.
+    """
+
+    def test_arrivals_are_not_on_the_community_category(self):
+        from app.comms.categories import TOPIC_COLLECTIVE_UPDATES
+        from app.comms.registry import category_for_topic
+
+        assert category_for_topic(TOPIC_COLLECTIVE_UPDATES) == (
+            CATEGORY_COLLECTIVE_MANAGEMENT
+        )
+
+    def test_conversations_keep_the_community_category(self):
+        """The member half is untouched, so every member's existing
+        conversation preference means exactly what it meant before."""
+        from app.comms.categories import TOPIC_CONVERSATIONS
+        from app.comms.registry import category_for_topic
+
+        assert category_for_topic(TOPIC_CONVERSATIONS) == CATEGORY_COMMUNITY
+
+    def test_silencing_conversations_does_not_silence_arrivals(
+        self, db, make_space, make_user,
+    ):
+        """The defect the split fixes, asserted end to end: a creator
+        who silenced community email to stop conversation traffic now
+        still hears that somebody joined."""
         from app.comms.preferences import set_preference
 
         owner = make_user(role="creator", name="Ada Owner")
@@ -545,44 +655,75 @@ class TestPreferences:
             db, space=space, member=make_user(), join_source="joined",
         )
         db.flush()
+        _route_in_session(db, event.id)
 
-        class _NoClose:
-            def __init__(self, real):
-                self._real = real
-
-            def __getattr__(self, name):
-                return getattr(self._real, name)
-
-            def close(self):
-                pass
-
-        from app.comms.providers import get as _get_provider
-        inapp = _get_provider("in_app")
-        original = inapp._session_factory
-        inapp._session_factory = lambda: _NoClose(db)
-        patcher = patch(
-            "app.comms.rollout.SessionLocal", return_value=_NoClose(db),
+        email = next(
+            (
+                i for i in db.query(CommunicationIntent)
+                .filter(CommunicationIntent.event_id == event.id).all()
+                if i.channel == CHANNEL_EMAIL_TRANSACTIONAL
+            ),
+            None,
         )
-        patcher.start()
-        try:
-            _route_event_bg(event.id, "live")
-        finally:
-            patcher.stop()
-            inapp._session_factory = original
+        assert email is not None, "no email intent at all"
+        assert email.state == "sent", (
+            f"the community preference still suppressed an arrival: "
+            f"{email.state}"
+        )
 
-        intents = (
-            db.query(CommunicationIntent)
-            .filter(CommunicationIntent.event_id == event.id)
-            .all()
+    def test_silencing_arrivals_does_not_silence_conversations(
+        self, db, make_user,
+    ):
+        """And the other direction, so the independence is not
+        one-way."""
+        from app.comms.preferences import (
+            get_effective_preference, set_preference,
         )
-        by_channel = {i.channel: i for i in intents}
-        assert CHANNEL_IN_APP in by_channel, (
-            "silencing email silenced the in-app notification too"
+
+        user = make_user(role="creator")
+        set_preference(
+            db, user_id=user.id,
+            category_key=CATEGORY_COLLECTIVE_MANAGEMENT,
+            channel=CHANNEL_EMAIL_TRANSACTIONAL, priority="silent",
         )
-        email = by_channel.get(CHANNEL_EMAIL_TRANSACTIONAL)
-        assert email is None or email.state != "sent", (
-            f"email was sent despite the preference: {email.state}"
+        db.flush()
+
+        priority, _locked, origin = get_effective_preference(
+            db, user_id=user.id, category_key=CATEGORY_COMMUNITY,
+            channel=CHANNEL_EMAIL_TRANSACTIONAL,
         )
+        assert origin == "default"
+        assert priority != "silent"
+
+    def test_the_category_carries_nothing_financial_or_account(self):
+        """§2's last requirement. An optional, switchable category must
+        not hold a receipt or a security message — somebody turning it
+        off would be turning those off too."""
+        from app.comms.registry import (
+            category_for_topic, get_event_definition, registered_event_types,
+        )
+
+        on_it = sorted(
+            et for et in registered_event_types()
+            if category_for_topic(get_event_definition(et).topic)
+            == CATEGORY_COLLECTIVE_MANAGEMENT
+        )
+        assert on_it == [
+            "collective.access_request.received",
+            "collective.membership.joined",
+            "collective.membership.left",
+            "collective.membership.role_changed",
+        ], on_it
+
+    def test_the_purchase_notification_stays_on_purchases(self):
+        """Named explicitly because it is the one that carries money
+        and the one whose recipients §4 narrowed — it must not drift
+        into an optional category on the way."""
+        from app.comms.categories import CATEGORY_PURCHASES
+        from app.comms.registry import category_for_topic, get_event_definition
+
+        topic = get_event_definition("collective.purchase.received").topic
+        assert category_for_topic(topic) == CATEGORY_PURCHASES
 
 
 class TestTemplateAdministration:
@@ -623,3 +764,92 @@ class TestTemplateAdministration:
             text = r.text(slot.slot_id)
             assert text, f"{key}:{slot.slot_id} rendered empty"
             assert "{{" not in text, f"{key}:{slot.slot_id} left a merge field"
+
+
+# ---------------------------------------------------------------------------
+# §5 (Stage 1 review) — the wording, rendered
+# ---------------------------------------------------------------------------
+
+
+class TestTheRenderedEmails:
+    """Rendered through the admin preview path with synthetic data —
+    the same ``_render`` the World Management preview endpoint calls,
+    so what is asserted here is what an admin sees and what a creator
+    receives. Nothing is sent: ``_render`` returns strings.
+    """
+
+    KEYS = [
+        "collective.membership.joined.email_transactional",
+        "collective.access_request.received.email_transactional",
+    ]
+
+    def _render(self, db, key):
+        from app.admin.email_templates import _render as render, _require
+        from app.brand.email import email_logo_url
+
+        return render(_require(key), {}, {}, email_logo_url(db))
+
+    def test_the_arrival_wording(self, db):
+        subject, _html, text = self._render(db, self.KEYS[0])
+        assert subject == "Rosalind Franklin joined Still Water"
+        assert "Rosalind Franklin is now a member of Still Water." in text
+        assert (
+            "You can see everyone who has joined, and welcome them, "
+            "from People in Creator Studio." in text
+        )
+
+    def test_the_request_wording(self, db):
+        subject, _html, text = self._render(db, self.KEYS[1])
+        assert subject == "Rosalind Franklin asked to join Still Water"
+        assert (
+            "Rosalind Franklin has asked to join Still Water and is "
+            "waiting to hear back." in text
+        )
+        assert (
+            "You can approve or decline the request from People in "
+            "Creator Studio." in text
+        )
+
+    @pytest.mark.parametrize("key", KEYS)
+    def test_the_button_and_its_destination_survive_the_preview(self, db, key):
+        """``people_url`` is a non-merge sample like every other URL in
+        the preview context. Without it the template's ``if people_url``
+        drops the button, and an admin previewing the email would be
+        shown one that has no way to act on it."""
+        _subject, html, text = self._render(db, key)
+        assert "/creator-studio/people" in html
+        assert "/creator-studio/people" in text
+
+    @pytest.mark.parametrize("key", KEYS)
+    def test_nothing_assumes_gender_or_pronouns(self, db, key):
+        """The notification says what happened and names the person.
+        It never refers to them in the third person beyond their own
+        name, so there is no pronoun to get wrong."""
+        _subject, _html, text = self._render(db, key)
+        lowered = f" {text.lower()} "
+        for word in (
+            " he ", " she ", " him ", " her ", " hers ", " his ",
+            " himself ", " herself ",
+        ):
+            assert word not in lowered, f"{key} contains {word.strip()!r}"
+
+    @pytest.mark.parametrize("key", KEYS)
+    def test_the_preferences_link_is_offered(self, db, key):
+        """Both are optional, so both say so. The purchase email beside
+        them is locked and deliberately does not carry this."""
+        _subject, html, _text = self._render(db, key)
+        assert "preferences" in html.lower()
+
+    @pytest.mark.parametrize("key", KEYS)
+    def test_no_merge_field_is_left_unresolved(self, db, key):
+        _subject, html, text = self._render(db, key)
+        assert "{{" not in text
+        assert "{{" not in html
+
+    @pytest.mark.parametrize("key", KEYS)
+    def test_no_amount_appears(self, db, key):
+        """These are community messages on an optional category. A
+        figure in one would be both the wrong audience and the wrong
+        category."""
+        _subject, _html, text = self._render(db, key)
+        assert "$" not in text

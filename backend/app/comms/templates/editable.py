@@ -66,6 +66,12 @@ ALL_CLASSIFICATIONS = (EDITABLE, PARTIAL, SYSTEM)
 CATEGORY_ACCOUNT_LABEL = "Account"
 CATEGORY_GATHERINGS_LABEL = "Gatherings"
 CATEGORY_COMMUNITY_LABEL = "Community"
+#: The creator-facing half of what used to be "Community" — emails
+#: somebody receives because they *run* a Collective rather than
+#: because they belong to one. Mirrors the preference category of the
+#: same name (migration 196) so an admin editing a template and a
+#: creator adjusting a preference are looking at the same grouping.
+CATEGORY_COLLECTIVE_MANAGEMENT_LABEL = "Managing your Collectives"
 CATEGORY_MONEY_LABEL = "Purchases & billing"
 
 

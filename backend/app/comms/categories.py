@@ -141,6 +141,30 @@ CATEGORY_PLATFORM_UPDATES = "platform_updates"
 #: and is no longer a description of that default.
 CATEGORY_COLLECTIVE_WELCOME = "collective_welcome"
 
+#: Creator-facing Collective management — "Managing your Collectives".
+#:
+#: Carries topic ``collective_updates`` and therefore the four
+#: creator-facing membership events: somebody joined, somebody asked to
+#: join, somebody left, somebody's role changed.
+#:
+#: Its own category because ``collective_updates`` used to share
+#: ``community`` with ``conversations``, and those two are not the same
+#: kind of message. A post in a channel reaches me as a *member* of
+#: every Collective I belong to; an arrival reaches me as the person
+#: who *runs* one. A creator who silenced community email to stop
+#: conversation traffic also silenced every arrival notification.
+#:
+#: Deliberately a category and not a role dimension on the preference
+#: model: ``(user, category, channel)`` already expresses this, and
+#: adding ``role`` would redesign preferences to say what a category
+#: says. Same reasoning, and the same shape, as
+#: ``CATEGORY_COLLECTIVE_WELCOME`` above.
+#:
+#: Nothing financial or account-related belongs here — it is optional
+#: and switchable. ``collective.purchase.received`` stays on
+#: ``purchases``. See migration 196.
+CATEGORY_COLLECTIVE_MANAGEMENT = "collective_management"
+
 ALL_CATEGORIES = (
     CATEGORY_ACCOUNT,
     CATEGORY_SAFETY,
@@ -152,6 +176,7 @@ ALL_CATEGORIES = (
     CATEGORY_CREATOR_UPDATES,
     CATEGORY_PLATFORM_UPDATES,
     CATEGORY_COLLECTIVE_WELCOME,
+    CATEGORY_COLLECTIVE_MANAGEMENT,
 )
 
 
@@ -210,7 +235,11 @@ TOPIC_TO_CATEGORY: dict[str, str] = {
     TOPIC_ACCOUNT:            CATEGORY_ACCOUNT,
     TOPIC_SECURITY:           CATEGORY_ACCOUNT,
     TOPIC_CONVERSATIONS:      CATEGORY_COMMUNITY,
-    TOPIC_COLLECTIVE_UPDATES: CATEGORY_COMMUNITY,
+    # Remapped from ``community`` by migration 196 — see
+    # ``CATEGORY_COLLECTIVE_MANAGEMENT``. ``conversations`` above keeps
+    # ``community``, so every member's conversation preference is
+    # untouched.
+    TOPIC_COLLECTIVE_UPDATES: CATEGORY_COLLECTIVE_MANAGEMENT,
     TOPIC_PATHWAYS:           CATEGORY_PATHWAYS,
     TOPIC_GATHERINGS:         CATEGORY_GATHERINGS,
     TOPIC_DIRECT_MESSAGES:    CATEGORY_MESSAGES,

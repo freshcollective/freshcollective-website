@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from app.comms.categories import (
     CATEGORY_ACCOUNT,
+    CATEGORY_COLLECTIVE_MANAGEMENT,
     CATEGORY_COLLECTIVE_WELCOME,
     CATEGORY_COMMUNITY,
     CATEGORY_CREATOR_UPDATES,
@@ -66,6 +67,11 @@ PROVIDER_MAP: dict[tuple[str, str], str] = {
     # every admission — free or paid — now produces both.
     (CATEGORY_COLLECTIVE_WELCOME, CHANNEL_IN_APP):              "in_app",
     (CATEGORY_COLLECTIVE_WELCOME, CHANNEL_EMAIL_TRANSACTIONAL): "resend",
+    # Both channels from the start, unlike the welcome above: the
+    # templates land in the same change as the category, so neither
+    # switch promises a notification that cannot be delivered.
+    (CATEGORY_COLLECTIVE_MANAGEMENT, CHANNEL_IN_APP):              "in_app",
+    (CATEGORY_COLLECTIVE_MANAGEMENT, CHANNEL_EMAIL_TRANSACTIONAL): "resend",
 }
 
 

@@ -175,3 +175,113 @@ class TestTheTwoRulesDisagreeDeliberately:
         assert crowded.moderator.id not in collective_financial_recipients(
             db, crowded.space.id,
         )
+
+
+# ---------------------------------------------------------------------------
+# §3 (Stage 1 review) — owner-only matches the financial permission model
+# ---------------------------------------------------------------------------
+
+
+class TestOwnerOnlyMatchesTheFinancialPermission:
+    """The review asked whether additional creators *already* have
+    legitimate access to a Collective's financial information. They do
+    not, and this asserts it against the live predicates rather than
+    against a docstring.
+
+    Every Creator Studio financial surface resolves its scope one of
+    two ways, and neither admits a ``SpaceRole.creator`` membership
+    row:
+
+    * ``_resolve_owned_space_ids`` — ``Space.creator_id == user.id``.
+      Used by Payment Plans and its attention count.
+    * ``_resolve_space_by_slug_or_404`` — the same owner test, plus an
+      explicit platform-admin branch. Used by Payments received and its
+      summary.
+
+    So owner-only is not a policy choice made here; it is the existing
+    boundary, and the notification now agrees with it. No new financial
+    permission is introduced by this workstream.
+    """
+
+    def test_an_additional_creator_cannot_open_payments(self, db, crowded):
+        from app.creator.routes import _resolve_owned_space_ids
+
+        assert crowded.space.id not in _resolve_owned_space_ids(
+            crowded.co_creator, db,
+        )
+
+    def test_an_additional_creator_is_refused_by_slug_too(self, db, crowded):
+        """The other financial predicate. 404 rather than 403 — the
+        existence of another creator's Collective is not leaked."""
+        from fastapi import HTTPException
+
+        from app.creator.routes import _resolve_space_by_slug_or_404
+
+        with pytest.raises(HTTPException) as exc:
+            _resolve_space_by_slug_or_404(
+                space_slug=crowded.space.slug,
+                current_user=crowded.co_creator, db=db,
+            )
+        assert exc.value.status_code == 404
+
+    def test_the_owner_can(self, db, crowded):
+        """So the refusals above are the permission and not an empty
+        query."""
+        from app.creator.routes import _resolve_owned_space_ids
+
+        assert crowded.space.id in _resolve_owned_space_ids(crowded.owner, db)
+
+    def test_a_moderator_cannot(self, db, crowded):
+        from app.creator.routes import _resolve_owned_space_ids
+
+        assert crowded.space.id not in _resolve_owned_space_ids(
+            crowded.moderator, db,
+        )
+
+    def test_the_recipients_equal_those_with_financial_access(
+        self, db, crowded,
+    ):
+        """The agreement itself, asserted once. Anybody emailed an
+        amount can open the page it came from, and anybody who can open
+        that page is emailed."""
+        from app.creator.routes import _resolve_owned_space_ids
+
+        from app.comms.recipients import collective_financial_recipients
+
+        everybody = [
+            crowded.owner, crowded.co_creator, crowded.moderator,
+            crowded.learner, crowded.buyer,
+        ]
+        may_see = {
+            p.id for p in everybody
+            if crowded.space.id in _resolve_owned_space_ids(p, db)
+        }
+        notified = set(collective_financial_recipients(db, crowded.space.id))
+
+        assert notified == may_see, (
+            "the purchase notification and the financial permission "
+            "disagree"
+        )
+
+    def test_a_platform_admin_can_read_but_is_not_notified(
+        self, db, crowded, make_user,
+    ):
+        """The one asymmetry, and it is deliberate.
+        ``_resolve_space_by_slug_or_404`` has an explicit admin branch,
+        so a platform admin *can* open any Collective's payments — that
+        is what the admin portal is for. The review's rule is about
+        *unsolicited* delivery: reading a figure when you go looking
+        for it is oversight; being emailed it unasked is not. So an
+        admin is in no recipient audience."""
+        from app.comms.recipients import collective_financial_recipients
+        from app.creator.routes import _resolve_space_by_slug_or_404
+
+        admin = make_user(role="admin")
+        resolved = _resolve_space_by_slug_or_404(
+            space_slug=crowded.space.slug, current_user=admin, db=db,
+        )
+        assert resolved.id == crowded.space.id
+
+        assert admin.id not in collective_financial_recipients(
+            db, crowded.space.id,
+        )

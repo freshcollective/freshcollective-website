@@ -224,3 +224,129 @@ class TestMoneyIsNotInTheArrivalNotification:
         assert "2900" not in blob
         assert "29.00" not in blob
         assert "amount" not in {k.lower() for k in payload}
+
+
+# ---------------------------------------------------------------------------
+# §4 (Stage 1 review) — every path that establishes membership
+# ---------------------------------------------------------------------------
+
+
+class TestRecoveryAndReconciliation:
+    """Payments Stripe took that no webhook ever landed.
+
+    ``collective_membership_recovery.recover_one`` calls
+    ``lifecycle.activate_from_first_invoice`` — the same function as a
+    live webhook — and ``_sweep_paid_but_pending`` drains the session's
+    queue with ``_emit.route_pending(db)`` after its commit. So the
+    creator's notification is produced and routed by the recovery sweep
+    without the sweep knowing anything about it.
+
+    Asserted structurally: the claim is that recovery shares the
+    activation path, and the cheapest honest way to show that is that
+    there is one path, reached from both.
+    """
+
+    def test_recovery_goes_through_the_same_activation(self):
+        import inspect
+
+        from app.services import collective_membership_recovery as recovery
+
+        src = inspect.getsource(recovery)
+        assert "lifecycle.activate_from_first_invoice" in src, (
+            "recovery no longer shares the activation path — the "
+            "creator notification it inherits would be lost silently"
+        )
+
+    def test_the_recovery_sweep_drains_the_routing_queue(self):
+        """Emitting without routing is the failure mode that produced
+        an event row and no delivery. The sweep must drain."""
+        import inspect
+
+        from app.services import collective_membership_reconcile as rec
+
+        src = inspect.getsource(rec._sweep_paid_but_pending)
+        assert "route_pending" in src
+
+    def test_a_recovered_payment_notifies_once(self, db, world):
+        """And behaviourally: a recovery that activates an agreement
+        the webhook missed produces exactly one arrival notification —
+        and a late webhook arriving afterwards adds none, because the
+        dedupe key is already taken."""
+        sub = _agreement(db, world)
+        _activate(db, world, sub, invoice_id="in_recovered")
+        assert len(_events(db, world["space"].id)) == 1
+
+        # The webhook finally lands for the same invoice.
+        _activate(db, world, sub, invoice_id="in_recovered")
+        assert len(_events(db, world["space"].id)) == 1
+
+
+class TestManualEstablishmentVersusAManualGrant:
+    """The distinction the review asked to be drawn.
+
+    **Manual membership establishment** is Add member in Creator Studio
+    → People. It writes a ``SpaceInvitation``, not a membership: the
+    person becomes a member when they accept, and that door emits. A
+    creator cannot write an active ``SpaceMembership`` for somebody
+    else directly — no route does — so there is no separate manual
+    establishment moment to cover.
+
+    **A manual access grant** is Grant Access on a Payment Option. It
+    requires the person to *already* be a member and refuses with 404
+    otherwise, then grants entitlements within a Collective they
+    already belong to. It establishes no membership and correctly
+    produces no arrival notification — announcing one would name an
+    arrival that did not happen.
+
+    **ManualMember** is for people with no Fresh Collective account at
+    all. There is no ``User`` and no ``SpaceMembership``, so there is
+    nobody for the notification to be about.
+    """
+
+    def test_a_manual_grant_requires_an_existing_membership(self):
+        """Read from the route itself: the 404 is what makes "grant"
+        and "establish" different operations."""
+        import inspect
+
+        from app.creator import _space_payment_options_routes as po
+
+        src = inspect.getsource(po)
+        assert "Member is not part of this Collective." in src
+
+    def test_no_route_writes_an_active_membership_for_somebody_else(self):
+        """The claim that manual establishment has no door of its own.
+
+        Every ``SpaceMembership(...)`` construction in the application
+        is accounted for: the two self-serve doors (join, invitation
+        acceptance), the approval door, the owner's own row at
+        Collective creation, the platform's ``auto_role`` reconciler,
+        and the shared purchase grant. Four of the six are wired to the
+        notification and two are deliberately excluded as not-a-join.
+
+        If a seventh appears, this fails — which is the point, because
+        a new membership door that nobody notices is exactly how the
+        EMBODY silence happened.
+        """
+        import pathlib
+        import re
+
+        app_dir = pathlib.Path(__file__).resolve().parent.parent / "app"
+        found: set[str] = set()
+        for path in app_dir.rglob("*.py"):
+            if path.name == "platform.py" and path.parent.name == "models":
+                continue
+            text = path.read_text()
+            # Strip comments and docstrings so prose about membership
+            # does not register as a construction site.
+            text = re.sub(r'""".*?"""', "", text, flags=re.S)
+            text = re.sub(r"^\s*#.*$", "", text, flags=re.M)
+            if "SpaceMembership(" in text:
+                found.add(str(path.relative_to(app_dir)))
+
+        assert found == {
+            "spaces/routes.py",                 # join + invitation acceptance
+            "creator/routes.py",                # owner's row + approval
+            "creator/build_your_collective.py",  # owner's row
+            "services/creator_eligibility.py",  # auto_role reconciler
+            "services/membership_grant.py",     # shared purchase grant
+        }, sorted(found)

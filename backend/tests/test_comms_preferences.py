@@ -393,10 +393,11 @@ class TestPreferencesEndpoint:
     def test_get_returns_matrix_and_defaults(self, db, make_user):
         u = make_user()
         resp = get_my_preferences(db=db, current_user=u)  # type: ignore[arg-type]
-        # Ten since migration 165 added collective_welcome. Counted
-        # rather than listed here because the matrix test above names
-        # them; this one is a drift pin.
-        assert len(resp.categories) == 10
+        # Eleven since migration 196 added collective_management
+        # ("Managing your Collectives"); ten since 165 added
+        # collective_welcome. Counted rather than listed here because
+        # the matrix test above names them; this one is a drift pin.
+        assert len(resp.categories) == 11
         assert resp.member_settings.timezone is None
         assert len(resp.consents) == 5
         # All consents start unset.

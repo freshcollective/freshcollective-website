@@ -435,3 +435,109 @@ class TestTheBookingNotificationReachesTheOwner:
         _membership(db, user=learner, space=space, role=SpaceRole.learner)
 
         assert learner.id not in collective_caretakers(db, space.id)
+
+
+# ---------------------------------------------------------------------------
+# §1 (Stage 1 review) — recipients match the permission model, not role names
+# ---------------------------------------------------------------------------
+
+
+class TestBookingRecipientsMatchWhoCanManageBookings:
+    """The review asked for the permission model to be verified rather
+    than role names trusted. So this asserts the two agree directly.
+
+    All four booking-management endpoints in Creator Studio guard with
+    ``_get_managed_space``:
+
+        GET    /spaces/{slug}/events/{id}/bookings
+        POST   /spaces/{slug}/events/{id}/bookings/manual
+        POST   /spaces/{slug}/events/{id}/bookings/{bid}/cancel
+        PATCH  /spaces/{slug}/events/{id}/bookings/{bid}/attendance
+
+    ``collective_caretakers`` must resolve to exactly the people that
+    predicate admits — no narrower (a legitimate Gathering manager
+    would stop being told about bookings they can act on) and no wider
+    (a notification is not a grant, but a recipient list that exceeds
+    the permission is how one starts looking like one).
+
+    Asserted by *running* ``_get_managed_space`` against each person
+    rather than by re-reading its role list, so a change to the
+    predicate fails this file.
+    """
+
+    def _may_manage(self, db, space, user) -> bool:
+        from fastapi import HTTPException
+
+        from app.creator.routes import _get_managed_space
+
+        try:
+            _get_managed_space(space.slug, user, db)
+            return True
+        except HTTPException:
+            return False
+
+    @pytest.fixture
+    def cast(self, db, make_space, make_user):
+        owner = make_user(role="creator", name="Ada Owner")
+        space = make_space(creator=owner)
+        people = {"owner": owner}
+        for name, role in (
+            ("co_creator", SpaceRole.creator),
+            ("moderator", SpaceRole.moderator),
+            ("learner", SpaceRole.learner),
+        ):
+            person = make_user(name=name)
+            _membership(db, user=person, space=space, role=role)
+            people[name] = person
+        people["stranger"] = make_user(name="stranger")
+        db.flush()
+        return SimpleNamespace(space=space, **people)
+
+    def test_the_two_sets_are_identical(self, db, cast):
+        everybody = [
+            cast.owner, cast.co_creator, cast.moderator,
+            cast.learner, cast.stranger,
+        ]
+        may_manage = {
+            p.id for p in everybody if self._may_manage(db, cast.space, p)
+        }
+        notified = set(collective_caretakers(db, cast.space.id))
+
+        assert notified == may_manage, (
+            "the booking notification and the booking management "
+            "permission disagree"
+        )
+
+    def test_a_moderator_is_in_both(self, db, cast):
+        """Preserved deliberately. A moderator can open the bookings
+        list, take a manual booking, cancel one and mark attendance —
+        so a moderator is a Gathering manager on the existing model,
+        and removing their notification would leave them managing
+        bookings they are no longer told about.
+
+        This is preservation, not a grant: the permission already
+        existed and is unchanged by this workstream."""
+        assert self._may_manage(db, cast.space, cast.moderator)
+        assert cast.moderator.id in collective_caretakers(db, cast.space.id)
+
+    def test_the_owner_is_in_both_without_a_membership_row(
+        self, db, make_space, make_user,
+    ):
+        """``_get_managed_space`` tests ``Space.creator_id`` before it
+        looks at membership at all. The notification did not, which is
+        the whole defect."""
+        owner = make_user(role="creator")
+        space = make_space(creator=owner)   # no membership row
+        db.flush()
+
+        assert self._may_manage(db, space, owner)
+        assert collective_caretakers(db, space.id) == [owner.id]
+
+    def test_nobody_gains_access_from_being_notified(self, db, cast):
+        """The other direction of the same rule, stated as a test: a
+        learner and a stranger are in neither set. Widening the
+        notification must not widen the permission, and the only way to
+        be sure is to check the permission afterwards."""
+        for person in (cast.learner, cast.stranger):
+            assert not self._may_manage(db, cast.space, person)
+            assert person.id not in collective_caretakers(db, cast.space.id)

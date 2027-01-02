@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from app.comms.templates.editable import (
     CATEGORY_ACCOUNT_LABEL,
+    CATEGORY_COLLECTIVE_MANAGEMENT_LABEL,
     CATEGORY_COMMUNITY_LABEL,
     CATEGORY_GATHERINGS_LABEL,
     CATEGORY_MONEY_LABEL,
@@ -1129,7 +1130,7 @@ declare(TemplateDeclaration(
     template_key="collective.membership.joined.email_transactional",
     event_type="collective.membership.joined",
     display_name="Somebody joined your Collective",
-    category=CATEGORY_COMMUNITY_LABEL,
+    category=CATEGORY_COLLECTIVE_MANAGEMENT_LABEL,
     audience=(
         "The Collective's owner and any additional creators. Not "
         "moderators — a moderation role is not a reason to receive "
@@ -1164,7 +1165,7 @@ declare(TemplateDeclaration(
     template_key="collective.access_request.received.email_transactional",
     event_type="collective.access_request.received",
     display_name="Somebody asked to join your Collective",
-    category=CATEGORY_COMMUNITY_LABEL,
+    category=CATEGORY_COLLECTIVE_MANAGEMENT_LABEL,
     audience=(
         "The Collective's owner and any additional creators — the "
         "people who can approve or decline. Not moderators, for the "

@@ -23,6 +23,7 @@ import { useCallback, useState } from 'react'
 import { apiUrl } from '@/lib/api'
 import { Switch } from '@/components/platform'
 import WelcomeEmailPreference from './WelcomeEmailPreference'
+import CollectiveManagementPreference from './CollectiveManagementPreference'
 import type { NotificationPrefs, SpaceMembership } from '@/types/platform'
 
 // ---------------------------------------------------------------------------
@@ -397,6 +398,10 @@ export default function StayConnectedClient({ collectives }: Props) {
           joined, so somebody with no memberships is precisely the
           person it concerns. */}
       <WelcomeEmailPreference />
+      {/* And this one, for the same reason: somebody can run a
+          Collective without holding a membership row in it, so an
+          empty membership list is not evidence they manage nothing. */}
+      <CollectiveManagementPreference />
       <div className="rounded-2xl border border-dashed border-border bg-surface px-6 py-10 text-center">
         <p className="mb-2 font-serif text-[17px] text-navy-900">
           No collective preferences yet
@@ -414,6 +419,12 @@ export default function StayConnectedClient({ collectives }: Props) {
       {/* Above the per-Collective cards: it governs all of them, and
           the ones not joined yet. */}
       <WelcomeEmailPreference />
+      {/* Creator-facing, and above the per-Collective cards for the
+          same reason the welcome is: it governs every Collective the
+          person manages rather than one membership. Deliberately
+          separate from the Conversations control inside each card —
+          that is the member half of what used to be one switch. */}
+      <CollectiveManagementPreference />
       {collectives.map((c) => (
         <CollectiveCard
           key={c.membership.space_id}
