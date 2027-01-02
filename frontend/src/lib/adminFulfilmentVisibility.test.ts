@@ -477,3 +477,50 @@ describe('amount verification states are meaningful on the row', () => {
     assert.match(page, /A redelivery will NOT fulfil this/)
   })
 })
+
+/**
+ * Phase 4 — an unresolved exception cannot be hidden.
+ *
+ * Every financial exception surface on this page is a live query over
+ * current state: there is no stored "reviewed" flag, no ageing-out,
+ * and no control that dismisses a row. That is the property the whole
+ * administrative-visibility claim rests on, so it is asserted rather
+ * than assumed — a "mark as reviewed" button added later would look
+ * like an improvement and would quietly defeat it.
+ */
+describe('no action can hide an unresolved financial exception', () => {
+  test('the page offers no dismiss, acknowledge or snooze control', () => {
+    // Comments may legitimately discuss hiding (the `departed` flag's
+    // own comment explains what gating it would have hidden), so the
+    // check is against code with comment lines removed.
+    const code = page
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('*'))
+      .join('\n')
+    assert.doesNotMatch(code, /dismiss/i)
+    assert.doesNotMatch(code, /acknowledge/i)
+    assert.doesNotMatch(code, /snooze/i)
+    assert.doesNotMatch(code, /markReviewed|mark_reviewed/i)
+  })
+
+  test('every exception surface is a derived filter, not a stored flag', () => {
+    // `plan_member_removed` is computed per request from the plan join;
+    // `fulfilment_status` is the transaction's own column. Neither is
+    // a flag an operator sets, so neither can be set wrongly.
+    assert.match(page, /payments\?plan_member_removed=true/)
+    assert.match(page, /payments\?fulfilment_status=blocked/)
+  })
+
+  test('all six exception types have a surface', () => {
+    // 1 blocked fulfilment, 2 mismatched/unverified amount,
+    // 3 outstanding cancellation, 4 removed member with a live plan,
+    // 5 refund status, 6 payout eligibility.
+    assert.match(page, /Blocked — needs attention/)          // 1
+    assert.match(page, /Collected amount differs from the agreed/) // 2
+    assert.match(page, /Amount not yet verified/)             // 2
+    assert.match(page, /Cancellation outstanding/)            // 3
+    assert.match(page, /Member removed — plan still live/)    // 4
+    assert.match(page, /'refunded',\s*'Refunded'/)            // 5
+    assert.match(page, /label="Payout"/)                      // 6
+  })
+})

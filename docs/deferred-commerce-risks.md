@@ -1179,6 +1179,8 @@ how much of the data the old form could have judged.
 WITH t AS (
   SELECT id,
          transaction_type,
+         currency,
+         fulfilment_status,
          gross_amount_cents        AS g,
          platform_fee_basis_points AS b,
          platform_fee_cents        AS f
@@ -1198,7 +1200,10 @@ WITH t AS (
     FROM t
 )
 SELECT transaction_type,
+       currency,
        count(*)                                          AS txns,
+       count(*) FILTER (WHERE fulfilment_status = 'blocked')
+                                                         AS blocked_rows,
        count(*) FILTER (WHERE (g*b) % 10000 = 5000)      AS rounding_ties,
        count(*) FILTER (WHERE f <> expected_fee)         AS disagreeing_rows,
        COALESCE(sum(f), 0)                               AS fee_charged,
@@ -1206,9 +1211,22 @@ SELECT transaction_type,
        COALESCE(sum(expected_fee), 0) - COALESCE(sum(f), 0)
                                                          AS difference_cents
   FROM e
- GROUP BY transaction_type
- ORDER BY transaction_type;
+ GROUP BY transaction_type, currency
+ ORDER BY transaction_type, currency;
 ```
+
+**Grouped by currency since Phase 4.** The fee arithmetic itself is
+currency-agnostic — `gross × bps / 10000` holds in any currency — so
+`disagreeing_rows` was always correct per row. The *sum* columns were
+not: since F8, a confirmed amount mismatch can write a non-AUD row
+(it records the amount actually collected, in the currency actually
+collected), and summing that into an AUD `fee_charged` would add two
+currencies as one number. Grouping fixes it without any conversion.
+
+`blocked_rows` is reported alongside for the same reason: those rows
+are excluded from every revenue aggregate in the application, so a
+reconciliation that silently included them would not match what World
+Management shows.
 
 **How to read it.** `disagreeing_rows` should be zero for every row
 created after F4 ships. A non-zero count against
@@ -1225,12 +1243,50 @@ confirm they agree.
 
 ### Check 2 — manual grants filed in the wrong mode (F5)
 
+**Revised Phase 4.** The original form selected on
+`gross_amount_cents = 0 AND payout_status = 'not_applicable'`, which
+is a *proxy* for "manual grant" and catches more than it should — a
+free (A$0) purchase through the ordinary checkout path matches both
+conditions exactly. It also had no way to tell a pre-F5 historical row
+from a post-F5 regression, which is the one distinction F5's closure
+actually needs.
+
+It now selects on `payment_provider = 'manual'`, which is the real
+discriminator (set by the grant route itself and asserted in
+`test_manual_grant_access.py`), and splits on the deployment boundary.
+
+Replace `:f5_deployed_at` with the UTC timestamp at which `93498aa`
+went Live in Render — not the commit time. F5 shipped in `b04a4fe`
+within that release.
+
 ```sql
-SELECT stripe_mode, count(*) AS n
+SELECT stripe_mode,
+       CASE WHEN created_at < :f5_deployed_at
+            THEN 'historical (pre-F5)'
+            ELSE 'post-remediation'
+       END                                    AS era,
+       count(*)                               AS n,
+       min(created_at)                        AS earliest,
+       max(created_at)                        AS latest
   FROM payment_transactions
- WHERE gross_amount_cents = 0 AND payout_status = 'not_applicable'
- GROUP BY stripe_mode;
+ WHERE payment_provider = 'manual'
+ GROUP BY stripe_mode, era
+ ORDER BY era, stripe_mode;
 ```
+
+**How to read it.**
+
+* `post-remediation` + `stripe_mode = 'live'` on a live platform is the
+  expected result, and is what closes F5.
+* `post-remediation` + `stripe_mode = 'test'` on a live platform is a
+  regression — the fix is not in effect.
+* `historical (pre-F5)` + `stripe_mode = 'test'` is the known
+  population, expected and **not** to be corrected. A row there is not
+  evidence it belongs in live mode: a grant genuinely made during a
+  rehearsal or a support investigation is test-mode for the same
+  reason a live one is live-mode, and the A$0 amount cannot tell them
+  apart. Any correction needs separate approval and independent
+  evidence of the original environment, per F5's closure.
 
 ### Check 3 — fully refunded bundles still holding a seat (F3)
 
@@ -1249,6 +1305,15 @@ SELECT count(DISTINCT b.id) AS stuck_seats
    AND b.status = 'confirmed'
    AND e.starts_at > now();
 ```
+
+**Historical vs regression.** Add
+`AND t.created_at >= :phase2_deployed_at` (the UTC time `bca7f30` went
+Live) to restrict this to post-remediation rows, which is what F3's
+closure evidence asks for. Without it the count mixes any pre-existing
+stuck seat into the same number, and a genuine regression would be
+indistinguishable from history. Run it both ways: unfiltered
+establishes the backlog, filtered establishes whether anything new has
+appeared.
 
 ### Check 4 — removal/live-plan candidates (F1)
 
@@ -1276,12 +1341,45 @@ New check, added for F2. Every row is money taken with nothing
 delivered; `created_at` is the ageing signal and `plan_status` shows
 whether the schedule is still live.
 
+**Revised Phase 4** to carry the two fields the row's meaning now
+depends on, and to stop hiding refund-resolved rows.
+
 ```sql
-SELECT t.id, t.transaction_type, t.gross_amount_cents, t.created_at,
-       p.id AS plan_id, p.status AS plan_status
+SELECT t.id,
+       t.transaction_type,
+       t.currency,
+       t.gross_amount_cents,
+       t.refunded_amount_cents,
+       t.status                      AS payment_status,
+       t.fulfilment_blocked_reason,
+       t.created_at,
+       p.id                          AS plan_id,
+       p.status                      AS plan_status
   FROM payment_transactions t
   LEFT JOIN purchase_plans p ON p.id = t.purchase_plan_id
  WHERE t.fulfilment_status = 'blocked'
-   AND t.status IN ('succeeded','partially_refunded')
+   AND t.status IN ('succeeded','partially_refunded','refunded')
  ORDER BY t.created_at;
 ```
+
+**What changed and why.**
+
+* **`fulfilment_blocked_reason`** — since F8 there are reasons that
+  need opposite responses. `amount_mismatch:expected=…` needs a
+  person; `amount_unverifiable` resolves itself on the next
+  redelivery; `membership_ineligible:*` needs a readmission or
+  cancellation decision; `plan_cancelled_late_invoice` is purely a
+  money question. Without this column every one of them looks the
+  same.
+* **`currency`** — a confirmed amount mismatch records the currency
+  actually collected, so a row here is not guaranteed to be AUD, and
+  `gross_amount_cents` must not be read as though it were.
+* **`refunded_amount_cents` and `status = 'refunded'`** — a refund
+  does **not** clear `fulfilment_status` (verified in
+  `test_phase4_commerce_assurance.py`). That is correct for the
+  aggregates, which must keep excluding the row, but it meant this
+  check silently omitted every row an administrator had already
+  resolved by refunding. They now appear, and the refunded amount
+  says so.
+* **`currency`, again, as a caution:** do not `sum()` the gross column
+  across rows from this check without grouping by currency.
