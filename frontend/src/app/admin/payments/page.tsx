@@ -195,6 +195,23 @@ const FULFILMENT_OPTIONS: [string, string][] = [
 ]
 
 /**
+ * Deliberately a separate axis from Fulfilment, not a value inside it.
+ *
+ * Fulfilment answers "did we deliver what this payment bought". The
+ * rows here answer something else entirely: they are
+ * ``fulfilment_status='applied'`` and correctly so — those instalments
+ * *were* delivered — and what is wrong is that the plan kept running
+ * after the member left the Collective. Folding it into the Fulfilment
+ * dropdown would say the delivery failed, which is untrue, and would
+ * make the two mutually exclusive when an operator may well want
+ * "blocked" and "member removed" separately.
+ */
+const FINANCIAL_ACTION_OPTIONS: [string, string][] = [
+  ['all',            'All financial actions'],
+  ['member_removed', 'Member removed — plan still live'],
+]
+
+/**
  * Stripe references for blocked fulfilments, keyed by transaction id.
  *
  * Sourced from ``GET /api/admin/payments?fulfilment_status=blocked``
@@ -332,6 +349,7 @@ export default function TransactionsPage() {
   const [type, setType] = useState<string>('all')
   const [payout, setPayout] = useState<string>('all')
   const [creator, setCreator] = useState<string>('all')
+  const [financialAction, setFinancialAction] = useState<string>('all')
 
   function reload() {
     let cancelled = false
@@ -421,6 +439,15 @@ export default function TransactionsPage() {
       if (type !== 'all' && r.transaction_type !== type) return false
       if (payout !== 'all' && r.payout_status !== payout) return false
       if (creator !== 'all' && r.creator_id !== creator) return false
+      // Sourced from the ``plan_member_removed=true`` fetch, which the
+      // page already makes for the row-level warning — so selecting
+      // this narrows to exactly the rows that warning appears on,
+      // rather than asking the server a second, differently-shaped
+      // question.
+      if (
+        financialAction === 'member_removed' &&
+        blockedRefs[r.id]?.memberRemoved !== true
+      ) return false
       if (q) {
         const hay = [
           r.payer_name, r.payer_email,
@@ -431,14 +458,20 @@ export default function TransactionsPage() {
       }
       return true
     })
-  }, [rows, search, status, fulfilment, type, payout, creator])
+  }, [rows, search, status, fulfilment, type, payout, creator, financialAction, blockedRefs])
 
   const hasFilters =
     search.trim() !== '' || status !== 'all' || fulfilment !== 'all' || type !== 'all' ||
-    payout !== 'all' || creator !== 'all'
+    payout !== 'all' || creator !== 'all' || financialAction !== 'all'
 
   const clearFilters = () => {
     setSearch(''); setStatus('all'); setType('all'); setPayout('all'); setCreator('all')
+    // ``fulfilment`` was already counted by ``hasFilters`` above but
+    // never reset here, so "Clear filters" left it set and the button
+    // stayed lit with nothing more to clear. Fixed while adding the
+    // new one rather than left to be found twice.
+    setFulfilment('all')
+    setFinancialAction('all')
   }
 
   return (
@@ -481,6 +514,12 @@ export default function TransactionsPage() {
             <FilterSelect label="Fulfilment" value={fulfilment} onChange={setFulfilment} options={FULFILMENT_OPTIONS} />
             <FilterSelect label="Type" value={type} onChange={setType} options={TYPE_OPTIONS} />
             <FilterSelect label="Payout" value={payout} onChange={setPayout} options={PAYOUT_OPTIONS} />
+            <FilterSelect
+              label="Financial action"
+              value={financialAction}
+              onChange={setFinancialAction}
+              options={FINANCIAL_ACTION_OPTIONS}
+            />
             <FilterSelect
               label="Creator"
               value={creator}

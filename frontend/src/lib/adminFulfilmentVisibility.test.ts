@@ -88,7 +88,14 @@ describe('filtering for blocked fulfilments', () => {
   })
 
   test('it participates in the memo dependencies', () => {
-    assert.match(page, /\[rows, search, status, fulfilment, type, payout, creator\]/)
+    // Names, not the exact array. Pinning the literal list meant every
+    // new filter broke this test for no reason — which is what
+    // happened when Financial action was added.
+    const deps = page.match(/\}, \[rows, search, status[^\]]*\]\)/)
+    assert.ok(deps, 'no filter memo dependency array found')
+    for (const name of ['rows', 'search', 'status', 'fulfilment', 'type', 'payout', 'creator']) {
+      assert.ok(deps[0].includes(name), `memo deps omit ${name}`)
+    }
   })
 
   test('it counts towards "clear filters"', () => {
@@ -333,9 +340,14 @@ describe('a plan outliving its member is surfaced', () => {
   })
 
   test('it is marked as needing attention', () => {
-    const idx = page.indexOf('Member removed — plan still live')
+    // ``lastIndexOf``: the same words are now also a dropdown option
+    // label, and the first occurrence is that, not the rendered
+    // warning. Checking the wrong one passed vacuously.
+    const idx = page.lastIndexOf('Member removed — plan still live')
     assert.ok(idx > -1)
-    assert.match(page.slice(Math.max(0, idx - 400), idx), /WM_HUE\.coral\.text/)
+    const before = page.slice(Math.max(0, idx - 400), idx)
+    assert.match(before, /WM_HUE\.coral\.text/)
+    assert.match(before, /<span/)
   })
 
   test('it is not gated on the row being blocked', () => {
@@ -344,5 +356,79 @@ describe('a plan outliving its member is surfaced', () => {
     const decl = page.match(/const departed = [^\n]*/)
     assert.ok(decl, 'no `departed` flag found')
     assert.doesNotMatch(decl[0], /blocked/)
+  })
+})
+
+/**
+ * The Financial action filter.
+ *
+ * The row-level coral warning shipped before this did, which made the
+ * state confirmable on a row an operator was already looking at and
+ * findable nowhere — the rows are `fulfilment_status='applied'`, so
+ * they sit among every ordinary delivered payment. On "all time" that
+ * is not findable by eye.
+ */
+describe('financial action is its own filter', () => {
+  test('the dropdown exists and is labelled distinctly from Fulfilment', () => {
+    assert.match(page, /label="Financial action"/)
+    assert.match(page, /label="Fulfilment"/)
+  })
+
+  test('it offers exactly the two approved options', () => {
+    assert.match(page, /\['all',\s*'All financial actions'\]/)
+    assert.match(page, /\['member_removed',\s*'Member removed — plan still live'\]/)
+  })
+
+  test('it is a separate axis, not a value inside Fulfilment', () => {
+    // Folding it in would claim the delivery failed, which is untrue,
+    // and would make the two mutually exclusive.
+    const fulfilmentOpts = page.match(
+      /const FULFILMENT_OPTIONS[\s\S]*?\]/,
+    )
+    assert.ok(fulfilmentOpts)
+    assert.doesNotMatch(fulfilmentOpts[0], /member_removed/)
+  })
+
+  test('selecting it narrows to rows the API parameter returned', () => {
+    // The page already fetches ?plan_member_removed=true for the
+    // row-level warning; the filter reuses that result rather than
+    // asking the server a second, differently-shaped question.
+    assert.match(page, /payments\?plan_member_removed=true/)
+    assert.match(
+      page,
+      /financialAction === 'member_removed'[\s\S]{0,120}memberRemoved !== true/,
+    )
+  })
+
+  test('it composes with the other filters rather than replacing them', () => {
+    // Same predicate chain, so status/type/payout/creator/search and
+    // the CSV export all still apply.
+    const pred = page.match(/const filtered = useMemo[\s\S]*?\}, \[rows[^\]]*\]\)/)
+    assert.ok(pred)
+    assert.match(pred[0], /financialAction/)
+    assert.match(pred[0], /r\.status !== status/)
+    assert.match(pred[0], /r\.creator_id !== creator/)
+  })
+
+  test('it is recomputed when the filter or the fetched set changes', () => {
+    const deps = page.match(/\}, \[rows, search, status, fulfilment[^\]]*\]\)/)
+    assert.ok(deps)
+    assert.match(deps[0], /financialAction/)
+    assert.match(deps[0], /blockedRefs/)
+  })
+
+  test('Clear filters resets it — and Fulfilment, which it never did', () => {
+    const clear = page.match(/const clearFilters = \(\) => \{[\s\S]*?\n  \}/)
+    assert.ok(clear)
+    assert.match(clear[0], /setFinancialAction\('all'\)/)
+    // Pre-existing bug: hasFilters counted `fulfilment` but
+    // clearFilters never reset it, so the button stayed lit.
+    assert.match(clear[0], /setFulfilment\('all'\)/)
+  })
+
+  test('it counts towards hasFilters, so the Clear button appears', () => {
+    const has = page.match(/const hasFilters =[\s\S]*?\n\n/)
+    assert.ok(has)
+    assert.match(has[0], /financialAction !== 'all'/)
   })
 })
