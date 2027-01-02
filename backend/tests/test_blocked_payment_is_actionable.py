@@ -413,3 +413,165 @@ class TestNothingUnresolvedDisappears:
         txn.fulfilment_status = PaymentFulfilmentStatus.applied
         db.commit()
         assert not any(r.id == txn.id for r in _blocked_rows(db, admin))
+
+
+class TestAnUnresolvedRemovalIsVisibleToPlatformAdmin:
+    """The F1 recovery case, from the administrator's side.
+
+    When a removal leaves a plan live — Stripe refused the
+    cancellation, or the plan's grants could not be read — somebody is
+    being charged for a Collective they are not in. The durable signal
+    for that was ``SpaceMembership.payment_action_required``, which
+    appears on the *creator's* Removed People view and on no
+    administrator surface at all.
+
+    That made the state findable only by reading a log or running SQL,
+    which is what "do not rely on warning logs for unresolved
+    financial actions" rules out. Nothing else on the row marks it
+    either: the instalments already collected are ``applied``, and
+    legitimately so — they really were delivered, before the removal.
+
+    Both causes produce the same observable state, so one flag answers
+    both.
+    """
+
+    def _membership(self, db, space, member, status):
+        from app.models.platform import SpaceMembership, SpaceRole
+
+        db.add(SpaceMembership(
+            id=_uid("sm"), space_id=space.id, user_id=member.id,
+            role=SpaceRole.learner, status=status, source="joined",
+        ))
+        db.commit()
+
+    def test_a_live_plan_for_a_removed_member_is_flagged(
+        self, db, space, admin, make_user,
+    ):
+        from app.models.platform import SpaceMembershipStatus as SMS
+
+        member = make_user()
+        self._membership(db, space, member, SMS.removed)
+        plan = _plan(db, space, member, "active")
+        txn = _txn(
+            db, plan=plan, member=member, space=space,
+            fulfilment=PaymentFulfilmentStatus.applied,
+        )
+
+        row = next(
+            r for r in list_payments(_=admin, db=db) if r.id == txn.id
+        )
+        assert row.further_collection_possible is True
+        assert row.plan_member_removed is True
+
+    def test_a_live_plan_for_a_current_member_is_not(
+        self, db, space, admin, make_user,
+    ):
+        """The ordinary case, and the one that proves the flag means
+        something: almost every live plan belongs to somebody still in
+        the Collective."""
+        from app.models.platform import SpaceMembershipStatus as SMS
+
+        member = make_user()
+        self._membership(db, space, member, SMS.active)
+        plan = _plan(db, space, member, "active")
+        txn = _txn(
+            db, plan=plan, member=member, space=space,
+            fulfilment=PaymentFulfilmentStatus.applied,
+        )
+
+        row = next(
+            r for r in list_payments(_=admin, db=db) if r.id == txn.id
+        )
+        assert row.plan_member_removed is False
+
+    def test_a_finished_plan_for_a_departed_member_is_not_flagged(
+        self, db, space, admin, make_user,
+    ):
+        """A completed or cancelled plan belonging to somebody who has
+        left is just history. Flagging it would bury the rows that
+        need acting on."""
+        from app.models.platform import SpaceMembershipStatus as SMS
+
+        member = make_user()
+        self._membership(db, space, member, SMS.removed)
+        plan = _plan(db, space, member, "cancelled")
+        txn = _txn(
+            db, plan=plan, member=member, space=space,
+            fulfilment=PaymentFulfilmentStatus.applied,
+        )
+
+        row = next(
+            r for r in list_payments(_=admin, db=db) if r.id == txn.id
+        )
+        assert row.further_collection_possible is False
+        assert row.plan_member_removed is False
+
+    def test_a_payment_with_no_plan_is_not_flagged_either_way(
+        self, db, space, admin, make_user,
+    ):
+        member = make_user()
+        txn = _txn(db, member=member, space=space)
+        row = next(
+            r for r in list_payments(_=admin, db=db) if r.id == txn.id
+        )
+        assert row.plan_member_removed is None
+
+    def test_it_stays_flagged_until_the_plan_stops(
+        self, db, space, admin, make_user,
+    ):
+        """Derived, not stored — so there is no flag to clear and no
+        way to mark it resolved without actually resolving it."""
+        from app.models.platform import SpaceMembershipStatus as SMS
+        from app.models.purchase_plan import PurchasePlanStatus as PPS
+
+        member = make_user()
+        self._membership(db, space, member, SMS.removed)
+        plan = _plan(db, space, member, "active")
+        txn = _txn(
+            db, plan=plan, member=member, space=space,
+            fulfilment=PaymentFulfilmentStatus.applied,
+        )
+        for _ in range(3):
+            row = next(
+                r for r in list_payments(_=admin, db=db) if r.id == txn.id
+            )
+            assert row.plan_member_removed is True
+
+        plan.status = PPS.cancelled
+        db.commit()
+        row = next(
+            r for r in list_payments(_=admin, db=db) if r.id == txn.id
+        )
+        assert row.plan_member_removed is False
+
+    def test_readmitting_the_member_also_resolves_it(
+        self, db, space, admin, make_user,
+    ):
+        """The other legitimate resolution. A creator who lifts the
+        removal has made the plan correct again, and the flag follows
+        the facts rather than needing a second action."""
+        from app.models.platform import (
+            SpaceMembership, SpaceMembershipStatus as SMS,
+        )
+
+        member = make_user()
+        self._membership(db, space, member, SMS.removed)
+        plan = _plan(db, space, member, "active")
+        txn = _txn(
+            db, plan=plan, member=member, space=space,
+            fulfilment=PaymentFulfilmentStatus.applied,
+        )
+        assert next(
+            r for r in list_payments(_=admin, db=db) if r.id == txn.id
+        ).plan_member_removed is True
+
+        row = db.query(SpaceMembership).filter(
+            SpaceMembership.user_id == member.id,
+            SpaceMembership.space_id == space.id,
+        ).one()
+        row.status = SMS.active
+        db.commit()
+
+        assert next(
+            r for r in list_payments(_=admin, db=db) if r.id == txn.id
+        ).plan_member_removed is False

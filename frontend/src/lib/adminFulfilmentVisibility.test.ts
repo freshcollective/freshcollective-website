@@ -272,11 +272,11 @@ describe('a blocked row says whether money is still being taken', () => {
     assert.match(page, /further_collection_possible/)
   })
 
-  test('still-collecting is surfaced, and marked as needing attention', () => {
-    assert.match(page, /Still collecting — cancellation outstanding/)
+  test('an outstanding cancellation is surfaced, and marked as needing attention', () => {
+    assert.match(page, /Cancellation outstanding — further payments may be collected/)
     // Coral is the palette's attention hue; a muted grey here would
     // read as informational and this is the urgent case.
-    const idx = page.indexOf('Still collecting — cancellation outstanding')
+    const idx = page.indexOf('Cancellation outstanding — further payments may be collected')
     assert.ok(idx > -1)
     assert.match(page.slice(Math.max(0, idx - 400), idx), /WM_HUE\.coral\.text/)
   })
@@ -305,5 +305,44 @@ describe('local knowledge is not presented as Stripe’s state', () => {
     // "may still be collecting" is the honest claim — we know no
     // cancellation is recorded, not that an invoice is scheduled.
     assert.match(page, /may still be collecting/)
+  })
+})
+
+/**
+ * F1 — an unresolved removal is visible to a Platform Admin.
+ *
+ * When a removal leaves a plan live (Stripe refused the cancellation,
+ * or the plan's grants could not be read), somebody is being charged
+ * for a Collective they are not in. The durable signal for that was
+ * `SpaceMembership.payment_action_required`, which appears on the
+ * *creator's* Removed People view and on no administrator surface —
+ * so finding one meant reading a log.
+ *
+ * These rows are `fulfilment_status='applied'`, correctly: those
+ * instalments were delivered, before the removal. So the blocked
+ * filter neither returns them nor should, and the warning cannot be
+ * gated on the blocked state.
+ */
+describe('a plan outliving its member is surfaced', () => {
+  test('the page fetches them separately from blocked rows', () => {
+    assert.match(page, /payments\?plan_member_removed=true/)
+  })
+
+  test('the warning text names both halves of the problem', () => {
+    assert.match(page, /Member removed — plan still live/)
+  })
+
+  test('it is marked as needing attention', () => {
+    const idx = page.indexOf('Member removed — plan still live')
+    assert.ok(idx > -1)
+    assert.match(page.slice(Math.max(0, idx - 400), idx), /WM_HUE\.coral\.text/)
+  })
+
+  test('it is not gated on the row being blocked', () => {
+    // The bug this guards: `departed && ...` inside a `blocked && ...`
+    // branch would render for exactly none of the rows it describes.
+    const decl = page.match(/const departed = [^\n]*/)
+    assert.ok(decl, 'no `departed` flag found')
+    assert.doesNotMatch(decl[0], /blocked/)
   })
 })

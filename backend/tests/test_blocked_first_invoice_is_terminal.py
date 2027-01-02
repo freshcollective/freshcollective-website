@@ -653,9 +653,16 @@ class TestWhatTheMessageSays:
         assert "returning your payment" not in body
         assert "refund of" not in body
 
-    def test_it_promises_payments_stopped_only_when_they_did(self, db):
-        assert "no further payments will be taken" in _rendered(
-            db, stopped=True,
+    def test_it_states_the_cancellation_only_when_it_happened(self, db):
+        """Phrased as a completed action on their schedule, not as a
+        prediction: "no further payments will be taken" is a promise
+        about the future that a redone cancellation could falsify,
+        while "your remaining scheduled payments have been cancelled"
+        states what was actually done.
+        """
+        assert (
+            "your remaining scheduled payments have been cancelled"
+            in _rendered(db, stopped=True)
         )
 
     def test_it_stays_silent_when_the_cancellation_failed(self, db):
@@ -664,6 +671,7 @@ class TestWhatTheMessageSays:
         omitted rather than softened — while the rest of the message,
         which the member needs either way, is unchanged."""
         body = _rendered(db, stopped=False)
+        assert "have been cancelled" not in body
         assert "no further payments" not in body
         assert "no access has been granted" in body
         assert "will be in touch" in body

@@ -95,6 +95,7 @@ from app.models.platform import (
     SpaceAccessRequest,
     SpaceInvitation,
     SpaceMembership,
+    SpaceMembershipStatus,
     SpaceResource,
 )
 from app.models.user import User
@@ -1060,6 +1061,7 @@ def list_payments(
     space_id: str | None = None,
     pathway_id: str | None = None,
     stripe_mode: str | None = None,
+    plan_member_removed: bool | None = None,
     _: User = Depends(get_admin_user),
     db: Session = Depends(get_db),
 ) -> list[PaymentTransactionOut]:
@@ -1117,12 +1119,41 @@ def list_payments(
 
     plan_ids = {r.purchase_plan_id for r in rows if r.purchase_plan_id}
     plan_status: dict[str, str] = {}
+    plan_member_gone: dict[str, bool] = {}
     if plan_ids:
+        plan_rows = db.query(
+            PurchasePlan.id, PurchasePlan.status,
+            PurchasePlan.member_user_id, PurchasePlan.space_id,
+        ).filter(PurchasePlan.id.in_(plan_ids)).all()
         plan_status = {
             pid: (st.value if hasattr(st, "value") else str(st))
-            for pid, st in db.query(
-                PurchasePlan.id, PurchasePlan.status,
-            ).filter(PurchasePlan.id.in_(plan_ids)).all()
+            for pid, st, _uid, _sid in plan_rows
+        }
+
+        # Which of those members are still in the Collective. One
+        # query for the page, keyed on the (user, space) pairs the
+        # plans actually name — an unresolved F1 removal is rare, so
+        # this is normally a handful of rows or none.
+        pairs = {
+            (uid, sid) for _pid, _st, uid, sid in plan_rows
+            if uid and sid
+        }
+        active_pairs: set[tuple[str, str]] = set()
+        if pairs:
+            active_pairs = {
+                (m.user_id, m.space_id)
+                for m in db.query(
+                    SpaceMembership.user_id, SpaceMembership.space_id,
+                ).filter(
+                    SpaceMembership.user_id.in_({u for u, _ in pairs}),
+                    SpaceMembership.space_id.in_({s for _, s in pairs}),
+                    SpaceMembership.status != SpaceMembershipStatus.removed,
+                ).all()
+            }
+        plan_member_gone = {
+            pid: ((uid, sid) not in active_pairs)
+            for pid, _st, uid, sid in plan_rows
+            if uid and sid
         }
 
     out: list[PaymentTransactionOut] = []
@@ -1133,10 +1164,30 @@ def list_payments(
         # ``None``, not ``False``, when there is no plan: "no further
         # collection" and "this was never an instalment purchase" are
         # different answers and a reader should not have to infer which.
-        item.further_collection_possible = (
-            (st in LIVE_PLAN_STATUSES) if st is not None else None
+        _live = (st in LIVE_PLAN_STATUSES) if st is not None else None
+        item.further_collection_possible = _live
+        # Only meaningful while the plan can still charge: a finished
+        # plan belonging to a departed member is just history.
+        item.plan_member_removed = (
+            bool(plan_member_gone.get(r.purchase_plan_id))
+            if _live else (None if st is None else False)
         )
         out.append(item)
+
+    # Applied *after* the plan join, because the value is derived from
+    # two tables rather than stored — which is the point of it: there
+    # is no flag to clear, so a row stops being listed only when the
+    # plan stops or the member is readmitted.
+    #
+    # The filter exists so the state is reachable at all. These rows
+    # are ``fulfilment_status='applied'`` and correctly so — those
+    # instalments were delivered, before the removal — so the blocked
+    # filter does not find them and nothing else on the row marks them.
+    if plan_member_removed is not None:
+        out = [
+            i for i in out
+            if bool(i.plan_member_removed) is plan_member_removed
+        ]
     return out
 
 

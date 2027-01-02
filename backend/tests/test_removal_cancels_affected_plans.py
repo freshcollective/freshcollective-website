@@ -738,3 +738,97 @@ class TestTheMoneyAlreadyTakenIsNotTouched:
         row = db.query(PurchasePlan).filter(PurchasePlan.id == plan.id).one()
         assert (row.installments_paid, row.total_expected_cents,
                 row.installment_amount_cents) == before
+
+
+class TestNoRemovalPathBypassesTheSweep:
+    """Moving the sweep out of ``end_membership`` must not have left a
+    door open.
+
+    The seam was chosen originally *because* every ending passed
+    through it. The sweep now lives in the route instead — it has to,
+    since a function that writes without committing cannot both commit
+    what Stripe accepted and raise a 409 — so the "cannot forget"
+    property has to be re-established by checking the callers.
+    """
+
+    def test_end_membership_has_exactly_two_callers(self):
+        """Creator removal and voluntary departure. A third would need
+        to decide the payment question for itself, and this failing is
+        how that gets noticed."""
+        import ast
+        import pathlib
+
+        callers: list[str] = []
+        for path in pathlib.Path("app").rglob("*.py"):
+            if path.name == "membership_removal.py":
+                continue
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and getattr(node.func, "attr", None) == "end_membership"
+                ):
+                    callers.append(str(path))
+        # Files, not line numbers — a line number pins the shape of an
+        # unrelated edit, and this is about which modules may end a
+        # membership.
+        assert sorted(set(callers)) == [
+            "app/creator/routes.py",
+            "app/spaces/routes.py",
+        ], f"the set of removal paths changed: {sorted(set(callers))}"
+
+    def test_the_creator_path_sweeps_before_it_ends_the_membership(self):
+        """Order matters, not just presence: sweeping afterwards would
+        make the 409 unreachable, because the membership would already
+        be gone."""
+        import ast
+        import inspect
+
+        from app.creator.routes import remove_member_with_reason
+
+        tree = ast.parse(inspect.getsource(remove_member_with_reason))
+        sweep = end = None
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "attr", "")
+            if name == "cancel_affected_plans_for_member":
+                sweep = node.lineno
+            elif name == "end_membership":
+                end = node.lineno
+        assert sweep is not None, "the creator path no longer sweeps"
+        assert end is not None
+        assert sweep < end, "the sweep must precede the removal"
+
+    def test_the_deprecated_delete_endpoint_cannot_bypass_it(
+        self, db, space, member, owner,
+    ):
+        """It delegates to the same function and can never acknowledge,
+        so it stops at the acknowledgement door and never reaches a
+        cancellation at all."""
+        from app.creator.routes import remove_member as _legacy
+
+        _plan(db, space, member)
+        with patch(CANCEL) as cancel:
+            with pytest.raises(HTTPException) as exc:
+                _legacy(space.slug, member.id, db=db, current_user=owner)
+        assert exc.value.status_code == 409
+        assert exc.value.detail["code"] == "acknowledgement_required"
+        cancel.assert_not_called()
+
+    def test_voluntary_departure_is_refused_while_a_plan_is_live(
+        self, db, space, member,
+    ):
+        """The other caller's answer to the payment question, and the
+        reason it needs no sweep: it refuses outright rather than
+        cancelling anything. Asserted here so the two halves of the
+        policy are visible together."""
+        import inspect
+
+        from app.spaces.routes import leave_collective
+
+        src = inspect.getsource(leave_collective)
+        assert "live_payment_plan" in src, (
+            "voluntary departure no longer checks for a live plan; it "
+            "would now end a membership while Stripe collects"
+        )

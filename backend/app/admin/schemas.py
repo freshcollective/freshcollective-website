@@ -135,6 +135,24 @@ class PaymentTransactionOut(BaseModel):
     #: bought was delivered after all — the first shows here, the
     #: second in ``fulfilment_status``.
     refunded_amount_cents: int = 0
+    #: The plan is still live and its member is **no longer a member**
+    #: of the Collective. ``None`` when the row has no plan.
+    #:
+    #: This is what an unresolved F1 removal looks like from the
+    #: outside, and both of its causes land here identically: Stripe
+    #: refused the cancellation, or the plan's grants could not be read
+    #: so it was deliberately left alone. Either way somebody is being
+    #: charged for a Collective they are not in.
+    #:
+    #: It exists because the durable signal for that state was
+    #: ``SpaceMembership.payment_action_required``, which is on the
+    #: *creator's* Removed People view and on no administrator surface
+    #: at all. Finding one therefore meant reading a log or running SQL
+    #: — which is exactly what "do not rely on warning logs for
+    #: unresolved financial actions" rules out. The transactions are
+    #: ``applied`` and legitimately so (those instalments *were*
+    #: delivered), so nothing else on the row marks them.
+    plan_member_removed: bool | None = None
     payment_provider: str
 
     payer_user_id: str | None

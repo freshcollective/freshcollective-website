@@ -240,6 +240,18 @@ interface BlockedDetail {
    * "nothing more will be collected".
    */
   stillCollecting: boolean | null
+  /**
+   * The plan is still live and its member has left or been removed —
+   * somebody is being charged for a Collective they are not in.
+   *
+   * This is an unresolved F1 removal seen from outside, and both of
+   * its causes look the same here: Stripe refused the cancellation,
+   * or the plan's grants could not be read so it was deliberately
+   * left alone. Rendered on its own, without needing the row to be
+   * blocked, because it will not be — the instalments already taken
+   * were genuinely delivered.
+   */
+  memberRemoved: boolean | null
 }
 
 type BlockedRefs = Record<string, BlockedDetail>
@@ -346,22 +358,42 @@ export default function TransactionsPage() {
               purchase_plan_id: string | null
               purchase_plan_status: string | null
               further_collection_possible: boolean | null
+              plan_member_removed: boolean | null
+            }[]>
+          : []),
+      // Unresolved F1 removals: a plan still collecting for somebody
+      // who is no longer in the Collective. A second call because
+      // these rows are ``applied`` — those instalments really were
+      // delivered, before the removal — so the blocked filter above
+      // does not and should not return them.
+      fetch(apiUrl('/api/admin/payments?plan_member_removed=true'), { credentials: 'include' })
+        .then((r) => r.ok
+          ? r.json() as Promise<{
+              id: string
+              provider_payment_intent_id: string | null
+              provider_checkout_session_id: string | null
+              fulfilment_blocked_reason: string | null
+              purchase_plan_id: string | null
+              purchase_plan_status: string | null
+              further_collection_possible: boolean | null
+              plan_member_removed: boolean | null
             }[]>
           : []),
     ])
-      .then(([l, s, st, blocked]) => {
+      .then(([l, s, st, blocked, departed]) => {
         if (cancelled) return
         setRows(l)
         setSummary(s)
         if (st) setPlatformStatus(st)
         const refs: BlockedRefs = {}
-        for (const b of blocked) {
+        for (const b of [...blocked, ...departed]) {
           refs[b.id] = {
             ref: b.provider_payment_intent_id ?? b.provider_checkout_session_id,
             reason: b.fulfilment_blocked_reason,
             planId: b.purchase_plan_id,
             planStatus: b.purchase_plan_status,
             stillCollecting: b.further_collection_possible,
+            memberRemoved: b.plan_member_removed,
           }
         }
         setBlockedRefs(refs)
@@ -771,11 +803,29 @@ function FulfilmentCell({ row, blockedRefs }: {
   const blocked = row.fulfilment_status === 'blocked'
   const detail = blockedRefs[row.id]
   const classified = blocked ? classifyBlock(detail?.reason ?? null) : null
+  // Deliberately NOT gated on ``blocked``. An unresolved F1 removal
+  // sits on ``applied`` rows — the instalments already taken really
+  // were delivered, before the member was removed — so gating this
+  // on the blocked state would hide the only rows it describes.
+  const departed = detail?.memberRemoved === true
   return (
     <div className="flex flex-col gap-1">
       <StatusPill hue={FULFILMENT_HUE[row.fulfilment_status] ?? 'navy'}>
         {prettify(row.fulfilment_status)}
       </StatusPill>
+      {departed && (
+        <span
+          className="text-[10.5px] font-medium leading-snug"
+          style={{ color: WM_HUE.coral.text }}
+          title={
+            'This plan is still live and the member is no longer in ' +
+            'the Collective — they may be paying for access they do ' +
+            'not have. Cancel the plan, or readmit them.'
+          }
+        >
+          Member removed — plan still live
+        </span>
+      )}
       {blocked && classified && (
         <span
           className="text-[10.5px] leading-snug"
@@ -817,7 +867,7 @@ function FulfilmentCell({ row, blockedRefs }: {
                 'next instalment, then resolve the money already taken.'
               }
             >
-              Still collecting — cancellation outstanding
+              Cancellation outstanding — further payments may be collected
             </span>
           )}
           {detail.stillCollecting === false && (

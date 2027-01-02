@@ -848,8 +848,15 @@ class CollectedNotDeliveredEmailTemplate:
         # failed the schedule genuinely is still live, and the member is
         # better served by silence on the point than by a promise that
         # turns out to be false next week.
+        # Present only on a confirmed cancellation. Phrased as a
+        # completed action on *their* schedule rather than a promise
+        # about the future: "no further payments will be taken" is a
+        # prediction we cannot make if the cancellation later has to
+        # be redone, whereas "your remaining scheduled payments have
+        # been cancelled" states what was done. When the provider
+        # refused, the sentence is absent entirely — not softened.
         stopped = (
-            "No further payments will be taken."
+            "Your remaining scheduled payments have been cancelled."
             if ctx.get("further_payments_stopped") else None
         )
         next_step = (

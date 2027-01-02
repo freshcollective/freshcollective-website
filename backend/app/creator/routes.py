@@ -7523,20 +7523,32 @@ def remove_member_with_reason(
                     status_code=409,
                     detail={
                         "code": "payment_cancellation_outstanding",
+                        # Three facts, in the order the creator needs
+                        # them: what did NOT happen, what DID happen to
+                        # their money, and what to do. The cancelled
+                        # count is stated in prose as well as in the
+                        # field below — a creator who retries needs to
+                        # know some plans are already stopped, or the
+                        # second attempt looks like it did nothing.
                         "message": (
                             "This member has not been removed. "
                             + (
-                                f"{_failed} payment plan(s) could not be "
-                                "cancelled just now. "
+                                f"{_sweep.cancelled} of their payment "
+                                "plans have already been cancelled and "
+                                "stay cancelled. "
+                                if _sweep.cancelled else ""
+                            )
+                            + (
+                                f"{_failed} could not be cancelled just "
+                                "now. "
                                 if _failed else ""
                             )
                             + (
-                                f"{_unsure} payment plan(s) could not be "
-                                "checked, so we have not touched them. "
+                                f"{_unsure} could not be checked, so we "
+                                "have not touched them. "
                                 if _unsure else ""
                             )
-                            + "Please try again in a few minutes. Any "
-                            "plans we did cancel stay cancelled, so a "
+                            + "Please try again in a few minutes — a "
                             "retry only picks up what is left."
                         ),
                         "cancelled_payment_plans": _sweep.cancelled,
