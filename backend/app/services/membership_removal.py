@@ -110,7 +110,6 @@ from app.models.offering import OfferingEntitlement, OfferingEntitlementStatus
 from app.spaces import retained_reservations as _retained
 from app.services import business_events
 from app.services import collective_membership_lifecycle as _cmem_lifecycle
-from app.services import finite_plan_lifecycle as _fpl
 from app.models.platform import (
     BookingStatus,
     EntitlementSource,
@@ -187,18 +186,29 @@ REMOVAL_REASONS: tuple[str, ...] = (
     REASON_OTHER,
 )
 
-#: Removed with F1 (2 Jan 2027): ``URGENT_REASONS`` /
-#: ``may_override_live_plan``.
+#: Removals that must not be stopped by a payment provider.
 #:
-#: They existed for one job — deciding which removals were allowed to
-#: proceed past a live instalment plan — and that question only had to
-#: be asked because removal left the plan collecting. An ordinary
-#: tidy-up was refused outright; an urgent behaviour case could
-#: override. Now the plan is cancelled, so there is nothing to
-#: override and no reason to refuse, and keeping a property whose
-#: docstring described the old behaviour would be worse than deleting
-#: it. The acknowledgement in ``remove_member_with_reason`` carries
-#: what remains: the creator is consenting to stopping the payments.
+#: The classification is the one that has always been here; what it
+#: decides has changed twice, and the difference matters.
+#:
+#: *Before F1* it answered "may this removal proceed even though the
+#: plan will go on collecting?" — a question that only existed because
+#: removal left the plan collecting. Ordinary removals were refused
+#: outright.
+#:
+#: *Now* the plan is cancelled, so there is nothing to permit. What is
+#: left is narrower and only arises when Stripe is unreachable: if the
+#: cancellation fails, a routine removal waits and the creator retries,
+#: because there is no urgency that outweighs leaving somebody paying.
+#: A behavioural removal does not wait. A creator acting on safety must
+#: be able to act now, and a provider outage is not a reason to keep
+#: somebody in a Collective.
+#:
+#: ``REASON_PAYMENT_ISSUES`` is deliberately **not** here. It describes
+#: why the creator is removing somebody, not an urgency about their
+#: conduct, and a payment dispute is the last situation in which to
+#: skip a payment safeguard.
+URGENT_REASONS: frozenset[str] = frozenset({REASON_INAPPROPRIATE_BEHAVIOUR})
 
 #: Ledger actions for ``MembershipRestrictionEvent``.
 RESTRICTION_BLOCKED = "blocked"
@@ -251,6 +261,22 @@ class RemovalDecision:
                 raise RemovalDecisionError(
                     "blocking rejoining requires a written explanation",
                 )
+
+    @property
+    def proceeds_despite_provider_failure(self) -> bool:
+        """Whether this removal completes even though one of the
+        member's payment plans could not be cancelled at Stripe.
+
+        True only for a behavioural removal. Everything else aborts and
+        is retried, so a routine tidy-up never completes while somebody
+        is still being charged for access it just took away.
+
+        Note what this does *not* authorise: it is about provider
+        availability only. It grants no extra permission, skips no
+        moderation safeguard, and a removal that proceeds under it
+        still reports the outstanding financial action.
+        """
+        return self.reason in URGENT_REASONS
 
 
 #: Entitlement sources that represent a creator's gift rather than a
@@ -596,38 +622,28 @@ def end_membership(
     if _sweep.failed:
         payment_action_required = True
 
-    # F1 — stop the instalments whose access this removal withdraws.
+    # F1 — payment plans are NOT swept here, and the absence is
+    # deliberate enough to be worth stating.
     #
-    # Hooked beside the subscription sweep above, and for the same
-    # reason: this is the one point every ending passes through. The
-    # two are separate calls because they stop different things — that
-    # one ends an indefinite membership agreement, this one ends finite
-    # purchase plans — and a Collective can have both.
+    # The subscription sweep above belongs at this seam because it
+    # never refuses: a member must be able to leave even when Stripe is
+    # unreachable, so it returns a count and the membership ends
+    # regardless. Finite payment plans are governed by a different
+    # approved rule — a *routine* removal does not complete while a
+    # cancellation is outstanding, and the creator retries. That is a
+    # 409, and this function cannot raise one: it writes without
+    # committing, so refusing here would also discard the
+    # cancellations Stripe had already accepted.
     #
-    # Only where the removal actually takes access away. A member
-    # leaving of their own accord keeps what they bought (the table in
-    # this module's docstring), so cancelling their plans would be
-    # taking a payment arrangement away from somebody whose purchase is
-    # intact. ``revoke_purchased_access`` is the caller's own statement
-    # of which kind of ending this is, so the condition reads off the
-    # same switch the rest of the function does rather than
-    # re-deriving it from the actor.
-    #
-    # Never raises, and deliberately not atomic across plans: each is
-    # its own Stripe call, and no local rollback can undo a
-    # cancellation Stripe has already accepted. A partial outcome is
-    # reported as a partial outcome.
-    if revoke_purchased_access and actor_user_id is not None:
-        _plans = _fpl.cancel_affected_plans_for_member(
-            db,
-            user_id=membership.user_id,
-            space_id=space.id,
-            actor_user_id=actor_user_id,
-            reason=f"membership_ended:{decision.kind}",
-            now=now,
-        )
-        if _plans.needs_attention:
-            payment_action_required = True
+    # So the plan sweep runs in ``creator.routes.remove_member_with
+    # _reason``, before this call, where it can commit what succeeded
+    # and then decide. The only caller that cancels plans is creator
+    # removal — a voluntary departure keeps both the purchase and the
+    # payment arrangement (see the table above), and
+    # ``spaces.routes.leave_collective`` refuses outright while a plan
+    # is live — so nothing is lost by it not being here. A future
+    # removal path that withdraws purchased access must do the same;
+    # ``cancel_affected_plans_for_member`` is the entry point.
 
     # Only the member's own departure, and only where there was a paid
     # membership to end. A creator removal or a ban reaches this same
@@ -839,6 +855,7 @@ __all__ = [
     "REMOVAL_BY_CREATOR",
     "REMOVAL_KINDS",
     "REMOVAL_REASONS",
+    "URGENT_REASONS",
     "REMOVAL_VOLUNTARY",
     "RESTRICTION_BLOCKED",
     "RESTRICTION_UNBLOCKED",

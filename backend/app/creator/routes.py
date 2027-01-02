@@ -7472,11 +7472,79 @@ def remove_member_with_reason(
             )
         # Audit, and unchanged in meaning: a removal was taken while
         # money was outstanding. It stays true afterwards whether the
-        # cancellation succeeded or not — ``end_membership`` sets it
-        # again on failure, which is the case an operator must find.
+        # cancellation succeeded or not.
         payment_action_required = True
 
     now = datetime.utcnow()
+
+    # F1 — stop the money BEFORE ending the membership, so that a
+    # provider failure can still stop the removal.
+    #
+    # This runs here rather than inside ``end_membership`` for one
+    # reason: the approved policy is that a routine removal does not
+    # complete while a cancellation is outstanding, and "does not
+    # complete" is a 409 — a decision only the route can take.
+    # ``end_membership`` writes without committing by design, so it
+    # cannot both commit the cancellations it achieved and refuse.
+    #
+    # The ordering is deliberate and its consequence is accepted: the
+    # successful cancellations are committed before the removal is
+    # judged. If the removal is then refused, those plans really are
+    # cancelled — locally and at Stripe, in agreement — and the member
+    # keeps their membership. That is a partial outcome, and it is the
+    # right one: the alternative is rolling back a local ``cancelled``
+    # for a schedule Stripe has already terminated, which would leave
+    # the row lying about the provider. Retrying the removal finishes
+    # the job, because a cancelled plan is no longer live and is not
+    # enumerated a second time.
+    _sweep = None
+    if _affected or _unknown:
+        _sweep = finite_plan_lifecycle.cancel_affected_plans_for_member(
+            db,
+            user_id=user_id,
+            space_id=space.id,
+            actor_user_id=current_user.id,
+            reason=f"membership_ended:{decision.kind}",
+            now=now,
+        )
+        # Durable before anything else happens. Whatever the next line
+        # decides, what Stripe accepted is recorded.
+        db.commit()
+
+        if _sweep.needs_attention:
+            payment_action_required = True
+            if not decision.proceeds_despite_provider_failure:
+                # Routine removal waits. Not a refusal of the removal
+                # itself — the creator may retry and it will complete
+                # once the outstanding plans are dealt with.
+                _failed = _sweep.failed
+                _unsure = _sweep.unknown
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "payment_cancellation_outstanding",
+                        "message": (
+                            "This member has not been removed. "
+                            + (
+                                f"{_failed} payment plan(s) could not be "
+                                "cancelled just now. "
+                                if _failed else ""
+                            )
+                            + (
+                                f"{_unsure} payment plan(s) could not be "
+                                "checked, so we have not touched them. "
+                                if _unsure else ""
+                            )
+                            + "Please try again in a few minutes. Any "
+                            "plans we did cancel stay cancelled, so a "
+                            "retry only picks up what is left."
+                        ),
+                        "cancelled_payment_plans": _sweep.cancelled,
+                        "failed_payment_plans": _failed,
+                        "unverifiable_payment_plans": _unsure,
+                        "retry_safe": True,
+                    },
+                )
 
     # Moderation removal, unchanged in effect — it revokes every active
     # entitlement, cancels every pass and cancels future bookings. The
@@ -7502,10 +7570,28 @@ def remove_member_with_reason(
     # and looks the event up by id.
     _cmem_emit.route_pending(db)
 
+    # F1 — a removal that went ahead with money outstanding says so.
+    # Only reachable on a behavioural removal: a routine one is
+    # refused above while this is non-zero.
+    _outstanding = (
+        (_sweep.failed + _sweep.unknown) if _sweep is not None else 0
+    )
+    _message = None
+    if _outstanding:
+        _p = "s" if _outstanding > 1 else ""
+        _message = (
+            f"Member removed — payment action required. The member has "
+            f"been removed, but we were unable to cancel {_outstanding} "
+            f"of their payment plan{_p}. Fresh Collective needs to "
+            f"resolve the outstanding payment arrangement{_p}."
+        )
+
     return RemoveMemberResponse(
         removed=True,
         rejoin_blocked=body.rejoin_blocked,
         payment_action_required=payment_action_required,
+        payment_plans_not_cancelled=_outstanding,
+        payment_action_message=_message,
     )
 
 

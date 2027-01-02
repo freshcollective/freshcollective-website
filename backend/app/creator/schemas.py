@@ -1468,11 +1468,25 @@ class RemoveMemberRequest(BaseModel):
 class RemoveMemberResponse(BaseModel):
     removed: bool
     rejoin_blocked: bool
-    #: True when the removal went ahead with an instalment plan still
-    #: collecting. The creator was warned and acknowledged it; this is
-    #: the receipt, and the reason the UI must not call the removal
-    #: financially settled.
+    #: True when the removal went ahead with money still outstanding.
+    #: The creator was warned and acknowledged it; this is the receipt,
+    #: and the reason the UI must not call the removal financially
+    #: settled.
     payment_action_required: bool = False
+    #: How many of the member's payment plans are still live after the
+    #: removal — either Stripe refused the cancellation, or the plan's
+    #: grants could not be read so it was deliberately not touched.
+    #:
+    #: Only ever non-zero on a behavioural removal: a routine one is
+    #: refused while this is outstanding, so it never reaches a
+    #: response. Zero is the normal case and must stay distinguishable
+    #: from it, which is why there is a count here and not just a flag.
+    payment_plans_not_cancelled: int = 0
+    #: The sentence to show when the above is non-zero, and ``None``
+    #: otherwise so a UI cannot render a warning about nothing. Built
+    #: server-side because the difference between "we could not cancel"
+    #: and "we could not check" is a financial statement, not copy.
+    payment_action_message: str | None = None
 
 
 class RemovedMemberItem(BaseModel):

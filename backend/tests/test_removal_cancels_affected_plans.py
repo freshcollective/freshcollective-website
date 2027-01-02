@@ -308,13 +308,122 @@ class TestAnIntactPurchaseIsLeftAlone:
 # ---------------------------------------------------------------------------
 
 
-class TestProviderFailureIsReportedNotHidden:
-    def test_the_removal_still_completes(self, db, space, member, owner):
-        """A removal is often a safety decision. Stripe being
-        unreachable must not be what stops a creator acting."""
+class TestRoutineRemovalWaitsForTheProvider:
+    """Approved policy (2 Jan 2027): a routine removal does not
+    complete while a cancellation is outstanding.
+
+    The earlier implementation always completed the removal and set
+    ``payment_action_required``. That was defensible — a removal is
+    often a safety decision — but it made every removal a safety
+    removal, and for an ordinary tidy-up there is no urgency that
+    outweighs leaving somebody paying for access just taken from them.
+    So the two cases are now separated by the classification that
+    already exists, and only the behavioural one overrides.
+    """
+
+    def test_the_removal_is_refused(self, db, space, member, owner):
         _plan(db, space, member)
         with patch(CANCEL, side_effect=RuntimeError("stripe down")):
-            result = _remove(db, space, member, owner)
+            with pytest.raises(HTTPException) as exc:
+                _remove(db, space, member, owner, reason="no_longer_required")
+        assert exc.value.status_code == 409
+        assert exc.value.detail["code"] == "payment_cancellation_outstanding"
+
+    def test_the_member_stays(self, db, space, member, owner):
+        _plan(db, space, member)
+        with patch(CANCEL, side_effect=RuntimeError("stripe down")):
+            with pytest.raises(HTTPException):
+                _remove(db, space, member, owner, reason="no_longer_required")
+        db.expire_all()
+        row = db.query(SpaceMembership).filter(
+            SpaceMembership.user_id == member.id,
+            SpaceMembership.space_id == space.id,
+        ).one()
+        assert row.status == SpaceMembershipStatus.active
+
+    def test_the_refusal_says_a_retry_is_safe_and_why(
+        self, db, space, member, owner,
+    ):
+        _plan(db, space, member)
+        _plan(db, space, member)
+        calls: list[str] = []
+
+        def _flaky(*, plan):
+            calls.append(plan.id)
+            if len(calls) == 2:
+                raise RuntimeError("no")
+
+        with patch(CANCEL, side_effect=_flaky):
+            with pytest.raises(HTTPException) as exc:
+                _remove(db, space, member, owner, reason="no_longer_required")
+        detail = exc.value.detail
+        assert detail["cancelled_payment_plans"] == 1
+        assert detail["failed_payment_plans"] == 1
+        assert detail["retry_safe"] is True
+
+    def test_what_stripe_accepted_survives_the_refusal(
+        self, db, space, member, owner,
+    ):
+        """The requirement that makes the ordering defensible.
+
+        The successful cancellations are committed before the removal
+        is judged, so a refusal does not roll back a local
+        ``cancelled`` for a schedule Stripe has already terminated —
+        which would leave the row lying about the provider.
+        """
+        first = _plan(db, space, member)
+        second = _plan(db, space, member)
+
+        def _flaky(*, plan):
+            if plan.id == second.id:
+                raise RuntimeError("no")
+
+        with patch(CANCEL, side_effect=_flaky):
+            with pytest.raises(HTTPException):
+                _remove(db, space, member, owner, reason="no_longer_required")
+
+        assert _status(db, first.id) == PurchasePlanStatus.cancelled
+        assert _status(db, second.id) == PurchasePlanStatus.active
+
+    def test_the_retry_picks_up_only_what_is_left(
+        self, db, space, member, owner,
+    ):
+        """Safe retry, and cheap: an already-cancelled plan is no
+        longer live, so it is not enumerated a second time and Stripe
+        is not asked again."""
+        first = _plan(db, space, member)
+        second = _plan(db, space, member)
+
+        def _flaky(*, plan):
+            if plan.id == second.id:
+                raise RuntimeError("no")
+
+        with patch(CANCEL, side_effect=_flaky):
+            with pytest.raises(HTTPException):
+                _remove(db, space, member, owner, reason="no_longer_required")
+
+        with patch(CANCEL) as cancel:
+            result = _remove(
+                db, space, member, owner, reason="no_longer_required",
+            )
+        assert cancel.call_count == 1
+        assert cancel.call_args.kwargs["plan"].id == second.id
+        assert result.removed is True
+        assert _status(db, second.id) == PurchasePlanStatus.cancelled
+
+
+class TestABehaviouralRemovalIsNotBlockedByStripe:
+    """The other half of the policy. A creator acting on behaviour
+    must be able to act now, and a provider outage is not a reason to
+    keep somebody in a Collective."""
+
+    def test_it_completes(self, db, space, member, owner):
+        _plan(db, space, member)
+        with patch(CANCEL, side_effect=RuntimeError("stripe down")):
+            result = _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+            )
         assert result.removed is True
         db.expire_all()
         row = db.query(SpaceMembership).filter(
@@ -331,16 +440,53 @@ class TestProviderFailureIsReportedNotHidden:
         exactly the case an operator has to find."""
         plan = _plan(db, space, member)
         with patch(CANCEL, side_effect=RuntimeError("stripe down")):
-            _remove(db, space, member, owner)
+            _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+            )
         db.expire_all()
         row = db.query(PurchasePlan).filter(PurchasePlan.id == plan.id).one()
         assert row.status == PurchasePlanStatus.active
         assert row.cancelled_at is None
 
-    def test_it_is_flagged_for_an_operator(self, db, space, member, owner):
+    def test_the_outcome_names_the_outstanding_financial_action(
+        self, db, space, member, owner,
+    ):
+        """Required explicitly: a removal that proceeds despite a
+        cancellation failure must say so, not complete silently."""
         _plan(db, space, member)
         with patch(CANCEL, side_effect=RuntimeError("stripe down")):
-            _remove(db, space, member, owner)
+            result = _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+            )
+        assert result.payment_action_required is True
+        assert result.payment_plans_not_cancelled == 1
+        assert "unable to cancel" in (result.payment_action_message or "").lower()
+
+    def test_a_clean_behavioural_removal_reports_nothing_outstanding(
+        self, db, space, member, owner,
+    ):
+        """The message must not appear when there is nothing to act
+        on, or it stops meaning anything."""
+        _plan(db, space, member)
+        with patch(CANCEL):
+            result = _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+            )
+        assert result.payment_plans_not_cancelled == 0
+        assert result.payment_action_message is None
+
+    def test_it_is_flagged_durably_for_an_operator(
+        self, db, space, member, owner,
+    ):
+        _plan(db, space, member)
+        with patch(CANCEL, side_effect=RuntimeError("stripe down")):
+            _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+            )
         db.expire_all()
         row = db.query(SpaceMembership).filter(
             SpaceMembership.user_id == member.id,
@@ -352,10 +498,8 @@ class TestProviderFailureIsReportedNotHidden:
         self, db, space, member, owner,
     ):
         """Three plans, the middle one refused. Not atomic, and the
-        point of the test is that it is not: the two that succeeded
-        stay cancelled, because no local rollback could un-cancel them
-        at Stripe anyway, and pretending otherwise would leave two
-        members' rows disagreeing with their Stripe state.
+        point is that it is not: the two that succeeded stay cancelled,
+        because no local rollback could un-cancel them at Stripe.
         """
         plans = [_plan(db, space, member) for _ in range(3)]
         calls: list[str] = []
@@ -366,41 +510,54 @@ class TestProviderFailureIsReportedNotHidden:
                 raise RuntimeError("stripe refused this one")
 
         with patch(CANCEL, side_effect=_flaky):
-            _remove(db, space, member, owner)
+            _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+            )
 
         assert len(calls) == 3, "a failure must not abort the remaining plans"
         assert _status(db, plans[0].id) == PurchasePlanStatus.cancelled
         assert _status(db, plans[1].id) == PurchasePlanStatus.active
         assert _status(db, plans[2].id) == PurchasePlanStatus.cancelled
 
-    def test_a_partial_failure_is_flagged_once(
+    def test_a_completed_safety_removal_is_never_reversed(
         self, db, space, member, owner,
     ):
-        plans = [_plan(db, space, member) for _ in range(3)]
-
-        def _flaky(*, plan):
-            if plan.id == plans[1].id:
-                raise RuntimeError("no")
-
-        with patch(CANCEL, side_effect=_flaky):
-            _remove(db, space, member, owner)
+        """Stated as policy because the tempting recovery is the wrong
+        one: if every plan fails, the removal still stands. Undoing a
+        safety decision to tidy up a billing problem would put somebody
+        back in a Collective they were removed from.
+        """
+        plans = [_plan(db, space, member) for _ in range(2)]
+        with patch(CANCEL, side_effect=RuntimeError("all down")):
+            result = _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+                rejoin_blocked=True,
+            )
+        assert result.removed is True
+        assert result.payment_plans_not_cancelled == 2
         db.expire_all()
         row = db.query(SpaceMembership).filter(
             SpaceMembership.user_id == member.id,
             SpaceMembership.space_id == space.id,
         ).one()
-        assert row.payment_action_required is True
+        assert row.status == SpaceMembershipStatus.removed
+        assert row.rejoin_blocked is True
+        for p in plans:
+            assert _status(db, p.id) == PurchasePlanStatus.active
 
 
 class TestRecoveryIsOrdinaryAndRepeatable:
-    def test_a_retry_finishes_the_job(self, db, space, member, owner):
+    def test_the_admin_path_finishes_the_job(self, db, space, member, owner):
         """No new machinery: the failed plan is still live, so the
-        existing admin cancel path cancels it, and the sweep itself is
-        safe to run again because a cancelled plan is no longer live
-        and is simply not enumerated."""
+        existing convergent admin cancel path cancels it."""
         plan = _plan(db, space, member)
         with patch(CANCEL, side_effect=RuntimeError("stripe down")):
-            _remove(db, space, member, owner)
+            _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+            )
         assert _status(db, plan.id) == PurchasePlanStatus.active
 
         db.expire_all()
@@ -415,8 +572,6 @@ class TestRecoveryIsOrdinaryAndRepeatable:
     def test_the_sweep_is_a_no_op_once_everything_is_cancelled(
         self, db, space, member, owner,
     ):
-        """Re-running must not call the provider again for plans that
-        are already done."""
         _plan(db, space, member)
         with patch(CANCEL):
             _remove(db, space, member, owner)
@@ -429,11 +584,6 @@ class TestRecoveryIsOrdinaryAndRepeatable:
         cancel.assert_not_called()
         assert sweep.cancelled == 0
         assert sweep.needs_attention is False
-
-
-# ---------------------------------------------------------------------------
-# Affectedness, directly
-# ---------------------------------------------------------------------------
 
 
 class TestAffectednessHasOneDefinition:
@@ -459,19 +609,63 @@ class TestAffectednessHasOneDefinition:
         self, db, space, member, owner,
     ):
         """Cancelling wrongly cannot be undone; failing to cancel can
-        be fixed. So an unreadable snapshot is left alone — and
-        flagged, rather than quietly counted as harmless."""
+        be fixed. So an unreadable snapshot is never cancelled on a
+        guess — but it is not waved through either."""
         plan = _plan(db, space, member, grants=None)
         with patch(CANCEL) as cancel:
-            _remove(db, space, member, owner)
+            with pytest.raises(HTTPException) as exc:
+                _remove(db, space, member, owner, reason="no_longer_required")
         cancel.assert_not_called()
         assert _status(db, plan.id) == PurchasePlanStatus.active
+        assert exc.value.detail["unverifiable_payment_plans"] == 1
+
+    def test_an_unverifiable_plan_blocks_a_routine_removal(
+        self, db, space, member, owner,
+    ):
+        """The approved rule applies to uncertainty, not only to
+        failure. "We could not check" and "we could not cancel" leave
+        the member in the same position — possibly still paying — so
+        they stop a routine removal in the same way."""
+        _plan(db, space, member, grants=None)
+        with patch(CANCEL):
+            with pytest.raises(HTTPException) as exc:
+                _remove(db, space, member, owner, reason="no_longer_required")
+        assert exc.value.detail["code"] == "payment_cancellation_outstanding"
+        assert exc.value.detail["failed_payment_plans"] == 0
+
+    def test_an_unverifiable_plan_is_recorded_when_urgent_proceeds(
+        self, db, space, member, owner,
+    ):
+        """It must not be silently skipped. When a behavioural removal
+        goes ahead anyway, the uncertainty becomes a durable flag on
+        the membership row and is named in the outcome — not left in a
+        log line nobody reads."""
+        _plan(db, space, member, grants=None)
+        with patch(CANCEL):
+            result = _remove(
+                db, space, member, owner,
+                reason="inappropriate_behaviour", note="Abuse.",
+            )
+        assert result.payment_action_required is True
+        assert result.payment_plans_not_cancelled == 1
         db.expire_all()
         row = db.query(SpaceMembership).filter(
             SpaceMembership.user_id == member.id,
             SpaceMembership.space_id == space.id,
         ).one()
         assert row.payment_action_required is True
+
+    def test_an_unverifiable_plan_is_never_counted_as_unaffected(
+        self, db, space, member,
+    ):
+        """The specific misrepresentation to avoid: reporting it as an
+        intact Offerings-only purchase would tell an operator there is
+        nothing to look at."""
+        _plan(db, space, member, grants=None)
+        affected, unaffected, unknown = fpl.affected_live_plans_for_member(
+            db, user_id=member.id, space_id=space.id,
+        )
+        assert (len(affected), unaffected, unknown) == (0, 0, 1)
 
     def test_a_snapshot_granting_nothing_is_unknown_not_unaffected(
         self, db, space, member,
