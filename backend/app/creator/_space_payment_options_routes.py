@@ -132,6 +132,7 @@ from app.models.user import User
 from app.services.schedule_validation import (
     apply_recurring_derivations,
     apply_recurring_update_derivations,
+    reject_unsupported_upfront_amount,
     validate_recurring_installments_payload,
 )
 from app.services.checkout_orchestration import (
@@ -1109,6 +1110,9 @@ def create_commerce_payment_option_schedule(
     space = _get_managed_space(slug, current_user, db)
     opt = _get_space_option(db, space, option_id)
 
+    # F6 — unconditional: every schedule type, every status.
+    reject_unsupported_upfront_amount(body.upfront_amount_cents)
+
     # FIP2 — derive Stripe cadence + total_amount_cents from the
     # Creator's semantic payload (interval='week'/'fortnight'/'month'
     # plus per-payment amount × count). Keeps the two source-of-truth
@@ -1185,6 +1189,14 @@ def update_commerce_payment_option_schedule(
     if not sched:
         raise HTTPException(status_code=404, detail="Schedule not found.")
     updates = body.model_dump(exclude_unset=True)
+
+    # F6 — validated only when THIS request actually sets the field.
+    # A legacy row that already carries a non-zero value must stay
+    # editable for unrelated fields without being forced through a
+    # correction it was not asked for.
+    if "upfront_amount_cents" in updates:
+        reject_unsupported_upfront_amount(updates["upfront_amount_cents"])
+
     for field, val in updates.items():
         if field == "currency" and val is not None:
             sched.currency = val.upper()

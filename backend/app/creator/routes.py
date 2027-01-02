@@ -269,6 +269,7 @@ from app.services import pathway_direct_offer as _direct_offer
 from app.services.schedule_validation import (
     apply_recurring_derivations,
     apply_recurring_update_derivations,
+    reject_unsupported_upfront_amount,
     validate_recurring_installments_payload,
 )
 from app.spaces.schemas import SpaceSummary
@@ -11229,6 +11230,9 @@ def create_payment_option_schedule(
     pathway = _get_pathway(space, pathway_slug, db)
     _get_payment_option(option_id, pathway, db)  # validates ownership
 
+    # F6 — unconditional: every schedule type, every status.
+    reject_unsupported_upfront_amount(body.upfront_amount_cents)
+
     # FIP2 — derive Stripe cadence + total from Creator payload
     # (see services/schedule_validation.py::apply_recurring_derivations).
     apply_recurring_derivations(body)
@@ -11417,6 +11421,15 @@ def update_payment_option_schedule(
     sched = _get_payment_option_schedule(schedule_id, opt, db)
 
     updates = body.model_dump(exclude_unset=True)
+
+    # F6 — validated only when THIS request actually sets the field.
+    # A legacy row that already carries a non-zero value must stay
+    # editable for unrelated fields without being forced through a
+    # correction it was not asked for — the approved outcome is that
+    # existing agreements are not silently disturbed.
+    if "upfront_amount_cents" in updates:
+        reject_unsupported_upfront_amount(updates["upfront_amount_cents"])
+
     for field, val in updates.items():
         if field == "name" and val is not None:
             setattr(sched, field, val.strip())

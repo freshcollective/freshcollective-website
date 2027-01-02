@@ -36,6 +36,7 @@ from app.comms.rollout import schedule_routing_if_needed
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.services.schedule_validation import reject_unsupported_upfront_amount
 from app.creator.routes import (
     _event_to_dict,
     _get_gathering_series,
@@ -833,6 +834,9 @@ def create_series_option_schedule(
     series = _get_gathering_series(space, series_slug, db)
     _get_series_option(option_id, series, db)
 
+    # F6 — unconditional: every schedule type, every status.
+    reject_unsupported_upfront_amount(body.upfront_amount_cents)
+
     max_pos = (
         db.query(PaymentOptionSchedule.position)
         .filter(PaymentOptionSchedule.payment_option_id == option_id)
@@ -998,6 +1002,14 @@ def update_series_option_schedule(
     sched = _get_series_option_schedule(schedule_id, opt, db)
 
     sent = body.model_fields_set
+
+    # F6 — validated only when THIS request actually sets the field.
+    # A legacy row that already carries a non-zero value must stay
+    # editable for unrelated fields without being forced through a
+    # correction it was not asked for.
+    if "upfront_amount_cents" in sent:
+        reject_unsupported_upfront_amount(body.upfront_amount_cents)
+
     for field in (
         "name", "description", "schedule_type", "status",
         "total_amount_cents", "upfront_amount_cents",

@@ -187,6 +187,48 @@ class ScheduleValidationError(ValueError):
     """Raised by :func:`validate_recurring_installments_row` on invalid input."""
 
 
+def reject_unsupported_upfront_amount(
+    upfront_amount_cents: int | None,
+) -> None:
+    """F6 — no mechanism collects an upfront payment.
+
+    ``PaymentOptionSchedule.upfront_amount_cents`` is settable from
+    three creator editors (the Pathway, Gathering-Series-wrapper and
+    generic schedule routes) on every schedule type, and nothing in
+    the checkout, webhook or finite-plan lifecycle ever charges it —
+    confirmed by the Commerce Integrity Review's repo-wide search, and
+    by ``services.checkout_arrangement_shadow``'s own note that it is
+    deliberately excluded from the reconciled "what did we actually
+    charge" figure. A creator configuring it is recording a promise
+    nothing keeps.
+
+    Independent of schedule type and of publish status, unlike the
+    recurring-installments checks below — the underlying gap is not
+    about instalments, it applies to a ``pay_in_full`` schedule just
+    as much, and a draft that can never be corrected before publish
+    is worse than one that is refused the moment it is typed.
+
+    ``None`` (never configured) and ``0`` (explicitly cleared, or a
+    legacy row being corrected back to the supported shape) are both
+    fine — the rule is narrowly about a **non-zero** figure nothing
+    will ever collect. Raises ``HTTPException(422)``, matching the
+    sibling validators below so a caller does not need two exception
+    types for one payload.
+    """
+    if upfront_amount_cents is not None and upfront_amount_cents != 0:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": "Invalid payment schedule.",
+                "errors": [
+                    "upfront_amount_cents is not currently supported — "
+                    "no mechanism collects an upfront payment. Leave it "
+                    "unset or set it to 0."
+                ],
+            },
+        )
+
+
 @dataclass(frozen=True)
 class _Snapshot:
     schedule_type: str | None
