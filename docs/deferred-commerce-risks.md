@@ -1107,12 +1107,96 @@ closing one and would otherwise be forgotten.
 
 ---
 
+## P4-1 — One-time membership substitutes the agreed amount when Stripe reports none
+
+**Material. Found in Phase 4. Reported, not remediated.**
+
+- **Description.** `webhooks/collective_membership_handlers.py:348-349`
+  builds the activation call as
+  `amount_cents=int(obj.get("amount_total") or row.amount_cents)` and
+  `currency=(obj.get("currency") or row.currency or "AUD").upper()`.
+  When Stripe reports no `amount_total`, the **agreed** figure is
+  substituted and then handed to `record_membership_payment`, which
+  verifies by comparing it to `subscription.amount_cents` — the same
+  number. The comparison passes vacuously and the ledger records an
+  unconfirmed amount as though the provider had confirmed it.
+- **Intended business rule.** The one F8 was given verbatim: *"Do not
+  silently substitute either the current catalog price or an
+  unverified expected amount for the actual amount paid."* F8 gave
+  that situation its own reason code (`amount_unverifiable`) and a
+  retry, rather than tolerating it.
+- **Actual behaviour, by contrast.** The guard itself is sound — a
+  genuinely different figure raises `AmountMismatch`, asserted in
+  `test_phase4_commerce_assurance.py`. And the **recurring** invoice
+  route is unaffected: it reads
+  `obj.get("amount_paid") or obj.get("total") or 0`, so a missing
+  amount becomes `0`, fails the comparison, and raises. Only the
+  one-time route substitutes the agreement.
+- **Potential impact.** Administrative/evidential rather than
+  financial in the ordinary case: Stripe charges what its Price says,
+  so the member is not mischarged, and the recorded figure equals the
+  agreement. What is lost is the *verification* — the ledger cannot
+  distinguish "Stripe confirmed A$25.00" from "Stripe told us nothing
+  and we wrote A$25.00". If a Price were edited underneath the
+  agreement, or the wrong agreement resolved, this is the check that
+  would have caught it.
+- **Production reachability.** Requires a `checkout.session.completed`
+  for a `paid_one_time` Collective membership with `amount_total`
+  absent or zero. Same precondition as F8's `amount_unverifiable`
+  case, which was judged worth handling. `PAID_COLLECTIVE_MEMBERSHIP
+  _ENABLED` is on, so the path is live; a genuinely missing
+  `amount_total` on a completed Session is uncommon.
+- **Proposed proportionate remedy** (not implemented — needs
+  approval). Mirror what the recurring route already does and what F8
+  established: pass the provider figure through without substituting,
+  and let the existing `AmountMismatch` guard fire. Where F8's
+  richer treatment is wanted, the `amount_unverifiable` distinction
+  and its retry already exist and could be reused rather than
+  rebuilt. Either way it is a small change to two expressions plus
+  tests; no migration, no new mechanism.
+- **Defect-documenting tests to replace during remediation.**
+  `tests/test_phase4_commerce_assurance.py` —
+  `TestP4_1_OneTimeMembershipSubstitutesTheExpectedAmount`, whose
+  three tests are named `..._see_P4_1` precisely so they are not read
+  as requirements.
+- **Status.** `reachable — reported, awaiting a remediation decision`.
+- **Commit references.** Identified in Phase 4, 2 Jan 2027
+  (`d5ee5b0`). No fix commit.
+
+---
+
+## Resolved in Phase 4 — carried-forward assurance questions
+
+All four closed by execution rather than inspection; see
+`tests/test_phase4_commerce_assurance.py`.
+
+- **Non-AUD resolution (4a).** The fulfilment exclusion survives all
+  three resolution paths — redelivery (refused), full refund (does not
+  clear the block, verified), and manual delivery (separate A$0 row).
+  The set of files that can mark a transaction delivered is pinned
+  with the reason each is safe.
+- **Draft Payment Option grantability (4b).** Authorised creators only;
+  **not purchasable by anyone**, because member checkout refuses
+  anything not `published`. Behaviour preserved per approval.
+- **Legacy upfront configurations (4c).** Nine schedule construction
+  sites; three payload-driven and guarded, six internal builders that
+  never write the field. No remaining route can introduce an
+  unsupported obligation.
+- **Membership removal coverage (4d).** Four paths. Creator removal
+  cancels; voluntary departure refuses; admin `revoke_purchase` 409s
+  on a plan-anchored transaction (intentional policy, not an
+  omission); the auto-role sweep is scoped away from purchased
+  memberships. No material risk of continuing collection for
+  withdrawn access was identified.
+
+---
+
 ## Carried forward to Phase 4
 
-- **Confirm that resolving a non-AUD blocked transaction cannot cause
-  its amount to be combined incorrectly with AUD financial
-  aggregates.** Raised during Phase 3 review; not investigated or
-  implemented here — explicitly deferred to Phase 4 by instruction.
+- ~~**Confirm that resolving a non-AUD blocked transaction cannot
+  cause its amount to be combined incorrectly with AUD financial
+  aggregates.**~~ **Resolved in Phase 4** — see above. Retained here
+  for the reasoning trail.
   Context: Phase 2's currency-distortion safeguard (F8) excludes a
   `blocked` row from every revenue aggregate outright, which is why
   no currency-grouping logic exists today. The open question for
